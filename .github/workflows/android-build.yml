@@ -20,8 +20,16 @@ jobs:
           distribution: 'temurin'
           cache: 'gradle'
 
-      - name: Scaffold missing app files if absent
+      - name: Scaffold missing project files if absent
         run: |
+          if [ ! -f "gradle.properties" ]; then
+            cat << 'EOF' > gradle.properties
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          kotlin.code.style=official
+          EOF
+          fi
+
           if [ ! -f "app/build.gradle.kts" ]; then
             mkdir -p app/src/main/java/com/example/dxfview
             cat << 'EOF' > app/build.gradle.kts
@@ -64,6 +72,15 @@ jobs:
 
               buildFeatures {
                   compose = true
+              }
+
+              applicationVariants.all {
+                  val variant = this
+                  variant.outputs
+                      .map { it as com.android.build.gradle.internal.api.BaseVariantOutputImpl }
+                      .forEach { output ->
+                          output.outputFileName = "DXF-VIEW-${variant.name}.apk"
+                      }
               }
           }
 
@@ -181,5 +198,5 @@ jobs:
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: DXF-VIEW-debug
+          path: app/build/outputs/apk/debug/DXF-VIEW-debug.apk
