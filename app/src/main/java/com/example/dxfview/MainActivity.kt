@@ -1,6 +1,7 @@
 package com.example.dxfview
 
 import android.content.Intent
+import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.net.Uri
 import android.os.Bundle
@@ -46,11 +47,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.nio.charset.Charset
@@ -69,26 +72,30 @@ data class Pt2D(val x: Float, val y: Float)
 sealed class DxfEntity {
     abstract val id: Int
     abstract val layer: String
+    abstract val isInternal: Boolean
 
     data class LineEntity(
         override val id: Int,
         override val layer: String,
         val start: Pt2D,
-        val end: Pt2D
+        val end: Pt2D,
+        override val isInternal: Boolean = false
     ) : DxfEntity()
 
     data class PolylineEntity(
         override val id: Int,
         override val layer: String,
         val points: List<Pt2D>,
-        val closed: Boolean
+        val closed: Boolean,
+        override val isInternal: Boolean = false
     ) : DxfEntity()
 
     data class CircleEntity(
         override val id: Int,
         override val layer: String,
         val center: Pt2D,
-        val radius: Float
+        val radius: Float,
+        override val isInternal: Boolean = true
     ) : DxfEntity()
 
     data class ArcEntity(
@@ -97,7 +104,8 @@ sealed class DxfEntity {
         val center: Pt2D,
         val radius: Float,
         val startAngleDeg: Float,
-        val endAngleDeg: Float
+        val endAngleDeg: Float,
+        override val isInternal: Boolean = false
     ) : DxfEntity()
 
     data class TextEntity(
@@ -106,7 +114,8 @@ sealed class DxfEntity {
         val position: Pt2D,
         val text: String,
         val height: Float,
-        val rotationDeg: Float
+        val rotationDeg: Float,
+        override val isInternal: Boolean = false
     ) : DxfEntity()
 }
 
@@ -121,7 +130,8 @@ data class DxfModel(
 
 enum class CanvasTool {
     SELECT,
-    MEASURE
+    MEASURE,
+    DRAW_LINE
 }
 
 private object DxfParser {
@@ -137,25 +147,57 @@ private object DxfParser {
     }
 
     private fun decodeText(bytes: ByteArray): String {
-        val utf8 = String(bytes, Charsets.UTF_8)
-        if (utf8.contains("ENTITIES") || utf8.contains("SECTION")) {
-            return utf8
-        }
-        return try {
+        val gb18030 = try {
             String(bytes, Charset.forName("GB18030"))
         } catch (_: Exception) {
-            utf8
+            null
         }
+        val utf8 = String(bytes, Charsets.UTF_8)
+
+        if (gb18030 != null && (gb18030.contains("ENTITIES") || gb18030.contains("SECTION"))) {
+            val gbBad = gb18030.count { it == '\ufffd' }
+            val utf8Bad = utf8.count { it == '\ufffd' }
+            if (gbBad <= utf8Bad) return gb18030
+        }
+        return utf8
     }
 
-    private fun cleanMText(raw: String): String {
-        return raw
+    private fun cleanAndFilterText(raw: String): String? {
+        val cleaned = raw
             .replace("\\P", "\n")
             .replace("\\p", "\n")
             .replace(Regex("\\\\[FfHhCcQqWwAaTt][^;]*;"), "")
             .replace("{", "")
             .replace("}", "")
+            .replace("\ufffd", "")
+            .replace("◆", "")
+            .replace(Regex("[\\p{Cntrl}&&[^\n]]"), "")
+            .lines()
+            .map { line ->
+                line.replace(Regex("\\s+"), " ").trim()
+            }
+            .filter { it.isNotEmpty() }
+            .filterNot { line ->
+                // 过滤点位编号，如 #43、# 12、P43 等
+                line.matches(Regex("^#\\s*\\d+$")) || line.matches(Regex("^[Pp]\\d+$"))
+            }
+            .joinToString("\n")
             .trim()
+
+        return if (cleaned.isEmpty()) null else cleaned
+    }
+
+    private fun isInternalLayer(layer: String, isClosed: Boolean = false): Boolean {
+        val l = layer.lowercase(Locale.ROOT)
+        if (l.contains("内") || l.contains("省") || l.contains("折") || l.contains("辅助") ||
+            l.contains("内部") || l.contains("internal") || l.contains("dart") || l.contains("fold")
+        ) {
+            return true
+        }
+        if (l.contains("外") || l.contains("轮廓") || l.contains("裁片") || l.contains("outline") || l.contains("cut")) {
+            return false
+        }
+        return !isClosed
     }
 
     private fun sampleEllipse(
@@ -245,7 +287,15 @@ private object DxfParser {
                 "LINE" -> {
                     val p1 = Pt2D(floatVal(10), floatVal(20))
                     val p2 = Pt2D(floatVal(11), floatVal(21))
-                    targetList.add(DxfEntity.LineEntity(nextId++, layer, p1, p2))
+                    targetList.add(
+                        DxfEntity.LineEntity(
+                            id = nextId++,
+                            layer = layer,
+                            start = p1,
+                            end = p2,
+                            isInternal = isInternalLayer(layer, isClosed = false)
+                        )
+                    )
                 }
                 "LWPOLYLINE" -> {
                     val pts = mutableListOf<Pt2D>()
@@ -263,12 +313,28 @@ private object DxfParser {
                     }
                     val closed = (intVal(70, 0) and 1) == 1
                     if (pts.size >= 2) {
-                        targetList.add(DxfEntity.PolylineEntity(nextId++, layer, pts, closed))
+                        targetList.add(
+                            DxfEntity.PolylineEntity(
+                                id = nextId++,
+                                layer = layer,
+                                points = pts,
+                                closed = closed,
+                                isInternal = isInternalLayer(layer, isClosed = closed)
+                            )
+                        )
                     }
                 }
                 "POLYLINE" -> {
                     val closed = (intVal(70, 0) and 1) == 1
-                    targetList.add(DxfEntity.PolylineEntity(nextId++, layer, mutableListOf(), closed))
+                    targetList.add(
+                        DxfEntity.PolylineEntity(
+                            id = nextId++,
+                            layer = layer,
+                            points = mutableListOf(),
+                            closed = closed,
+                            isInternal = isInternalLayer(layer, isClosed = closed)
+                        )
+                    )
                 }
                 "VERTEX" -> {
                     val lastPoly = targetList.lastOrNull() as? DxfEntity.PolylineEntity
@@ -281,7 +347,13 @@ private object DxfParser {
                     val r = floatVal(40)
                     if (r > 0f) {
                         targetList.add(
-                            DxfEntity.CircleEntity(nextId++, layer, Pt2D(floatVal(10), floatVal(20)), r)
+                            DxfEntity.CircleEntity(
+                                id = nextId++,
+                                layer = layer,
+                                center = Pt2D(floatVal(10), floatVal(20)),
+                                radius = r,
+                                isInternal = true
+                            )
                         )
                     }
                 }
@@ -290,19 +362,20 @@ private object DxfParser {
                     if (r > 0f) {
                         targetList.add(
                             DxfEntity.ArcEntity(
-                                nextId++,
-                                layer,
-                                Pt2D(floatVal(10), floatVal(20)),
-                                r,
-                                floatVal(50),
-                                floatVal(51)
+                                id = nextId++,
+                                layer = layer,
+                                center = Pt2D(floatVal(10), floatVal(20)),
+                                radius = r,
+                                startAngleDeg = floatVal(50),
+                                endAngleDeg = floatVal(51),
+                                isInternal = isInternalLayer(layer, isClosed = false)
                             )
                         )
                     }
                 }
                 "TEXT" -> {
-                    val content = strVal(1, "").trim()
-                    if (content.isNotEmpty()) {
+                    val filtered = cleanAndFilterText(strVal(1, ""))
+                    if (filtered != null) {
                         val alignX = floatVal(11, 0f)
                         val alignY = floatVal(21, 0f)
                         val pos = if (alignX != 0f || alignY != 0f) {
@@ -316,9 +389,10 @@ private object DxfParser {
                                 id = nextId++,
                                 layer = layer,
                                 position = pos,
-                                text = content,
+                                text = filtered,
                                 height = h,
-                                rotationDeg = floatVal(50, 0f)
+                                rotationDeg = floatVal(50, 0f),
+                                isInternal = false
                             )
                         )
                     }
@@ -330,14 +404,13 @@ private object DxfParser {
                             sb.append(value)
                         }
                     }
-                    val cleaned = cleanMText(sb.toString())
-                    if (cleaned.isNotEmpty()) {
+                    val cleaned = cleanAndFilterText(sb.toString())
+                    if (cleaned != null) {
                         val h = max(floatVal(40, 12f), 2f)
-                        val rotRad = floatVal(50, 0f)
                         val rotDeg = if (abs(floatVal(11, 0f)) > 1e-4f || abs(floatVal(21, 0f)) > 1e-4f) {
                             (atan2(floatVal(21), floatVal(11)) * 180.0 / PI).toFloat()
                         } else {
-                            rotRad
+                            floatVal(50, 0f)
                         }
                         targetList.add(
                             DxfEntity.TextEntity(
@@ -346,7 +419,8 @@ private object DxfParser {
                                 position = Pt2D(floatVal(10), floatVal(20)),
                                 text = cleaned,
                                 height = h,
-                                rotationDeg = rotDeg
+                                rotationDeg = rotDeg,
+                                isInternal = false
                             )
                         )
                     }
@@ -364,7 +438,15 @@ private object DxfParser {
                     if (pts.size >= 2) {
                         val isFull = abs((floatVal(42) - floatVal(41)) - (PI * 2.0).toFloat()) < 1e-3f ||
                             abs(floatVal(42) - floatVal(41)) < 1e-5f
-                        targetList.add(DxfEntity.PolylineEntity(nextId++, layer, pts, isFull))
+                        targetList.add(
+                            DxfEntity.PolylineEntity(
+                                id = nextId++,
+                                layer = layer,
+                                points = pts,
+                                closed = isFull,
+                                isInternal = isInternalLayer(layer, isClosed = isFull)
+                            )
+                        )
                     }
                 }
                 "SPLINE" -> {
@@ -383,7 +465,15 @@ private object DxfParser {
                     }
                     if (ctrlPts.size >= 2) {
                         val closed = (intVal(70, 0) and 1) == 1
-                        targetList.add(DxfEntity.PolylineEntity(nextId++, layer, ctrlPts, closed))
+                        targetList.add(
+                            DxfEntity.PolylineEntity(
+                                id = nextId++,
+                                layer = layer,
+                                points = ctrlPts,
+                                closed = closed,
+                                isInternal = isInternalLayer(layer, isClosed = closed)
+                            )
+                        )
                     }
                 }
                 "INSERT" -> {
@@ -411,33 +501,47 @@ private object DxfParser {
                         when (bEnt) {
                             is DxfEntity.LineEntity -> {
                                 targetList.add(
-                                    DxfEntity.LineEntity(nextId++, mappedLayer, xform(bEnt.start), xform(bEnt.end))
+                                    DxfEntity.LineEntity(
+                                        id = nextId++,
+                                        layer = mappedLayer,
+                                        start = xform(bEnt.start),
+                                        end = xform(bEnt.end),
+                                        isInternal = isInternalLayer(mappedLayer, isClosed = false)
+                                    )
                                 )
                             }
                             is DxfEntity.PolylineEntity -> {
                                 targetList.add(
                                     DxfEntity.PolylineEntity(
-                                        nextId++,
-                                        mappedLayer,
-                                        bEnt.points.map(::xform),
-                                        bEnt.closed
+                                        id = nextId++,
+                                        layer = mappedLayer,
+                                        points = bEnt.points.map(::xform),
+                                        closed = bEnt.closed,
+                                        isInternal = isInternalLayer(mappedLayer, isClosed = bEnt.closed)
                                     )
                                 )
                             }
                             is DxfEntity.CircleEntity -> {
                                 targetList.add(
-                                    DxfEntity.CircleEntity(nextId++, mappedLayer, xform(bEnt.center), bEnt.radius * abs(sx))
+                                    DxfEntity.CircleEntity(
+                                        id = nextId++,
+                                        layer = mappedLayer,
+                                        center = xform(bEnt.center),
+                                        radius = bEnt.radius * abs(sx),
+                                        isInternal = true
+                                    )
                                 )
                             }
                             is DxfEntity.ArcEntity -> {
                                 targetList.add(
                                     DxfEntity.ArcEntity(
-                                        nextId++,
-                                        mappedLayer,
-                                        xform(bEnt.center),
-                                        bEnt.radius * abs(sx),
-                                        bEnt.startAngleDeg + rotDeg,
-                                        bEnt.endAngleDeg + rotDeg
+                                        id = nextId++,
+                                        layer = mappedLayer,
+                                        center = xform(bEnt.center),
+                                        radius = bEnt.radius * abs(sx),
+                                        startAngleDeg = bEnt.startAngleDeg + rotDeg,
+                                        endAngleDeg = bEnt.endAngleDeg + rotDeg,
+                                        isInternal = isInternalLayer(mappedLayer, isClosed = false)
                                     )
                                 )
                             }
@@ -449,7 +553,8 @@ private object DxfParser {
                                         position = xform(bEnt.position),
                                         text = bEnt.text,
                                         height = max(bEnt.height * abs(sy), 2f),
-                                        rotationDeg = bEnt.rotationDeg + rotDeg
+                                        rotationDeg = bEnt.rotationDeg + rotDeg,
+                                        isInternal = false
                                     )
                                 )
                             }
@@ -591,6 +696,48 @@ private fun distToSegment(p: Pt2D, a: Pt2D, b: Pt2D): Float {
     return hypot(p.x - projX, p.y - projY)
 }
 
+private fun snapToNearestPoint(
+    worldTap: Pt2D,
+    entities: List<DxfEntity>,
+    snapRadiusWorld: Float
+): Pair<Pt2D, Boolean> {
+    var bestPt = worldTap
+    var bestDist = snapRadiusWorld
+
+    fun consider(pt: Pt2D) {
+        val d = hypot(worldTap.x - pt.x, worldTap.y - pt.y)
+        if (d < bestDist) {
+            bestDist = d
+            bestPt = pt
+        }
+    }
+
+    for (ent in entities) {
+        when (ent) {
+            is DxfEntity.LineEntity -> {
+                consider(ent.start)
+                consider(ent.end)
+            }
+            is DxfEntity.PolylineEntity -> {
+                ent.points.forEach(::consider)
+            }
+            is DxfEntity.CircleEntity -> {
+                consider(ent.center)
+            }
+            is DxfEntity.ArcEntity -> {
+                consider(ent.center)
+                val sRad = ent.startAngleDeg * (PI / 180.0).toFloat()
+                val eRad = ent.endAngleDeg * (PI / 180.0).toFloat()
+                consider(Pt2D(ent.center.x + ent.radius * cos(sRad), ent.center.y + ent.radius * sin(sRad)))
+                consider(Pt2D(ent.center.x + ent.radius * cos(eRad), ent.center.y + ent.radius * sin(eRad)))
+            }
+            is DxfEntity.TextEntity -> Unit
+        }
+    }
+
+    return bestPt to (bestDist < snapRadiusWorld)
+}
+
 private fun formatEntityDetail(entity: DxfEntity): String = when (entity) {
     is DxfEntity.LineEntity -> {
         val len = hypot(entity.end.x - entity.start.x, entity.end.y - entity.start.y)
@@ -632,18 +779,32 @@ fun CadCanvasView(
     activeTool: CanvasTool,
     measureStart: Pt2D?,
     measureEnd: Pt2D?,
-    onMeasurePoint: (Pt2D) -> Unit,
+    onMeasurePoint: (Pt2D, Boolean) -> Unit,
+    drawStart: Pt2D?,
+    onDrawLinePoint: (Pt2D, Boolean) -> Unit,
+    snappedPoint: Pt2D?,
     fitTrigger: Int,
     modifier: Modifier = Modifier
 ) {
     var scale by remember { mutableFloatStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
     var canvasSize by remember { mutableStateOf(Size.Zero) }
+    var lastAutoFitKey by remember { mutableStateOf("") }
 
-    val textPaint = remember {
+    val dashedEffect = remember { PathEffect.dashPathEffect(floatArrayOf(16f, 10f), 0f) }
+    val fixedTextPaint = remember {
         Paint().apply {
             isAntiAlias = true
+            textSize = 34f
             color = android.graphics.Color.parseColor("#FDE68A")
+        }
+    }
+    val fixedDashPaint = remember {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2.2f
+            color = android.graphics.Color.parseColor("#38BDF8")
+            pathEffect = DashPathEffect(floatArrayOf(16f, 10f), 0f)
         }
     }
 
@@ -651,7 +812,8 @@ fun CadCanvasView(
         if (size.width <= 0f || size.height <= 0f) return
         val spanX = max(m.maxX - m.minX, 1e-3f)
         val spanY = max(m.maxY - m.minY, 1e-3f)
-        val targetScale = min(size.width / spanX, size.height / spanY) * 0.85f
+        // 最大化适配画面，留出 4% 边距
+        val targetScale = min(size.width / spanX, size.height / spanY) * 0.96f
         val cx = (m.minX + m.maxX) * 0.5f
         val cy = (m.minY + m.maxY) * 0.5f
         scale = targetScale
@@ -661,10 +823,15 @@ fun CadCanvasView(
         )
     }
 
+    // 仅在加载新模型、点击“居中”或画布尺寸刚就绪时适配，测距/画线/切换工具时不重置缩放
     LaunchedEffect(model, fitTrigger, canvasSize) {
         val currentModel = model ?: return@LaunchedEffect
         if (canvasSize.width > 0f && canvasSize.height > 0f) {
-            fitToScreen(currentModel, canvasSize)
+            val key = "${currentModel.hashCode()}_${fitTrigger}_${canvasSize.width.toInt()}x${canvasSize.height.toInt()}"
+            if (key != lastAutoFitKey) {
+                lastAutoFitKey = key
+                fitToScreen(currentModel, canvasSize)
+            }
         }
     }
 
@@ -724,9 +891,17 @@ fun CadCanvasView(
                 detectTapGestures { tapPos ->
                     val currentModel = model ?: return@detectTapGestures
                     val worldTap = screenToWorld(tapPos)
+                    val snapRadiusWorld = 36f / max(scale, 1e-4f)
 
                     if (activeTool == CanvasTool.MEASURE) {
-                        onMeasurePoint(worldTap)
+                        val (snapped, hitSnap) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
+                        onMeasurePoint(snapped, hitSnap)
+                        return@detectTapGestures
+                    }
+
+                    if (activeTool == CanvasTool.DRAW_LINE) {
+                        val (snapped, hitSnap) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
+                        onDrawLinePoint(snapped, hitSnap)
                         return@detectTapGestures
                     }
 
@@ -801,10 +976,12 @@ fun CadCanvasView(
             val currentModel = model ?: return@Canvas
             val normalEntities = currentModel.entities.filter { it.id != selectedId }
             val selectedEntities = currentModel.entities.filter { it.id == selectedId }
+            val nativeCanvas = drawContext.canvas.nativeCanvas
 
             fun renderEntity(ent: DxfEntity, isSelected: Boolean) {
                 val strokeColor = if (isSelected) Color(0xFFFACC15) else Color(0xFF38BDF8)
                 val strokeWidth = if (isSelected) 5.5f else 2.2f
+                val effect: PathEffect? = if (!isSelected && ent.isInternal) dashedEffect else null
 
                 when (ent) {
                     is DxfEntity.LineEntity -> {
@@ -815,7 +992,8 @@ fun CadCanvasView(
                             start = p1,
                             end = p2,
                             strokeWidth = strokeWidth,
-                            cap = StrokeCap.Round
+                            cap = StrokeCap.Round,
+                            pathEffect = effect
                         )
                         if (isSelected) {
                             drawCircle(color = Color(0xFFFB923C), radius = 7f, center = p1)
@@ -837,7 +1015,11 @@ fun CadCanvasView(
                             drawPath(
                                 path = path,
                                 color = strokeColor,
-                                style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
+                                style = Stroke(
+                                    width = strokeWidth,
+                                    cap = StrokeCap.Round,
+                                    pathEffect = effect
+                                )
                             )
                             if (isSelected) {
                                 ent.points.forEach { pt ->
@@ -857,7 +1039,7 @@ fun CadCanvasView(
                             color = strokeColor,
                             radius = rPx,
                             center = c,
-                            style = Stroke(width = strokeWidth)
+                            style = Stroke(width = strokeWidth, pathEffect = effect)
                         )
                         if (isSelected) {
                             drawCircle(color = Color(0xFFFB923C), radius = 6f, center = c)
@@ -878,27 +1060,26 @@ fun CadCanvasView(
                             useCenter = false,
                             topLeft = topLeft,
                             size = Size(rPx * 2f, rPx * 2f),
-                            style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
+                            style = Stroke(width = strokeWidth, cap = StrokeCap.Round, pathEffect = effect)
                         )
                     }
                     is DxfEntity.TextEntity -> {
                         if (!showTexts) return
                         val posPx = worldToScreen(ent.position)
-                        val fontPx = (ent.height * scale).coerceIn(22f, 64f)
-                        textPaint.textSize = fontPx
-                        textPaint.color = if (isSelected) {
+                        // 固定屏幕字号，不随裁片放大缩小变化
+                        fixedTextPaint.textSize = 32f
+                        fixedTextPaint.color = if (isSelected) {
                             android.graphics.Color.parseColor("#FACC15")
                         } else {
                             android.graphics.Color.parseColor("#FDE68A")
                         }
-                        val canvas = drawContext.canvas.nativeCanvas
                         val linesOfText = ent.text.split("\n")
                         linesOfText.forEachIndexed { idx, line ->
-                            canvas.drawText(
+                            nativeCanvas.drawText(
                                 line,
                                 posPx.x,
-                                posPx.y + idx * fontPx * 1.2f,
-                                textPaint
+                                posPx.y + idx * 38f,
+                                fixedTextPaint
                             )
                         }
                     }
@@ -923,6 +1104,21 @@ fun CadCanvasView(
                     drawCircle(color = Color(0xFF34D399), radius = 8f, center = p2)
                 }
             }
+
+            if (drawStart != null) {
+                val p1 = worldToScreen(drawStart)
+                drawCircle(color = Color(0xFFF472B6), radius = 8f, center = p1)
+            }
+
+            if (snappedPoint != null) {
+                val sp = worldToScreen(snappedPoint)
+                drawCircle(
+                    color = Color(0xFF22D3EE),
+                    radius = 14f,
+                    center = sp,
+                    style = Stroke(width = 3f)
+                )
+            }
         }
     }
 }
@@ -945,6 +1141,9 @@ class MainActivity : ComponentActivity() {
                     var activeTool by remember { mutableStateOf(CanvasTool.SELECT) }
                     var measureStart by remember { mutableStateOf<Pt2D?>(null) }
                     var measureEnd by remember { mutableStateOf<Pt2D?>(null) }
+                    var drawStart by remember { mutableStateOf<Pt2D?>(null) }
+                    var snappedPoint by remember { mutableStateOf<Pt2D?>(null) }
+                    var nextCustomId by remember { mutableIntStateOf(100000) }
 
                     fun loadDxfUri(uri: Uri) {
                         try {
@@ -954,6 +1153,8 @@ class MainActivity : ComponentActivity() {
                                 selectedId = -1
                                 measureStart = null
                                 measureEnd = null
+                                drawStart = null
+                                snappedPoint = null
                                 fitTrigger++
                                 val textCount = parsed.entities.count { it is DxfEntity.TextEntity }
                                 statusText = when {
@@ -1009,11 +1210,12 @@ class MainActivity : ComponentActivity() {
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Button(onClick = { picker.launch(arrayOf("*/*")) }) {
-                                Text("打开 DXF")
+                                Text("打开 DXF", fontSize = 13.sp)
                             }
                             Text(
                                 text = statusText,
                                 color = Color.White,
+                                fontSize = 13.sp,
                                 modifier = Modifier.padding(horizontal = 8.dp)
                             )
                             Button(onClick = {
@@ -1021,7 +1223,7 @@ class MainActivity : ComponentActivity() {
                                     fitTrigger++
                                 }
                             }) {
-                                Text("居中")
+                                Text("居中", fontSize = 13.sp)
                             }
                         }
 
@@ -1029,6 +1231,7 @@ class MainActivity : ComponentActivity() {
                             Text(
                                 text = formatEntityDetail(selectedEntity),
                                 color = Color(0xFFFACC15),
+                                fontSize = 13.sp,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .background(Color(0xFF172033))
@@ -1043,7 +1246,7 @@ class MainActivity : ComponentActivity() {
                                 selectedId = id
                                 val hit = model?.entities?.firstOrNull { it.id == id }
                                 statusText = if (hit != null) {
-                                    "已选中 #${hit.id} (图层 ${hit.layer})"
+                                    "已选中 #${hit.id} (${hit.layer})"
                                 } else {
                                     val textCount = model?.entities?.count { it is DxfEntity.TextEntity } ?: 0
                                     "图元: ${model?.entities?.size ?: 0} (文字: $textCount)"
@@ -1053,17 +1256,44 @@ class MainActivity : ComponentActivity() {
                             activeTool = activeTool,
                             measureStart = measureStart,
                             measureEnd = measureEnd,
-                            onMeasurePoint = { pt ->
+                            onMeasurePoint = { pt, hitSnap ->
+                                snappedPoint = if (hitSnap) pt else null
                                 if (measureStart == null || measureEnd != null) {
                                     measureStart = pt
                                     measureEnd = null
-                                    statusText = "测距起点已定，请点第二点"
+                                    statusText = if (hitSnap) "起点已吸附，点第二点" else "起点已定，点第二点"
                                 } else {
                                     measureEnd = pt
                                     val dist = hypot(pt.x - measureStart!!.x, pt.y - measureStart!!.y)
-                                    statusText = String.format(Locale.US, "两点距离: %.2f", dist)
+                                    statusText = String.format(
+                                        Locale.US,
+                                        "距离: %.2f%s",
+                                        dist,
+                                        if (hitSnap) " [吸附]" else ""
+                                    )
                                 }
                             },
+                            drawStart = drawStart,
+                            onDrawLinePoint = { pt, hitSnap ->
+                                snappedPoint = if (hitSnap) pt else null
+                                val current = model ?: return@CadCanvasView
+                                if (drawStart == null) {
+                                    drawStart = pt
+                                    statusText = if (hitSnap) "画线起点已吸附" else "画线起点已定"
+                                } else {
+                                    val newLine = DxfEntity.LineEntity(
+                                        id = nextCustomId++,
+                                        layer = "CUSTOM_LINE",
+                                        start = drawStart!!,
+                                        end = pt,
+                                        isInternal = false
+                                    )
+                                    model = current.copy(entities = current.entities + newLine)
+                                    drawStart = null
+                                    statusText = if (hitSnap) "已添加线段 [吸附]" else "已添加线段"
+                                }
+                            },
+                            snappedPoint = snappedPoint,
                             fitTrigger = fitTrigger,
                             modifier = Modifier.weight(1f)
                         )
@@ -1073,8 +1303,8 @@ class MainActivity : ComponentActivity() {
                                 .fillMaxWidth()
                                 .background(Color(0xFF1E293B))
                                 .navigationBarsPadding()
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Button(
@@ -1083,7 +1313,7 @@ class MainActivity : ComponentActivity() {
                                     containerColor = if (showTexts) Color(0xFF2563EB) else Color(0xFF334155)
                                 )
                             ) {
-                                Text(if (showTexts) "文字: 开" else "文字: 关")
+                                Text(if (showTexts) "文字:开" else "文字:关", fontSize = 12.sp)
                             }
 
                             Button(
@@ -1092,19 +1322,45 @@ class MainActivity : ComponentActivity() {
                                         activeTool = CanvasTool.SELECT
                                         measureStart = null
                                         measureEnd = null
-                                        statusText = "已切回选择模式"
+                                        snappedPoint = null
+                                        statusText = "选择模式"
                                     } else {
                                         activeTool = CanvasTool.MEASURE
+                                        drawStart = null
                                         measureStart = null
                                         measureEnd = null
-                                        statusText = "测距模式：依次点击两点"
+                                        snappedPoint = null
+                                        statusText = "测距模式（支持点吸附）"
                                     }
                                 },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = if (activeTool == CanvasTool.MEASURE) Color(0xFF059669) else Color(0xFF334155)
                                 )
                             ) {
-                                Text(if (activeTool == CanvasTool.MEASURE) "退出测距" else "两点测距")
+                                Text("测距", fontSize = 12.sp)
+                            }
+
+                            Button(
+                                onClick = {
+                                    if (activeTool == CanvasTool.DRAW_LINE) {
+                                        activeTool = CanvasTool.SELECT
+                                        drawStart = null
+                                        snappedPoint = null
+                                        statusText = "选择模式"
+                                    } else {
+                                        activeTool = CanvasTool.DRAW_LINE
+                                        measureStart = null
+                                        measureEnd = null
+                                        drawStart = null
+                                        snappedPoint = null
+                                        statusText = "画线模式（支持点吸附）"
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (activeTool == CanvasTool.DRAW_LINE) Color(0xFFD97706) else Color(0xFF334155)
+                                )
+                            ) {
+                                Text("画线", fontSize = 12.sp)
                             }
 
                             Button(
@@ -1112,13 +1368,16 @@ class MainActivity : ComponentActivity() {
                                     selectedId = -1
                                     measureStart = null
                                     measureEnd = null
+                                    drawStart = null
+                                    snappedPoint = null
+                                    activeTool = CanvasTool.SELECT
                                     fitTrigger++
                                 },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = Color(0xFF334155)
                                 )
                             ) {
-                                Text("重置")
+                                Text("重置", fontSize = 12.sp)
                             }
                         }
                     }
