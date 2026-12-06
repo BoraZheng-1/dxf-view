@@ -151,7 +151,7 @@ enum class CanvasTool {
     DRAW_ARC
 }
 
-private fun computeBounds(entities: List<DxfEntity>): Pair<FloatArray, Boolean> {
+private fun computeBounds(entities: List<DxfEntity>): FloatArray {
     var minX = Float.POSITIVE_INFINITY
     var minY = Float.POSITIVE_INFINITY
     var maxX = Float.NEGATIVE_INFINITY
@@ -166,13 +166,15 @@ private fun computeBounds(entities: List<DxfEntity>): Pair<FloatArray, Boolean> 
         }
     }
 
-    entities.forEach { ent ->
+    for (ent in entities) {
         when (ent) {
             is DxfEntity.LineEntity -> {
                 includePt(ent.start)
                 includePt(ent.end)
             }
-            is DxfEntity.PolylineEntity -> ent.points.forEach(::includePt)
+            is DxfEntity.PolylineEntity -> {
+                for (pt in ent.points) includePt(pt)
+            }
             is DxfEntity.CircleEntity -> {
                 includePt(Pt2D(ent.center.x - ent.radius, ent.center.y - ent.radius))
                 includePt(Pt2D(ent.center.x + ent.radius, ent.center.y + ent.radius))
@@ -188,9 +190,9 @@ private fun computeBounds(entities: List<DxfEntity>): Pair<FloatArray, Boolean> 
     }
 
     if (!minX.isFinite()) {
-        return floatArrayOf(0f, 0f, 100f, 100f) to false
+        return floatArrayOf(0f, 0f, 100f, 100f)
     }
-    return floatArrayOf(minX, minY, maxX, maxY) to true
+    return floatArrayOf(minX, minY, maxX, maxY)
 }
 
 private fun scaleModel(model: DxfModel, ratio: Float): DxfModel {
@@ -218,7 +220,7 @@ private fun scaleModel(model: DxfModel, ratio: Float): DxfModel {
             )
         }
     }
-    val (b, _) = computeBounds(scaledEntities)
+    val b = computeBounds(scaledEntities)
     return model.copy(
         entities = scaledEntities,
         minX = b[0],
@@ -773,7 +775,7 @@ private object DxfParser {
         }
         flushEntity()
 
-        val (b, _) = computeBounds(entities)
+        val b = computeBounds(entities)
         return DxfModel(entities, b[0], b[1], b[2], b[3], isBinaryDxf = false)
     }
 
@@ -786,7 +788,7 @@ private object DxfParser {
         pair(0, "SECTION")
         pair(2, "ENTITIES")
 
-        model.entities.forEach { ent ->
+        for (ent in model.entities) {
             when (ent) {
                 is DxfEntity.LineEntity -> {
                     pair(0, "LINE")
@@ -804,7 +806,7 @@ private object DxfParser {
                         pair(8, ent.layer)
                         pair(90, ent.points.size)
                         pair(70, if (ent.closed) 1 else 0)
-                        ent.points.forEach { p ->
+                        for (p in ent.points) {
                             pair(10, p.x)
                             pair(20, p.y)
                         }
@@ -886,7 +888,7 @@ private object DxfParser {
             return xPt to yPt
         }
 
-        model.entities.forEach { ent ->
+        for (ent in model.entities) {
             val p = if (ent.isInternal) dashPaint else paint
             when (ent) {
                 is DxfEntity.LineEntity -> {
@@ -971,7 +973,7 @@ private fun snapToNearestPoint(
                 consider(ent.end)
             }
             is DxfEntity.PolylineEntity -> {
-                ent.points.forEach(::consider)
+                for (pt in ent.points) consider(pt)
             }
             is DxfEntity.CircleEntity -> {
                 consider(ent.center)
@@ -1216,67 +1218,67 @@ fun CadCanvasView(
             )
 
             val currentModel = model ?: return@Canvas
-            val normalEntities = currentModel.entities.filter { it.id != selectedId }
-            val selectedEntities = currentModel.entities.filter { it.id == selectedId }
             val nativeCanvas = drawContext.canvas.nativeCanvas
 
-            fun renderEntity(ent: DxfEntity, isSelected: Boolean) {
+            for (ent in currentModel.entities) {
+                val isSelected = ent.id == selectedId
                 val strokeColor = if (isSelected) Color(0xFFFACC15) else Color(0xFF38BDF8)
                 val strokeWidth = if (isSelected) 5.5f else 2.2f
                 val effect: PathEffect? = if (!isSelected && ent.isInternal) dashedEffect else null
 
-                when (ent) {
-                    is DxfEntity.LineEntity -> {
-                        val p1 = worldToScreen(ent.start)
-                        val p2 = worldToScreen(ent.end)
-                        drawLine(
+                if (ent is DxfEntity.LineEntity) {
+                    val p1 = worldToScreen(ent.start)
+                    val p2 = worldToScreen(ent.end)
+                    drawLine(
+                        color = strokeColor,
+                        start = p1,
+                        end = p2,
+                        strokeWidth = strokeWidth,
+                        cap = StrokeCap.Round,
+                        pathEffect = effect
+                    )
+                    if (isSelected) {
+                        drawCircle(color = Color(0xFFFB923C), radius = 7f, center = p1)
+                        drawCircle(color = Color(0xFFFB923C), radius = 7f, center = p2)
+                    }
+                } else if (ent is DxfEntity.PolylineEntity) {
+                    if (ent.points.size >= 2) {
+                        val path = Path()
+                        val firstPt = worldToScreen(ent.points.first())
+                        path.moveTo(firstPt.x, firstPt.y)
+                        for (i in 1 until ent.points.size) {
+                            val pt = worldToScreen(ent.points[i])
+                            path.lineTo(pt.x, pt.y)
+                        }
+                        if (ent.closed) path.close()
+                        drawPath(
+                            path = path,
                             color = strokeColor,
-                            start = p1,
-                            end = p2,
-                            strokeWidth = strokeWidth,
-                            cap = StrokeCap.Round,
-                            pathEffect = effect
+                            style = Stroke(width = strokeWidth, cap = StrokeCap.Round, pathEffect = effect)
                         )
-                        if (isSelected) {
-                            drawCircle(color = Color(0xFFFB923C), radius = 7f, center = p1)
-                            drawCircle(color = Color(0xFFFB923C), radius = 7f, center = p2)
-                        }
                     }
-                    is DxfEntity.PolylineEntity -> {
-                        if (ent.points.size >= 2) {
-                            val path = Path()
-                            val firstPt = worldToScreen(ent.points.first())
-                            path.moveTo(firstPt.x, firstPt.y)
-                            for (i in 1 until ent.points.size) {
-                                val pt = worldToScreen(ent.points[i])
-                                path.lineTo(pt.x, pt.y)
-                            }
-                            if (ent.closed) {
-                                path.close()
-                            }
-                            drawPath(
-                                path = path,
-                                color = strokeColor,
-                                style = Stroke(
-                                    width = strokeWidth,
-                                    cap = StrokeCap.Round,
-                                    pathEffect = effect
-                                )
-                            )
-                            if (isSelected) {
-                                ent.points.forEach { pt ->
-                                    drawCircle(
-                                        color = Color(0xFFFB923C),
-                                        radius = 6f,
-                                        center = worldToScreen(pt)
-                                    )
-                                }
-                            }
-                        }
+                } else if (ent is DxfEntity.CircleEntity) {
+                    val c = worldToScreen(ent.center)
+                    val rPx = max(ent.radius * scale, 1.5f)
+                    drawCircle(
+                        color = strokeColor,
+                        radius = rPx,
+                        center = c,
+                        style = Stroke(width = strokeWidth, pathEffect = effect)
+                    )
+                } else if (ent is DxfEntity.ArcEntity) {
+                    val c = worldToScreen(ent.center)
+                    val rPx = max(ent.radius * scale, 1.5f)
+                    val sweep = (ent.endAngleDeg - ent.startAngleDeg).let { diff ->
+                        val norm = diff % 360f
+                        if (norm <= 0f) norm + 360f else norm
                     }
-                    is DxfEntity.CircleEntity -> {
-                        val c = worldToScreen(ent.center)
-                        val rPx = max(ent.radius * scale, 1.5f)
-                        drawCircle(
-                            color = strokeColor,
-                            radius = rP
+                    drawArc(
+                        color = strokeColor,
+                        startAngle = -ent.endAngleDeg,
+                        sweepAngle = sweep,
+                        useCenter = false,
+                        topLeft = Offset(c.x - rPx, c.y - rPx),
+                        size = Size(rPx * 2f, rPx * 2f),
+                        style = Stroke(width = strokeWidth, cap = StrokeCap.Round, pathEffect = effect)
+               
