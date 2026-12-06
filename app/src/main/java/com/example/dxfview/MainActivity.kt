@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -1264,13 +1263,13 @@ fun CadCanvasView(
                     if (activeTool == CanvasTool.MEASURE) {
                         val (snapped, hitSnap) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
                         onMeasurePoint(snapped, hitSnap)
-                        return @detectTapGestures
+                        return@detectTapGestures
                     }
 
                     if (activeTool == CanvasTool.DRAW_LINE || activeTool == CanvasTool.DRAW_ARC) {
                         val (snapped, hitSnap) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
                         onDrawPoint(snapped, hitSnap)
-                        return @detectTapGestures
+                        return@detectTapGestures
                     }
 
                     val hitToleranceWorld = 28f / max(scale, 1e-4f)
