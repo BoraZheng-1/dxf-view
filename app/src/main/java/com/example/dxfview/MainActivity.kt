@@ -25,16 +25,17 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -59,8 +60,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -92,17 +95,33 @@ enum class LengthUnit(val label: String, val mmFactor: Float) {
     }
 }
 
+enum class DrawColorPreset(val label: String, val color: Color, val dxfColorIndex: Int) {
+    RED("红", Color(0xFFEF4444), 1),
+    YELLOW("黄", Color(0xFFFACC15), 2),
+    GREEN("绿", Color(0xFF22C55E), 3);
+
+    fun next(): DrawColorPreset = when (this) {
+        RED -> YELLOW
+        YELLOW -> GREEN
+        GREEN -> RED
+    }
+}
+
 sealed class DxfEntity {
     abstract val id: Int
     abstract val layer: String
     abstract val isInternal: Boolean
+    abstract val colorArgb: Int?
+    abstract val dxfColorIndex: Int?
 
     data class LineEntity(
         override val id: Int,
         override val layer: String,
         val start: Pt2D,
         val end: Pt2D,
-        override val isInternal: Boolean = false
+        override val isInternal: Boolean = false,
+        override val colorArgb: Int? = null,
+        override val dxfColorIndex: Int? = null
     ) : DxfEntity()
 
     data class PolylineEntity(
@@ -110,7 +129,9 @@ sealed class DxfEntity {
         override val layer: String,
         val points: List<Pt2D>,
         val closed: Boolean,
-        override val isInternal: Boolean = false
+        override val isInternal: Boolean = false,
+        override val colorArgb: Int? = null,
+        override val dxfColorIndex: Int? = null
     ) : DxfEntity()
 
     data class CircleEntity(
@@ -118,7 +139,9 @@ sealed class DxfEntity {
         override val layer: String,
         val center: Pt2D,
         val radius: Float,
-        override val isInternal: Boolean = true
+        override val isInternal: Boolean = true,
+        override val colorArgb: Int? = null,
+        override val dxfColorIndex: Int? = null
     ) : DxfEntity()
 
     data class ArcEntity(
@@ -128,7 +151,9 @@ sealed class DxfEntity {
         val radius: Float,
         val startAngleDeg: Float,
         val endAngleDeg: Float,
-        override val isInternal: Boolean = false
+        override val isInternal: Boolean = false,
+        override val colorArgb: Int? = null,
+        override val dxfColorIndex: Int? = null
     ) : DxfEntity()
 
     data class TextEntity(
@@ -138,7 +163,9 @@ sealed class DxfEntity {
         val text: String,
         val height: Float,
         val rotationDeg: Float,
-        override val isInternal: Boolean = false
+        override val isInternal: Boolean = false,
+        override val colorArgb: Int? = null,
+        override val dxfColorIndex: Int? = null
     ) : DxfEntity()
 }
 
@@ -237,44 +264,84 @@ private fun scaleModel(model: DxfModel, ratio: Float): DxfModel {
     )
 }
 
-private fun createArcFromThreePoints(p1: Pt2D, p2: Pt2D, p3: Pt2D): DxfEntity.ArcEntity? {
-    val x1 = p1.x.toDouble()
-    val y1 = p1.y.toDouble()
-    val x2 = p2.x.toDouble()
-    val y2 = p2.y.toDouble()
-    val x3 = p3.x.toDouble()
-    val y3 = p3.y.toDouble()
+private fun buildMultiPointArcPolyline(
+    id: Int,
+    layer: String,
+    pts: List<Pt2D>,
+    colorArgb: Int?,
+    dxfColorIndex: Int?
+): DxfEntity.PolylineEntity? {
+    if (pts.size < 3) return null
+    val sampled = ArrayList<Pt2D>()
 
-    val d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
-    if (abs(d) < 1e-7) return null
+    for (segIdx in 0..(pts.size - 3)) {
+        val p1 = pts[segIdx]
+        val p2 = pts[segIdx + 1]
+        val p3 = pts[segIdx + 2]
 
-    val ux = ((x1 * x1 + y1 * y1) * (y2 - y3) + (x2 * x2 + y2 * y2) * (y3 - y1) + (x3 * x3 + y3 * y3) * (y1 - y2)) / d
-    val uy = ((x1 * x1 + y1 * y1) * (x3 - x2) + (x2 * x2 + y2 * y2) * (x1 - x3) + (x3 * x3 + y3 * y3) * (x2 - x1)) / d
+        val x1 = p1.x.toDouble()
+        val y1 = p1.y.toDouble()
+        val x2 = p2.x.toDouble()
+        val y2 = p2.y.toDouble()
+        val x3 = p3.x.toDouble()
+        val y3 = p3.y.toDouble()
 
-    val r = hypot(x1 - ux, y1 - uy).toFloat()
-    if (r <= 1e-4f) return null
+        val d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+        if (abs(d) < 1e-7) {
+            if (sampled.isEmpty()) sampled.add(p1)
+            sampled.add(p2)
+            sampled.add(p3)
+            continue
+        }
 
-    fun deg(x: Double, y: Double): Float {
-        val a = Math.toDegrees(atan2(y - uy, x - ux)).toFloat()
-        return if (a < 0f) a + 360f else a
+        val ux = ((x1 * x1 + y1 * y1) * (y2 - y3) + (x2 * x2 + y2 * y2) * (y3 - y1) + (x3 * x3 + y3 * y3) * (y1 - y2)) / d
+        val uy = ((x1 * x1 + y1 * y1) * (x3 - x2) + (x2 * x2 + y2 * y2) * (x1 - x3) + (x3 * x3 + y3 * y3) * (x2 - x1)) / d
+        val r = hypot(x1 - ux, y1 - uy)
+
+        fun deg(x: Double, y: Double): Double {
+            val a = Math.toDegrees(atan2(y - uy, x - ux))
+            return if (a < 0.0) a + 360.0 else a
+        }
+
+        val a1 = deg(x1, y1)
+        val a2 = deg(x2, y2)
+        val a3 = deg(x3, y3)
+
+        fun ccwDiff(from: Double, to: Double): Double {
+            val diff = (to - from) % 360.0
+            return if (diff < 0.0) diff + 360.0 else diff
+        }
+
+        val ccw12 = ccwDiff(a1, a2)
+        val ccw13 = ccwDiff(a1, a3)
+        val goesCcw = ccw12 <= ccw13
+        val totalSweep = if (goesCcw) ccw13 else (360.0 - ccw13)
+
+        val steps = 16
+        val startIdx = if (sampled.isEmpty()) 0 else 1
+        for (s in startIdx..steps) {
+            val frac = s.toDouble() / steps.toDouble()
+            val curDeg = if (goesCcw) a1 + totalSweep * frac else a1 - totalSweep * frac
+            val rad = Math.toRadians(curDeg)
+            sampled.add(
+                Pt2D(
+                    x = (ux + r * cos(rad)).toFloat(),
+                    y = (uy + r * sin(rad)).toFloat()
+                )
+            )
+        }
     }
 
-    val a1 = deg(x1, y1)
-    val a2 = deg(x2, y2)
-    val a3 = deg(x3, y3)
-
-    fun ccwDiff(from: Float, to: Float): Float {
-        val diff = (to - from) % 360f
-        return if (diff < 0f) diff + 360f else diff
-    }
-
-    val ccw12 = ccwDiff(a1, a2)
-    val ccw13 = ccwDiff(a1, a3)
-    return if (ccw12 <= ccw13) {
-        DxfEntity.ArcEntity(0, "CUSTOM_ARC", Pt2D(ux.toFloat(), uy.toFloat()), r, a1, a3)
-    } else {
-        DxfEntity.ArcEntity(0, "CUSTOM_ARC", Pt2D(ux.toFloat(), uy.toFloat()), r, a3, a1)
-    }
+    if (sampled.size < 2) return null
+    return DxfEntity.PolylineEntity(
+        id = id,
+        layer = layer,
+        points = sampled,
+        closed = false,
+        isInternal = false,
+        colorArgb = colorArgb,
+        dxfColorIndex = dxfColorIndex
+    )
 }
 
 private object DxfParser {
@@ -340,6 +407,13 @@ private object DxfParser {
             return false
         }
         return !isClosed
+    }
+
+    private fun aciToArgb(aci: Int?): Int? = when (aci) {
+        1 -> Color(0xFFEF4444).toArgb()
+        2 -> Color(0xFFFACC15).toArgb()
+        3 -> Color(0xFF22C55E).toArgb()
+        else -> null
     }
 
     private fun sampleEllipse(
@@ -424,6 +498,8 @@ private object DxfParser {
                 strVal(code, default.toString()).toIntOrNull() ?: default
 
             val layer = strVal(8, "0")
+            val rawColor = pairs.firstOrNull { it.first == 62 }?.second?.toIntOrNull()
+            val mappedColor = aciToArgb(rawColor)
 
             when (type) {
                 "LINE" -> {
@@ -435,7 +511,9 @@ private object DxfParser {
                             layer = layer,
                             start = p1,
                             end = p2,
-                            isInternal = isInternalLayer(layer, isClosed = false)
+                            isInternal = isInternalLayer(layer, isClosed = false),
+                            colorArgb = mappedColor,
+                            dxfColorIndex = rawColor
                         )
                     )
                 }
@@ -461,7 +539,9 @@ private object DxfParser {
                                 layer = layer,
                                 points = pts,
                                 closed = closed,
-                                isInternal = isInternalLayer(layer, isClosed = closed)
+                                isInternal = isInternalLayer(layer, isClosed = closed),
+                                colorArgb = mappedColor,
+                                dxfColorIndex = rawColor
                             )
                         )
                     }
@@ -474,7 +554,9 @@ private object DxfParser {
                             layer = layer,
                             points = mutableListOf(),
                             closed = closed,
-                            isInternal = isInternalLayer(layer, isClosed = closed)
+                            isInternal = isInternalLayer(layer, isClosed = closed),
+                            colorArgb = mappedColor,
+                            dxfColorIndex = rawColor
                         )
                     )
                 }
@@ -494,7 +576,9 @@ private object DxfParser {
                                 layer = layer,
                                 center = Pt2D(floatVal(10), floatVal(20)),
                                 radius = r,
-                                isInternal = true
+                                isInternal = true,
+                                colorArgb = mappedColor,
+                                dxfColorIndex = rawColor
                             )
                         )
                     }
@@ -510,7 +594,9 @@ private object DxfParser {
                                 radius = r,
                                 startAngleDeg = floatVal(50),
                                 endAngleDeg = floatVal(51),
-                                isInternal = isInternalLayer(layer, isClosed = false)
+                                isInternal = isInternalLayer(layer, isClosed = false),
+                                colorArgb = mappedColor,
+                                dxfColorIndex = rawColor
                             )
                         )
                     }
@@ -534,7 +620,9 @@ private object DxfParser {
                                 text = filtered,
                                 height = h,
                                 rotationDeg = floatVal(50, 0f),
-                                isInternal = false
+                                isInternal = false,
+                                colorArgb = mappedColor,
+                                dxfColorIndex = rawColor
                             )
                         )
                     }
@@ -562,7 +650,9 @@ private object DxfParser {
                                 text = cleaned,
                                 height = h,
                                 rotationDeg = rotDeg,
-                                isInternal = false
+                                isInternal = false,
+                                colorArgb = mappedColor,
+                                dxfColorIndex = rawColor
                             )
                         )
                     }
@@ -586,7 +676,9 @@ private object DxfParser {
                                 layer = layer,
                                 points = pts,
                                 closed = isFull,
-                                isInternal = isInternalLayer(layer, isClosed = isFull)
+                                isInternal = isInternalLayer(layer, isClosed = isFull),
+                                colorArgb = mappedColor,
+                                dxfColorIndex = rawColor
                             )
                         )
                     }
@@ -613,7 +705,9 @@ private object DxfParser {
                                 layer = layer,
                                 points = ctrlPts,
                                 closed = closed,
-                                isInternal = isInternalLayer(layer, isClosed = closed)
+                                isInternal = isInternalLayer(layer, isClosed = closed),
+                                colorArgb = mappedColor,
+                                dxfColorIndex = rawColor
                             )
                         )
                     }
@@ -640,6 +734,8 @@ private object DxfParser {
 
                     blocks[blockName]?.forEach { bEnt ->
                         val mappedLayer = if (bEnt.layer == "0") layer else bEnt.layer
+                        val effArgb = bEnt.colorArgb ?: mappedColor
+                        val effIdx = bEnt.dxfColorIndex ?: rawColor
                         when (bEnt) {
                             is DxfEntity.LineEntity -> {
                                 targetList.add(
@@ -648,7 +744,9 @@ private object DxfParser {
                                         layer = mappedLayer,
                                         start = xform(bEnt.start),
                                         end = xform(bEnt.end),
-                                        isInternal = isInternalLayer(mappedLayer, isClosed = false)
+                                        isInternal = isInternalLayer(mappedLayer, isClosed = false),
+                                        colorArgb = effArgb,
+                                        dxfColorIndex = effIdx
                                     )
                                 )
                             }
@@ -659,7 +757,9 @@ private object DxfParser {
                                         layer = mappedLayer,
                                         points = bEnt.points.map(::xform),
                                         closed = bEnt.closed,
-                                        isInternal = isInternalLayer(mappedLayer, isClosed = bEnt.closed)
+                                        isInternal = isInternalLayer(mappedLayer, isClosed = bEnt.closed),
+                                        colorArgb = effArgb,
+                                        dxfColorIndex = effIdx
                                     )
                                 )
                             }
@@ -670,7 +770,9 @@ private object DxfParser {
                                         layer = mappedLayer,
                                         center = xform(bEnt.center),
                                         radius = bEnt.radius * abs(sx),
-                                        isInternal = true
+                                        isInternal = true,
+                                        colorArgb = effArgb,
+                                        dxfColorIndex = effIdx
                                     )
                                 )
                             }
@@ -683,7 +785,9 @@ private object DxfParser {
                                         radius = bEnt.radius * abs(sx),
                                         startAngleDeg = bEnt.startAngleDeg + rotDeg,
                                         endAngleDeg = bEnt.endAngleDeg + rotDeg,
-                                        isInternal = isInternalLayer(mappedLayer, isClosed = false)
+                                        isInternal = isInternalLayer(mappedLayer, isClosed = false),
+                                        colorArgb = effArgb,
+                                        dxfColorIndex = effIdx
                                     )
                                 )
                             }
@@ -696,7 +800,9 @@ private object DxfParser {
                                         text = bEnt.text,
                                         height = max(bEnt.height * abs(sy), 2f),
                                         rotationDeg = bEnt.rotationDeg + rotDeg,
-                                        isInternal = false
+                                        isInternal = false,
+                                        colorArgb = effArgb,
+                                        dxfColorIndex = effIdx
                                     )
                                 )
                             }
@@ -800,6 +906,7 @@ private object DxfParser {
                 is DxfEntity.LineEntity -> {
                     pair(0, "LINE")
                     pair(8, ent.layer)
+                    ent.dxfColorIndex?.let { pair(62, it) }
                     pair(10, ent.start.x)
                     pair(20, ent.start.y)
                     pair(30, 0.0)
@@ -811,6 +918,7 @@ private object DxfParser {
                     if (ent.points.size >= 2) {
                         pair(0, "LWPOLYLINE")
                         pair(8, ent.layer)
+                        ent.dxfColorIndex?.let { pair(62, it) }
                         pair(90, ent.points.size)
                         pair(70, if (ent.closed) 1 else 0)
                         for (p in ent.points) {
@@ -822,6 +930,7 @@ private object DxfParser {
                 is DxfEntity.CircleEntity -> {
                     pair(0, "CIRCLE")
                     pair(8, ent.layer)
+                    ent.dxfColorIndex?.let { pair(62, it) }
                     pair(10, ent.center.x)
                     pair(20, ent.center.y)
                     pair(30, 0.0)
@@ -830,6 +939,7 @@ private object DxfParser {
                 is DxfEntity.ArcEntity -> {
                     pair(0, "ARC")
                     pair(8, ent.layer)
+                    ent.dxfColorIndex?.let { pair(62, it) }
                     pair(10, ent.center.x)
                     pair(20, ent.center.y)
                     pair(30, 0.0)
@@ -840,6 +950,7 @@ private object DxfParser {
                 is DxfEntity.TextEntity -> {
                     pair(0, "TEXT")
                     pair(8, ent.layer)
+                    ent.dxfColorIndex?.let { pair(62, it) }
                     pair(10, ent.position.x)
                     pair(20, ent.position.y)
                     pair(30, 0.0)
@@ -856,7 +967,6 @@ private object DxfParser {
         out.flush()
     }
 
-    // 导出 1:1 物理尺寸 PDF（模型坐标按当前单位换算为 mm，再转为 pt）
     fun exportScaleOnePdf(model: DxfModel, unit: LengthUnit, out: OutputStream) {
         val b = computeBounds(model.entities, includeTexts = false)
         val minX = b[0]
@@ -1047,6 +1157,7 @@ fun CadCanvasView(
     onSelectEntity: (Int) -> Unit,
     showTexts: Boolean,
     activeTool: CanvasTool,
+    activeDrawColor: Color,
     measureStart: Pt2D?,
     measureEnd: Pt2D?,
     onMeasurePoint: (Pt2D, Boolean) -> Unit,
@@ -1085,6 +1196,7 @@ fun CadCanvasView(
     }
 
     LaunchedEffect(fitCounter) {
+        if (fitCounter <= 0) return@LaunchedEffect
         val currentModel = model ?: return@LaunchedEffect
         if (canvasSize.width > 0f && canvasSize.height > 0f) {
             fitToScreen(currentModel, canvasSize)
@@ -1152,13 +1264,13 @@ fun CadCanvasView(
                     if (activeTool == CanvasTool.MEASURE) {
                         val (snapped, hitSnap) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
                         onMeasurePoint(snapped, hitSnap)
-                        return@detectTapGestures
+                        return @detectTapGestures
                     }
 
                     if (activeTool == CanvasTool.DRAW_LINE || activeTool == CanvasTool.DRAW_ARC) {
                         val (snapped, hitSnap) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
                         onDrawPoint(snapped, hitSnap)
-                        return@detectTapGestures
+                        return @detectTapGestures
                     }
 
                     val hitToleranceWorld = 28f / max(scale, 1e-4f)
@@ -1238,9 +1350,14 @@ fun CadCanvasView(
 
             for (ent in currentModel.entities) {
                 val isSelected = ent.id == selectedId
-                val strokeColor = if (isSelected) Color(0xFFFACC15) else Color(0xFF38BDF8)
-                val strokeWidth = if (isSelected) 5.5f else 2.2f
-                val effect: PathEffect? = if (!isSelected && ent.isInternal) dashedEffect else null
+                val customColor = ent.colorArgb?.let { Color(it) }
+                val strokeColor = when {
+                    isSelected -> Color(0xFFFACC15)
+                    customColor != null -> customColor
+                    else -> Color(0xFF38BDF8)
+                }
+                val strokeWidth = if (isSelected) 5.5f else if (customColor != null) 3.2f else 2.2f
+                val effect: PathEffect? = if (!isSelected && ent.isInternal && customColor == null) dashedEffect else null
 
                 if (ent is DxfEntity.LineEntity) {
                     val p1 = worldToScreen(ent.start)
@@ -1270,7 +1387,12 @@ fun CadCanvasView(
                         drawPath(
                             path = path,
                             color = strokeColor,
-                            style = Stroke(width = strokeWidth, cap = StrokeCap.Round, pathEffect = effect)
+                            style = Stroke(
+                                width = strokeWidth,
+                                cap = StrokeCap.Round,
+                                join = StrokeJoin.Round,
+                                pathEffect = effect
+                            )
                         )
                     }
                 } else if (ent is DxfEntity.CircleEntity) {
@@ -1331,8 +1453,46 @@ fun CadCanvasView(
                 }
             }
 
-            for (pt in drawPoints) {
-                drawCircle(color = Color(0xFFF472B6), radius = 9f, center = worldToScreen(pt))
+            if (drawPoints.isNotEmpty()) {
+                if (activeTool == CanvasTool.DRAW_LINE && drawPoints.size >= 2) {
+                    val path = Path()
+                    val f = worldToScreen(drawPoints.first())
+                    path.moveTo(f.x, f.y)
+                    for (i in 1 until drawPoints.size) {
+                        val sp = worldToScreen(drawPoints[i])
+                        path.lineTo(sp.x, sp.y)
+                    }
+                    drawPath(
+                        path = path,
+                        color = activeDrawColor,
+                        style = Stroke(width = 3f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+                } else if (activeTool == CanvasTool.DRAW_ARC && drawPoints.size >= 3) {
+                    val previewArc = buildMultiPointArcPolyline(
+                        id = -999,
+                        layer = "PREVIEW",
+                        pts = drawPoints,
+                        colorArgb = activeDrawColor.toArgb(),
+                        dxfColorIndex = null
+                    )
+                    if (previewArc != null && previewArc.points.size >= 2) {
+                        val path = Path()
+                        val f = worldToScreen(previewArc.points.first())
+                        path.moveTo(f.x, f.y)
+                        for (i in 1 until previewArc.points.size) {
+                            val sp = worldToScreen(previewArc.points[i])
+                            path.lineTo(sp.x, sp.y)
+                        }
+                        drawPath(
+                            path = path,
+                            color = activeDrawColor,
+                            style = Stroke(width = 3f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                        )
+                    }
+                }
+                for (pt in drawPoints) {
+                    drawCircle(color = activeDrawColor, radius = 8f, center = worldToScreen(pt))
+                }
             }
 
             if (snappedPoint != null) {
@@ -1349,7 +1509,7 @@ fun CadCanvasView(
 }
 
 @Composable
-private fun SideToolButton(
+private fun FloatingToolButton(
     label: String,
     active: Boolean,
     activeColor: Color,
@@ -1361,13 +1521,14 @@ private fun SideToolButton(
         enabled = enabled,
         shape = RoundedCornerShape(10.dp),
         colors = ButtonDefaults.buttonColors(
-            containerColor = if (active) activeColor else Color(0xFF334155),
-            disabledContainerColor = Color(0xFF1E293B),
+            containerColor = if (active) activeColor else Color(0xCC1E293B),
+            contentColor = Color.White,
+            disabledContainerColor = Color(0x881E293B),
             disabledContentColor = Color(0xFF64748B)
         ),
         modifier = Modifier
-            .width(54.dp)
-            .height(42.dp)
+            .width(56.dp)
+            .height(40.dp)
     ) {
         Text(
             text = label,
@@ -1400,6 +1561,7 @@ class MainActivity : ComponentActivity() {
                     var showUnitPickerDialog by remember { mutableStateOf(false) }
                     var pendingUri by remember { mutableStateOf<Uri?>(null) }
 
+                    var activeColorPreset by remember { mutableStateOf(DrawColorPreset.RED) }
                     var showTexts by remember { mutableStateOf(true) }
                     var activeTool by remember { mutableStateOf(CanvasTool.SELECT) }
                     var measureStart by remember { mutableStateOf<Pt2D?>(null) }
@@ -1414,7 +1576,39 @@ class MainActivity : ComponentActivity() {
                         model = nextModel
                     }
 
-                    // DXF 原始数值按 sourceUnit 换算为目标 targetUnit
+                    fun finishCurrentDrawing() {
+                        val current = model ?: return
+                        if (activeTool == CanvasTool.DRAW_LINE && drawPoints.size >= 2) {
+                            val newPoly = DxfEntity.PolylineEntity(
+                                id = nextEntityId++,
+                                layer = "CUSTOM_LINE",
+                                points = drawPoints,
+                                closed = false,
+                                isInternal = false,
+                                colorArgb = activeColorPreset.color.toArgb(),
+                                dxfColorIndex = activeColorPreset.dxfColorIndex
+                            )
+                            commitModelChange(current.copy(entities = current.entities + newPoly))
+                            statusText = "已添加多点直线(${drawPoints.size}点)"
+                        } else if (activeTool == CanvasTool.DRAW_ARC && drawPoints.size >= 3) {
+                            val arcPoly = buildMultiPointArcPolyline(
+                                id = nextEntityId++,
+                                layer = "CUSTOM_ARC",
+                                pts = drawPoints,
+                                colorArgb = activeColorPreset.color.toArgb(),
+                                dxfColorIndex = activeColorPreset.dxfColorIndex
+                            )
+                            if (arcPoly != null) {
+                                commitModelChange(current.copy(entities = current.entities + arcPoly))
+                                statusText = "已添加多点弧线(${drawPoints.size}点)"
+                            } else {
+                                statusText = "无法生成弧线"
+                            }
+                        }
+                        drawPoints = emptyList()
+                        snappedPoint = null
+                    }
+
                     fun loadDxfUri(uri: Uri, sourceUnit: LengthUnit) {
                         try {
                             contentResolver.openInputStream(uri)?.use { stream ->
@@ -1594,7 +1788,6 @@ class MainActivity : ComponentActivity() {
                                     if (current != null) {
                                         val ratio = prevUnit.mmFactor / nextUnit.mmFactor
                                         model = scaleModel(current, ratio)
-                                        fitCounter++
                                     }
                                     statusText = "单位: ${nextUnit.label}"
                                 },
@@ -1656,70 +1849,12 @@ class MainActivity : ComponentActivity() {
                             }
                         }
 
-                        Row(
+                        Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
                                 .navigationBarsPadding()
                         ) {
-                            // 左侧工具栏：文字开关 / 测距 / 画直线
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxHeight()
-                                    .background(Color(0xFF1E293B))
-                                    .padding(horizontal = 4.dp, vertical = 8.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                SideToolButton(
-                                    label = if (showTexts) "文字开" else "文字关",
-                                    active = showTexts,
-                                    activeColor = Color(0xFF2563EB),
-                                    onClick = { showTexts = !showTexts }
-                                )
-                                SideToolButton(
-                                    label = "测距",
-                                    active = activeTool == CanvasTool.MEASURE,
-                                    activeColor = Color(0xFF059669),
-                                    onClick = {
-                                        if (activeTool == CanvasTool.MEASURE) {
-                                            activeTool = CanvasTool.SELECT
-                                            measureStart = null
-                                            measureEnd = null
-                                            snappedPoint = null
-                                            statusText = "选择模式"
-                                        } else {
-                                            activeTool = CanvasTool.MEASURE
-                                            drawPoints = emptyList()
-                                            measureStart = null
-                                            measureEnd = null
-                                            snappedPoint = null
-                                            statusText = "测距模式"
-                                        }
-                                    }
-                                )
-                                SideToolButton(
-                                    label = "直线",
-                                    active = activeTool == CanvasTool.DRAW_LINE,
-                                    activeColor = Color(0xFFD97706),
-                                    onClick = {
-                                        if (activeTool == CanvasTool.DRAW_LINE) {
-                                            activeTool = CanvasTool.SELECT
-                                            drawPoints = emptyList()
-                                            snappedPoint = null
-                                            statusText = "选择模式"
-                                        } else {
-                                            activeTool = CanvasTool.DRAW_LINE
-                                            measureStart = null
-                                            measureEnd = null
-                                            drawPoints = emptyList()
-                                            snappedPoint = null
-                                            statusText = "画直线模式"
-                                        }
-                                    }
-                                )
-                            }
-
                             CadCanvasView(
                                 model = model,
                                 selectedId = selectedId,
@@ -1732,6 +1867,7 @@ class MainActivity : ComponentActivity() {
                                 },
                                 showTexts = showTexts,
                                 activeTool = activeTool,
+                                activeDrawColor = activeColorPreset.color,
                                 measureStart = measureStart,
                                 measureEnd = measureEnd,
                                 onMeasurePoint = { pt, hitSnap ->
@@ -1755,77 +1891,178 @@ class MainActivity : ComponentActivity() {
                                 drawPoints = drawPoints,
                                 onDrawPoint = { pt, hitSnap ->
                                     snappedPoint = if (hitSnap) pt else null
-                                    val current = model ?: return@CadCanvasView
+                                    if (model == null) return@CadCanvasView
                                     if (activeTool == CanvasTool.DRAW_LINE) {
-                                        if (drawPoints.isEmpty()) {
-                                            drawPoints = listOf(pt)
-                                            statusText = if (hitSnap) "直线起点已吸附" else "直线起点已定"
-                                        } else {
-                                            val startPt = drawPoints.first()
-                                            val newLine = DxfEntity.LineEntity(
-                                                id = nextEntityId++,
-                                                layer = "CUSTOM_LINE",
-                                                start = startPt,
-                                                end = pt,
-                                                isInternal = false
-                                            )
-                                            commitModelChange(current.copy(entities = current.entities + newLine))
-                                            drawPoints = emptyList()
-                                            statusText = if (hitSnap) "已添加直线[吸附]" else "已添加直线"
-                                        }
+                                        val nextPts = drawPoints + pt
+                                        drawPoints = nextPts
+                                        statusText = "直线已点 ${nextPts.size} 点(点完成/切工具生成)"
                                     } else if (activeTool == CanvasTool.DRAW_ARC) {
                                         val nextPts = drawPoints + pt
-                                        if (nextPts.size < 3) {
-                                            drawPoints = nextPts
-                                            statusText = "弧线第 ${nextPts.size}/3 点${if (hitSnap) "[吸附]" else ""}"
+                                        drawPoints = nextPts
+                                        statusText = if (nextPts.size < 3) {
+                                            "弧线第 ${nextPts.size} 点(至少3点)"
                                         } else {
-                                            val arcEnt = createArcFromThreePoints(nextPts[0], nextPts[1], nextPts[2])
-                                            if (arcEnt != null) {
-                                                val finalized = arcEnt.copy(id = nextEntityId++)
-                                                commitModelChange(current.copy(entities = current.entities + finalized))
-                                                statusText = "已添加弧线"
-                                            } else {
-                                                statusText = "三点共线，无法生成弧线"
-                                            }
-                                            drawPoints = emptyList()
+                                            "弧线已点 ${nextPts.size} 点(点完成/切工具生成)"
                                         }
                                     }
                                 },
                                 snappedPoint = snappedPoint,
                                 fitCounter = fitCounter,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.fillMaxSize()
                             )
 
-                            // 右侧工具栏：画弧线 / 撤销 / 重做
                             Column(
                                 modifier = Modifier
-                                    .fillMaxHeight()
-                                    .background(Color(0xFF1E293B))
-                                    .padding(horizontal = 4.dp, vertical = 8.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    .align(Alignment.CenterStart)
+                                    .padding(start = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
                             ) {
-                                SideToolButton(
-                                    label = "弧线",
-                                    active = activeTool == CanvasTool.DRAW_ARC,
-                                    activeColor = Color(0xFFDB2777),
+                                FloatingToolButton(
+                                    label = "直线",
+                                    active = activeTool == CanvasTool.DRAW_LINE,
+                                    activeColor = Color(0xFFD97706),
                                     onClick = {
-                                        if (activeTool == CanvasTool.DRAW_ARC) {
+                                        if (activeTool == CanvasTool.DRAW_LINE) {
+                                            if (drawPoints.size >= 2) {
+                                                finishCurrentDrawing()
+                                            }
                                             activeTool = CanvasTool.SELECT
                                             drawPoints = emptyList()
                                             snappedPoint = null
                                             statusText = "选择模式"
                                         } else {
+                                            if (activeTool == CanvasTool.DRAW_ARC && drawPoints.size >= 3) {
+                                                finishCurrentDrawing()
+                                            }
+                                            activeTool = CanvasTool.DRAW_LINE
+                                            measureStart = null
+                                            measureEnd = null
+                                            drawPoints = emptyList()
+                                            snappedPoint = null
+                                            statusText = "多点直线(${activeColorPreset.label})：连续点选"
+                                        }
+                                    }
+                                )
+                                FloatingToolButton(
+                                    label = "弧线",
+                                    active = activeTool == CanvasTool.DRAW_ARC,
+                                    activeColor = Color(0xFFDB2777),
+                                    onClick = {
+                                        if (activeTool == CanvasTool.DRAW_ARC) {
+                                            if (drawPoints.size >= 3) {
+                                                finishCurrentDrawing()
+                                            }
+                                            activeTool = CanvasTool.SELECT
+                                            drawPoints = emptyList()
+                                            snappedPoint = null
+                                            statusText = "选择模式"
+                                        } else {
+                                            if (activeTool == CanvasTool.DRAW_LINE && drawPoints.size >= 2) {
+                                                finishCurrentDrawing()
+                                            }
                                             activeTool = CanvasTool.DRAW_ARC
                                             measureStart = null
                                             measureEnd = null
                                             drawPoints = emptyList()
                                             snappedPoint = null
-                                            statusText = "画弧线：点3点"
+                                            statusText = "多点弧线(${activeColorPreset.label})：点3点或更多"
                                         }
                                     }
                                 )
-                                SideToolButton(
+                                Button(
+                                    onClick = {
+                                        activeColorPreset = activeColorPreset.next()
+                                        statusText = "画线颜色: ${activeColorPreset.label}"
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xCC1E293B),
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .width(56.dp)
+                                        .height(40.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(10.dp)
+                                                .background(activeColorPreset.color, CircleShape)
+                                        )
+                                        Text(activeColorPreset.label, fontSize = 11.sp)
+                                    }
+                                }
+                            }
+
+                            if (drawPoints.isNotEmpty()) {
+                                val canFinish = (activeTool == CanvasTool.DRAW_LINE && drawPoints.size >= 2) ||
+                                    (activeTool == CanvasTool.DRAW_ARC && drawPoints.size >= 3)
+                                Column(
+                                    modifier = Modifier
+                                        .align(Alignment.CenterEnd)
+                                        .padding(end = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    FloatingToolButton(
+                                        label = "完成",
+                                        active = canFinish,
+                                        activeColor = Color(0xFF0284C7),
+                                        enabled = canFinish,
+                                        onClick = { finishCurrentDrawing() }
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(start = 8.dp, bottom = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                FloatingToolButton(
+                                    label = if (showTexts) "文字开" else "文字关",
+                                    active = showTexts,
+                                    activeColor = Color(0xFF2563EB),
+                                    onClick = { showTexts = !showTexts }
+                                )
+                                FloatingToolButton(
+                                    label = "测量",
+                                    active = activeTool == CanvasTool.MEASURE,
+                                    activeColor = Color(0xFF059669),
+                                    onClick = {
+                                        if (activeTool == CanvasTool.MEASURE) {
+                                            activeTool = CanvasTool.SELECT
+                                            measureStart = null
+                                            measureEnd = null
+                                            snappedPoint = null
+                                            statusText = "选择模式"
+                                        } else {
+                                            if (drawPoints.isNotEmpty()) finishCurrentDrawing()
+                                            activeTool = CanvasTool.MEASURE
+                                            drawPoints = emptyList()
+                                            measureStart = null
+                                            measureEnd = null
+                                            snappedPoint = null
+                                            statusText = "测量模式"
+                                        }
+                                    }
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(end = 8.dp, bottom = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                FloatingToolButton(
                                     label = "撤销",
                                     active = false,
                                     activeColor = Color(0xFF334155),
@@ -1845,7 +2082,7 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                 )
-                                SideToolButton(
+                                FloatingToolButton(
                                     label = "重做",
                                     active = false,
                                     activeColor = Color(0xFF334155),
