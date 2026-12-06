@@ -1281,4 +1281,471 @@ fun CadCanvasView(
                         topLeft = Offset(c.x - rPx, c.y - rPx),
                         size = Size(rPx * 2f, rPx * 2f),
                         style = Stroke(width = strokeWidth, cap = StrokeCap.Round, pathEffect = effect)
-               
+                    )
+                } else if (ent is DxfEntity.TextEntity) {
+                    if (showTexts) {
+                        val posPx = worldToScreen(ent.position)
+                        fixedTextPaint.textSize = 32f
+                        fixedTextPaint.color = if (isSelected) {
+                            android.graphics.Color.parseColor("#FACC15")
+                        } else {
+                            android.graphics.Color.parseColor("#FDE68A")
+                        }
+                        val linesOfText = ent.text.split("\n")
+                        linesOfText.forEachIndexed { idx, line ->
+                            nativeCanvas.drawText(line, posPx.x, posPx.y + idx * 38f, fixedTextPaint)
+                        }
+                    }
+                }
+            }
+
+            if (measureStart != null) {
+                val p1 = worldToScreen(measureStart)
+                drawCircle(color = Color(0xFF34D399), radius = 9f, center = p1)
+                if (measureEnd != null) {
+                    val p2 = worldToScreen(measureEnd)
+                    drawLine(
+                        color = Color(0xFF34D399),
+                        start = p1,
+                        end = p2,
+                        strokeWidth = 3.5f,
+                        cap = StrokeCap.Round
+                    )
+                    drawCircle(color = Color(0xFF34D399), radius = 9f, center = p2)
+                }
+            }
+
+            for (pt in drawPoints) {
+                drawCircle(color = Color(0xFFF472B6), radius = 9f, center = worldToScreen(pt))
+            }
+
+            if (snappedPoint != null) {
+                val sp = worldToScreen(snappedPoint)
+                drawCircle(
+                    color = Color(0xFF22D3EE),
+                    radius = 15f,
+                    center = sp,
+                    style = Stroke(width = 3f)
+                )
+            }
+        }
+    }
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+
+        val incomingUri: Uri? = intent?.data
+
+        setContent {
+            MaterialTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    var model by remember { mutableStateOf<DxfModel?>(null) }
+                    var undoStack by remember { mutableStateOf<List<DxfModel>>(emptyList()) }
+                    var redoStack by remember { mutableStateOf<List<DxfModel>>(emptyList()) }
+                    var nextEntityId by remember { mutableIntStateOf(100000) }
+
+                    var selectedId by remember { mutableIntStateOf(-1) }
+                    var fitCounter by remember { mutableIntStateOf(0) }
+                    var statusText by remember { mutableStateOf("请选择 DXF 文件") }
+                    var currentUnit by remember { mutableStateOf(LengthUnit.MM) }
+                    var showTexts by remember { mutableStateOf(true) }
+                    var activeTool by remember { mutableStateOf(CanvasTool.SELECT) }
+                    var measureStart by remember { mutableStateOf<Pt2D?>(null) }
+                    var measureEnd by remember { mutableStateOf<Pt2D?>(null) }
+                    var drawPoints by remember { mutableStateOf<List<Pt2D>>(emptyList()) }
+                    var snappedPoint by remember { mutableStateOf<Pt2D?>(null) }
+
+                    fun commitModelChange(nextModel: DxfModel) {
+                        val current = model ?: return
+                        undoStack = undoStack + current
+                        redoStack = emptyList()
+                        model = nextModel
+                    }
+
+                    fun loadDxfUri(uri: Uri) {
+                        try {
+                            contentResolver.openInputStream(uri)?.use { stream ->
+                                val rawParsed = DxfParser.parse(stream)
+                                val ratio = 1f / currentUnit.mmFactor
+                                val parsed = scaleModel(rawParsed, ratio)
+                                model = parsed
+                                undoStack = emptyList()
+                                redoStack = emptyList()
+                                selectedId = -1
+                                measureStart = null
+                                measureEnd = null
+                                drawPoints = emptyList()
+                                snappedPoint = null
+                                fitCounter++
+                                val textCount = parsed.entities.count { it is DxfEntity.TextEntity }
+                                statusText = when {
+                                    parsed.isBinaryDxf -> "二进制 DXF 暂不支持"
+                                    parsed.entities.isEmpty() -> "未解析出图元 (0 个)"
+                                    else -> "图元: ${parsed.entities.size} (文字: $textCount)"
+                                }
+                            } ?: run {
+                                statusText = "无法读取该文件"
+                            }
+                        } catch (e: Exception) {
+                            statusText = "打开失败: ${e.message ?: "读取异常"}"
+                        }
+                    }
+
+                    val saveDxfLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.CreateDocument("application/dxf")
+                    ) { uri: Uri? ->
+                        val current = model ?: return@rememberLauncherForActivityResult
+                        if (uri != null) {
+                            try {
+                                contentResolver.openOutputStream(uri)?.use { out ->
+                                    DxfParser.exportDxf(current, out)
+                                }
+                                statusText = "已保存 DXF"
+                            } catch (e: Exception) {
+                                statusText = "保存失败: ${e.message ?: ""}"
+                            }
+                        }
+                    }
+
+                    val savePdfLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.CreateDocument("application/pdf")
+                    ) { uri: Uri? ->
+                        val current = model ?: return@rememberLauncherForActivityResult
+                        if (uri != null) {
+                            try {
+                                contentResolver.openOutputStream(uri)?.use { out ->
+                                    DxfParser.exportScaleOnePdf(current, currentUnit, out)
+                                }
+                                statusText = "已另存 1:1 PDF"
+                            } catch (e: Exception) {
+                                statusText = "导出 PDF 失败: ${e.message ?: ""}"
+                            }
+                        }
+                    }
+
+                    LaunchedEffect(incomingUri) {
+                        if (incomingUri != null) {
+                            loadDxfUri(incomingUri)
+                        }
+                    }
+
+                    val picker = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.OpenDocument()
+                    ) { uri: Uri? ->
+                        if (uri != null) {
+                            try {
+                                contentResolver.takePersistableUriPermission(
+                                    uri,
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                )
+                            } catch (_: SecurityException) {
+                            }
+                            loadDxfUri(uri)
+                        }
+                    }
+
+                    val selectedEntity = remember(model, selectedId) {
+                        model?.entities?.firstOrNull { it.id == selectedId }
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xFF0F172A))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF1E293B))
+                                .statusBarsPadding()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Button(onClick = { picker.launch(arrayOf("*/*")) }) {
+                                Text("打开", fontSize = 12.sp)
+                            }
+                            Button(
+                                onClick = {
+                                    val prevUnit = currentUnit
+                                    val nextUnit = prevUnit.next()
+                                    currentUnit = nextUnit
+                                    val current = model
+                                    if (current != null) {
+                                        val ratio = prevUnit.mmFactor / nextUnit.mmFactor
+                                        model = scaleModel(current, ratio)
+                                        fitCounter++
+                                    }
+                                    statusText = "单位: ${nextUnit.label}"
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF334155))
+                            ) {
+                                Text("单位:${currentUnit.label}", fontSize = 12.sp)
+                            }
+                            Button(
+                                onClick = {
+                                    if (model != null) {
+                                        fitCounter++
+                                        statusText = "已最大化居中"
+                                    }
+                                }
+                            ) {
+                                Text("居中", fontSize = 12.sp)
+                            }
+                            Button(
+                                onClick = {
+                                    if (model != null) {
+                                        saveDxfLauncher.launch("pattern_edited.dxf")
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7))
+                            ) {
+                                Text("保存", fontSize = 12.sp)
+                            }
+                            Button(
+                                onClick = {
+                                    if (model != null) {
+                                        savePdfLauncher.launch("pattern_1to1.pdf")
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7C3AED))
+                            ) {
+                                Text("1:1 PDF", fontSize = 12.sp)
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF172033))
+                                .padding(horizontal = 12.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = statusText,
+                                color = Color.White,
+                                fontSize = 12.sp
+                            )
+                            if (selectedEntity != null && activeTool == CanvasTool.SELECT) {
+                                Text(
+                                    text = formatEntityDetail(selectedEntity, currentUnit),
+                                    color = Color(0xFFFACC15),
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+
+                        CadCanvasView(
+                            model = model,
+                            selectedId = selectedId,
+                            onSelectEntity = { id ->
+                                selectedId = id
+                                val hit = model?.entities?.firstOrNull { it.id == id }
+                                if (hit != null) {
+                                    statusText = "选中 #${hit.id} (${hit.layer})"
+                                }
+                            },
+                            showTexts = showTexts,
+                            activeTool = activeTool,
+                            measureStart = measureStart,
+                            measureEnd = measureEnd,
+                            onMeasurePoint = { pt, hitSnap ->
+                                snappedPoint = if (hitSnap) pt else null
+                                if (measureStart == null || measureEnd != null) {
+                                    measureStart = pt
+                                    measureEnd = null
+                                    statusText = if (hitSnap) "测距起点已吸附" else "测距起点已定"
+                                } else {
+                                    measureEnd = pt
+                                    val dist = hypot(pt.x - measureStart!!.x, pt.y - measureStart!!.y)
+                                    statusText = String.format(
+                                        Locale.US,
+                                        "距离: %.2f %s%s",
+                                        dist,
+                                        currentUnit.label,
+                                        if (hitSnap) "[吸附]" else ""
+                                    )
+                                }
+                            },
+                            drawPoints = drawPoints,
+                            onDrawPoint = { pt, hitSnap ->
+                                snappedPoint = if (hitSnap) pt else null
+                                val current = model ?: return@CadCanvasView
+                                if (activeTool == CanvasTool.DRAW_LINE) {
+                                    if (drawPoints.isEmpty()) {
+                                        drawPoints = listOf(pt)
+                                        statusText = if (hitSnap) "直线起点已吸附" else "直线起点已定"
+                                    } else {
+                                        val startPt = drawPoints.first()
+                                        val newLine = DxfEntity.LineEntity(
+                                            id = nextEntityId++,
+                                            layer = "CUSTOM_LINE",
+                                            start = startPt,
+                                            end = pt,
+                                            isInternal = false
+                                        )
+                                        commitModelChange(current.copy(entities = current.entities + newLine))
+                                        drawPoints = emptyList()
+                                        statusText = if (hitSnap) "已添加直线[吸附]" else "已添加直线"
+                                    }
+                                } else if (activeTool == CanvasTool.DRAW_ARC) {
+                                    val nextPts = drawPoints + pt
+                                    if (nextPts.size < 3) {
+                                        drawPoints = nextPts
+                                        statusText = "弧线第 ${nextPts.size}/3 点${if (hitSnap) "[吸附]" else ""}"
+                                    } else {
+                                        val arcEnt = createArcFromThreePoints(nextPts[0], nextPts[1], nextPts[2])
+                                        if (arcEnt != null) {
+                                            val finalized = arcEnt.copy(id = nextEntityId++)
+                                            commitModelChange(current.copy(entities = current.entities + finalized))
+                                            statusText = "已添加弧线"
+                                        } else {
+                                            statusText = "三点共线，无法生成弧线"
+                                        }
+                                        drawPoints = emptyList()
+                                    }
+                                }
+                            },
+                            snappedPoint = snappedPoint,
+                            fitCounter = fitCounter,
+                            modifier = Modifier.weight(1f)
+                        )
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF1E293B))
+                                .navigationBarsPadding()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Button(
+                                onClick = { showTexts = !showTexts },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (showTexts) Color(0xFF2563EB) else Color(0xFF334155)
+                                )
+                            ) {
+                                Text(if (showTexts) "文字:开" else "文字:关", fontSize = 12.sp)
+                            }
+
+                            Button(
+                                onClick = {
+                                    if (activeTool == CanvasTool.MEASURE) {
+                                        activeTool = CanvasTool.SELECT
+                                        measureStart = null
+                                        measureEnd = null
+                                        snappedPoint = null
+                                        statusText = "选择模式"
+                                    } else {
+                                        activeTool = CanvasTool.MEASURE
+                                        drawPoints = emptyList()
+                                        measureStart = null
+                                        measureEnd = null
+                                        snappedPoint = null
+                                        statusText = "测距模式"
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (activeTool == CanvasTool.MEASURE) Color(0xFF059669) else Color(0xFF334155)
+                                )
+                            ) {
+                                Text("测距", fontSize = 12.sp)
+                            }
+
+                            Button(
+                                onClick = {
+                                    if (activeTool == CanvasTool.DRAW_LINE) {
+                                        activeTool = CanvasTool.SELECT
+                                        drawPoints = emptyList()
+                                        snappedPoint = null
+                                        statusText = "选择模式"
+                                    } else {
+                                        activeTool = CanvasTool.DRAW_LINE
+                                        measureStart = null
+                                        measureEnd = null
+                                        drawPoints = emptyList()
+                                        snappedPoint = null
+                                        statusText = "画直线模式"
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (activeTool == CanvasTool.DRAW_LINE) Color(0xFFD97706) else Color(0xFF334155)
+                                )
+                            ) {
+                                Text("画直线", fontSize = 12.sp)
+                            }
+
+                            Button(
+                                onClick = {
+                                    if (activeTool == CanvasTool.DRAW_ARC) {
+                                        activeTool = CanvasTool.SELECT
+                                        drawPoints = emptyList()
+                                        snappedPoint = null
+                                        statusText = "选择模式"
+                                    } else {
+                                        activeTool = CanvasTool.DRAW_ARC
+                                        measureStart = null
+                                        measureEnd = null
+                                        drawPoints = emptyList()
+                                        snappedPoint = null
+                                        statusText = "画弧线：点3点"
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (activeTool == CanvasTool.DRAW_ARC) Color(0xFFDB2777) else Color(0xFF334155)
+                                )
+                            ) {
+                                Text("画弧线", fontSize = 12.sp)
+                            }
+
+                            Button(
+                                onClick = {
+                                    if (drawPoints.isNotEmpty()) {
+                                        drawPoints = emptyList()
+                                        snappedPoint = null
+                                        statusText = "已取消当前绘制"
+                                    } else if (undoStack.isNotEmpty()) {
+                                        val prev = undoStack.last()
+                                        undoStack = undoStack.dropLast(1)
+                                        redoStack = redoStack + model!!
+                                        model = prev
+                                        selectedId = -1
+                                        statusText = "已撤销"
+                                    }
+                                },
+                                enabled = drawPoints.isNotEmpty() || undoStack.isNotEmpty(),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF334155))
+                            ) {
+                                Text("撤销", fontSize = 12.sp)
+                            }
+
+                            Button(
+                                onClick = {
+                                    if (redoStack.isNotEmpty()) {
+                                        val next = redoStack.last()
+                                        redoStack = redoStack.dropLast(1)
+                                        undoStack = undoStack + model!!
+                                        model = next
+                                        selectedId = -1
+                                        statusText = "已重做"
+                                    }
+                                },
+                                enabled = redoStack.isNotEmpty(),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF334155))
+                            ) {
+                                Text("重做", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
