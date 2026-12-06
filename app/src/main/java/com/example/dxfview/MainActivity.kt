@@ -39,8 +39,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -297,7 +297,7 @@ private object DxfParser {
     }
 
     private fun cleanAndFilterText(raw: String): String? {
-        val cleaned = raw
+        val step1 = raw
             .replace("\\P", "\n")
             .replace("\\p", "\n")
             .replace(Regex("\\\\[FfHhCcQqWwAaTt][^;]*;"), "")
@@ -305,12 +305,14 @@ private object DxfParser {
             .replace("}", "")
             .replace("\ufffd", "")
             .replace("◆", "")
-            .replace(Regex("[\\p{Cntrl}&&[^\n]]"), "")
-            .lines()
-            .map { line -> line.replace(Regex("\\s+"), " ").trim() }
-            .filter { it.isNotEmpty() }
-            .filterNot { line ->
-                line.matches(Regex("^#\\s*\\d+$")) \vert{}\vert{} line.matches(Regex("^[Pp]\\d+$"))
+            .replace(Regex("[\\x00-\\x09\\x0B-\\x1F\\x7F]"), "")
+
+        val cleaned = step1
+            .split("\n")
+            .map { s -> s.replace(Regex("\\s+"), " ").trim() }
+            .filter { s -> s.isNotEmpty() }
+            .filterNot { s ->
+                s.matches(Regex("^#\\s*\\d+$")) || s.matches(Regex("^[Pp]\\d+$"))
             }
             .joinToString("\n")
             .trim()
@@ -845,7 +847,6 @@ private object DxfParser {
         out.flush()
     }
 
-    // 1:1 物理尺寸导出 PDF（1 mm = 72 / 25.4 pt）
     fun exportScaleOnePdf(model: DxfModel, unit: LengthUnit, out: OutputStream) {
         val mmPerUnit = unit.mmFactor
         val widthMm = max((model.maxX - model.minX) * mmPerUnit + 20f, 50f)
@@ -912,3 +913,370 @@ private object DxfParser {
                     canvas.drawCircle(cx, cy, rPt, p)
                 }
                 is DxfEntity.ArcEntity -> {
+                    val (cx, cy) = toPt(ent.center)
+                    val rPt = (ent.radius * mmPerUnit * mmToPt).toFloat()
+                    val sweep = (ent.endAngleDeg - ent.startAngleDeg).let { diff ->
+                        val norm = diff % 360f
+                        if (norm <= 0f) norm + 360f else norm
+                    }
+                    canvas.drawArc(cx - rPt, cy - rPt, cx + rPt, cy + rPt, -ent.endAngleDeg, sweep, false, p)
+                }
+                is DxfEntity.TextEntity -> {
+                    val (tx, ty) = toPt(ent.position)
+                    canvas.drawText(ent.text.replace("\n", " "), tx, ty, textPaint)
+                }
+            }
+        }
+
+        pdf.finishPage(page)
+        pdf.writeTo(out)
+        out.flush()
+        pdf.close()
+    }
+}
+
+private fun distToSegment(p: Pt2D, a: Pt2D, b: Pt2D): Float {
+    val vx = b.x - a.x
+    val vy = b.y - a.y
+    val wx = p.x - a.x
+    val wy = p.y - a.y
+    val lenSq = vx * vx + vy * vy
+    if (lenSq <= 1e-6f) return hypot(wx, wy)
+    val t = ((wx * vx + wy * vy) / lenSq).coerceIn(0f, 1f)
+    val projX = a.x + t * vx
+    val projY = a.y + t * vy
+    return hypot(p.x - projX, p.y - projY)
+}
+
+private fun snapToNearestPoint(
+    worldTap: Pt2D,
+    entities: List<DxfEntity>,
+    snapRadiusWorld: Float
+): Pair<Pt2D, Boolean> {
+    var bestPt = worldTap
+    var bestDist = snapRadiusWorld
+
+    fun consider(pt: Pt2D) {
+        val d = hypot(worldTap.x - pt.x, worldTap.y - pt.y)
+        if (d < bestDist) {
+            bestDist = d
+            bestPt = pt
+        }
+    }
+
+    for (ent in entities) {
+        when (ent) {
+            is DxfEntity.LineEntity -> {
+                consider(ent.start)
+                consider(ent.end)
+            }
+            is DxfEntity.PolylineEntity -> {
+                ent.points.forEach(::consider)
+            }
+            is DxfEntity.CircleEntity -> {
+                consider(ent.center)
+            }
+            is DxfEntity.ArcEntity -> {
+                consider(ent.center)
+                val sRad = ent.startAngleDeg * (PI / 180.0).toFloat()
+                val eRad = ent.endAngleDeg * (PI / 180.0).toFloat()
+                consider(Pt2D(ent.center.x + ent.radius * cos(sRad), ent.center.y + ent.radius * sin(sRad)))
+                consider(Pt2D(ent.center.x + ent.radius * cos(eRad), ent.center.y + ent.radius * sin(eRad)))
+            }
+            is DxfEntity.TextEntity -> Unit
+        }
+    }
+
+    return bestPt to (bestDist < snapRadiusWorld)
+}
+
+private fun formatEntityDetail(entity: DxfEntity, unit: LengthUnit): String = when (entity) {
+    is DxfEntity.LineEntity -> {
+        val len = hypot(entity.end.x - entity.start.x, entity.end.y - entity.start.y)
+        String.format(Locale.US, "LINE | 图层: %s | 长度: %.2f %s", entity.layer, len, unit.label)
+    }
+    is DxfEntity.PolylineEntity -> {
+        String.format(
+            Locale.US,
+            "POLYLINE | 图层: %s | 顶点数: %d | %s",
+            entity.layer,
+            entity.points.size,
+            if (entity.closed) "闭合" else "开放"
+        )
+    }
+    is DxfEntity.CircleEntity -> {
+        String.format(Locale.US, "CIRCLE | 图层: %s | 半径: %.2f %s", entity.layer, entity.radius, unit.label)
+    }
+    is DxfEntity.ArcEntity -> {
+        String.format(
+            Locale.US,
+            "ARC | 图层: %s | 半径: %.2f %s | %.1f°~%.1f°",
+            entity.layer,
+            entity.radius,
+            unit.label,
+            entity.startAngleDeg,
+            entity.endAngleDeg
+        )
+    }
+    is DxfEntity.TextEntity -> {
+        "TEXT | 图层: ${entity.layer} | 内容: ${entity.text.replace("\n", " ")}"
+    }
+}
+
+@Composable
+fun CadCanvasView(
+    model: DxfModel?,
+    selectedId: Int,
+    onSelectEntity: (Int) -> Unit,
+    showTexts: Boolean,
+    activeTool: CanvasTool,
+    measureStart: Pt2D?,
+    measureEnd: Pt2D?,
+    onMeasurePoint: (Pt2D, Boolean) -> Unit,
+    drawPoints: List<Pt2D>,
+    onDrawPoint: (Pt2D, Boolean) -> Unit,
+    snappedPoint: Pt2D?,
+    fitCounter: Int,
+    modifier: Modifier = Modifier
+) {
+    var scale by remember { mutableFloatStateOf(1f) }
+    var pan by remember { mutableStateOf(Offset.Zero) }
+    var canvasSize by remember { mutableStateOf(Size.Zero) }
+
+    val dashedEffect = remember { PathEffect.dashPathEffect(floatArrayOf(16f, 10f), 0f) }
+    val fixedTextPaint = remember {
+        Paint().apply {
+            isAntiAlias = true
+            textSize = 32f
+            color = android.graphics.Color.parseColor("#FDE68A")
+        }
+    }
+
+    fun fitToScreen(m: DxfModel, size: Size) {
+        if (size.width <= 0f || size.height <= 0f) return
+        val spanX = max(m.maxX - m.minX, 1e-3f)
+        val spanY = max(m.maxY - m.minY, 1e-3f)
+        val targetScale = min(size.width / spanX, size.height / spanY) * 0.96f
+        val cx = (m.minX + m.maxX) * 0.5f
+        val cy = (m.minY + m.maxY) * 0.5f
+        scale = targetScale
+        pan = Offset(
+            x = size.width * 0.5f - cx * targetScale,
+            y = size.height * 0.5f + cy * targetScale
+        )
+    }
+
+    LaunchedEffect(fitCounter) {
+        val currentModel = model ?: return@LaunchedEffect
+        if (canvasSize.width > 0f && canvasSize.height > 0f) {
+            fitToScreen(currentModel, canvasSize)
+        }
+    }
+
+    fun worldToScreen(pt: Pt2D): Offset = Offset(
+        x = pt.x * scale + pan.x,
+        y = -pt.y * scale + pan.y
+    )
+
+    fun screenToWorld(pos: Offset): Pt2D = Pt2D(
+        x = (pos.x - pan.x) / scale,
+        y = -(pos.y - pan.y) / scale
+    )
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color(0xFF0B1120))
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    var pastTouchSlop = false
+                    val touchSlop = viewConfiguration.touchSlop
+
+                    do {
+                        val event = awaitPointerEvent()
+                        if (event.changes.any { it.isConsumed }) break
+
+                        val zoomChange = event.calculateZoom()
+                        val panChange = event.calculatePan()
+                        val centroid = event.calculateCentroid(useCurrent = true)
+
+                        if (!pastTouchSlop) {
+                            val zoomDist = abs(1f - zoomChange) * 100f
+                            val panDist = event.calculateCentroidSize(useCurrent = false)
+                            if (zoomDist > 1f || panDist > touchSlop || panChange.getDistance() > touchSlop) {
+                                pastTouchSlop = true
+                            }
+                        }
+
+                        if (pastTouchSlop && centroid != Offset.Unspecified) {
+                            val oldScale = scale
+                            val newScale = (oldScale * zoomChange).coerceIn(0.0005f, 2000f)
+                            val ratio = newScale / oldScale
+                            pan = centroid - (centroid - pan) * ratio + panChange
+                            scale = newScale
+
+                            event.changes.forEach { change ->
+                                if (change.position != change.previousPosition || zoomChange != 1f) {
+                                    change.consume()
+                                }
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
+                }
+            }
+            .pointerInput(model, scale, pan, activeTool, showTexts, drawPoints, measureStart, measureEnd) {
+                detectTapGestures { tapPos ->
+                    val currentModel = model ?: return@detectTapGestures
+                    val worldTap = screenToWorld(tapPos)
+                    val snapRadiusWorld = 36f / max(scale, 1e-4f)
+
+                    if (activeTool == CanvasTool.MEASURE) {
+                        val (snapped, hitSnap) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
+                        onMeasurePoint(snapped, hitSnap)
+                        return@detectTapGestures
+                    }
+
+                    if (activeTool == CanvasTool.DRAW_LINE || activeTool == CanvasTool.DRAW_ARC) {
+                        val (snapped, hitSnap) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
+                        onDrawPoint(snapped, hitSnap)
+                        return@detectTapGestures
+                    }
+
+                    val hitToleranceWorld = 28f / max(scale, 1e-4f)
+                    var bestId = -1
+                    var bestDist = hitToleranceWorld
+
+                    for (ent in currentModel.entities) {
+                        if (ent is DxfEntity.TextEntity && !showTexts) continue
+                        val d = when (ent) {
+                            is DxfEntity.LineEntity -> distToSegment(worldTap, ent.start, ent.end)
+                            is DxfEntity.PolylineEntity -> {
+                                if (ent.points.size < 2) {
+                                    Float.POSITIVE_INFINITY
+                                } else {
+                                    var minSegDist = Float.POSITIVE_INFINITY
+                                    for (i in 0 until ent.points.size - 1) {
+                                        minSegDist = min(
+                                            minSegDist,
+                                            distToSegment(worldTap, ent.points[i], ent.points[i + 1])
+                                        )
+                                    }
+                                    if (ent.closed) {
+                                        minSegDist = min(
+                                            minSegDist,
+                                            distToSegment(worldTap, ent.points.last(), ent.points.first())
+                                        )
+                                    }
+                                    minSegDist
+                                }
+                            }
+                            is DxfEntity.CircleEntity -> {
+                                abs(hypot(worldTap.x - ent.center.x, worldTap.y - ent.center.y) - ent.radius)
+                            }
+                            is DxfEntity.ArcEntity -> {
+                                abs(hypot(worldTap.x - ent.center.x, worldTap.y - ent.center.y) - ent.radius)
+                            }
+                            is DxfEntity.TextEntity -> {
+                                hypot(worldTap.x - ent.position.x, worldTap.y - ent.position.y)
+                            }
+                        }
+
+                        if (d < bestDist) {
+                            bestDist = d
+                            bestId = ent.id
+                        }
+                    }
+
+                    onSelectEntity(bestId)
+                }
+            }
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val firstSize = canvasSize == Size.Zero
+            if (canvasSize != size) {
+                canvasSize = size
+                if (firstSize && model != null) {
+                    fitToScreen(model, size)
+                }
+            }
+
+            val axisColor = Color(0xFF1E293B)
+            drawLine(
+                color = axisColor,
+                start = Offset(0f, size.height * 0.5f),
+                end = Offset(size.width, size.height * 0.5f),
+                strokeWidth = 1f
+            )
+            drawLine(
+                color = axisColor,
+                start = Offset(size.width * 0.5f, 0f),
+                end = Offset(size.width * 0.5f, size.height),
+                strokeWidth = 1f
+            )
+
+            val currentModel = model ?: return@Canvas
+            val normalEntities = currentModel.entities.filter { it.id != selectedId }
+            val selectedEntities = currentModel.entities.filter { it.id == selectedId }
+            val nativeCanvas = drawContext.canvas.nativeCanvas
+
+            fun renderEntity(ent: DxfEntity, isSelected: Boolean) {
+                val strokeColor = if (isSelected) Color(0xFFFACC15) else Color(0xFF38BDF8)
+                val strokeWidth = if (isSelected) 5.5f else 2.2f
+                val effect: PathEffect? = if (!isSelected && ent.isInternal) dashedEffect else null
+
+                when (ent) {
+                    is DxfEntity.LineEntity -> {
+                        val p1 = worldToScreen(ent.start)
+                        val p2 = worldToScreen(ent.end)
+                        drawLine(
+                            color = strokeColor,
+                            start = p1,
+                            end = p2,
+                            strokeWidth = strokeWidth,
+                            cap = StrokeCap.Round,
+                            pathEffect = effect
+                        )
+                        if (isSelected) {
+                            drawCircle(color = Color(0xFFFB923C), radius = 7f, center = p1)
+                            drawCircle(color = Color(0xFFFB923C), radius = 7f, center = p2)
+                        }
+                    }
+                    is DxfEntity.PolylineEntity -> {
+                        if (ent.points.size >= 2) {
+                            val path = Path()
+                            val firstPt = worldToScreen(ent.points.first())
+                            path.moveTo(firstPt.x, firstPt.y)
+                            for (i in 1 until ent.points.size) {
+                                val pt = worldToScreen(ent.points[i])
+                                path.lineTo(pt.x, pt.y)
+                            }
+                            if (ent.closed) {
+                                path.close()
+                            }
+                            drawPath(
+                                path = path,
+                                color = strokeColor,
+                                style = Stroke(
+                                    width = strokeWidth,
+                                    cap = StrokeCap.Round,
+                                    pathEffect = effect
+                                )
+                            )
+                            if (isSelected) {
+                                ent.points.forEach { pt ->
+                                    drawCircle(
+                                        color = Color(0xFFFB923C),
+                                        radius = 6f,
+                                        center = worldToScreen(pt)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    is DxfEntity.CircleEntity -> {
+                        val c = worldToScreen(ent.center)
+                        val rPx = max(ent.radius * scale, 1.5f)
+                        drawCircle(
+                            color = strokeColor,
+                            radius = rP
