@@ -1,10 +1,12 @@
 package com.example.dxfview
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -22,6 +24,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -44,10 +47,13 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.nio.charset.Charset
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
@@ -96,17 +102,90 @@ data class DxfModel(
     val minX: Float,
     val minY: Float,
     val maxX: Float,
-    val maxY: Float
+    val maxY: Float,
+    val isBinaryDxf: Boolean = false
 )
 
 private object DxfParser {
+    private fun readAllBytes(input: InputStream): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16384)
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private fun decodeText(bytes: ByteArray): String {
+        val utf8 = String(bytes, Charsets.UTF_8)
+        if (utf8.contains("ENTITIES") || utf8.contains("SECTION")) {
+            return utf8
+        }
+        return try {
+            String(bytes, Charset.forName("GB18030"))
+        } catch (_: Exception) {
+            utf8
+        }
+    }
+
+    private fun sampleEllipse(
+        cx: Float,
+        cy: Float,
+        mx: Float,
+        my: Float,
+        ratio: Float,
+        startParam: Float,
+        endParam: Float
+    ): List<Pt2D> {
+        val majorLen = hypot(mx, my)
+        if (majorLen <= 1e-5f) return emptyList()
+        val rot = atan2(my, mx)
+        val minorLen = majorLen * (if (ratio == 0f) 1f else abs(ratio))
+        var sweep = endParam - startParam
+        if (abs(sweep) <= 1e-5f) {
+            sweep = (PI * 2.0).toFloat()
+        } else if (sweep < 0f) {
+            sweep += (PI * 2.0).toFloat()
+        }
+        val steps = 36
+        val pts = ArrayList<Pt2D>(steps + 1)
+        val cosRot = cos(rot)
+        val sinRot = sin(rot)
+        for (i in 0..steps) {
+            val t = startParam + sweep * (i.toFloat() / steps.toFloat())
+            val lx = majorLen * cos(t)
+            val ly = minorLen * sin(t)
+            pts.add(
+                Pt2D(
+                    x = cx + lx * cosRot - ly * sinRot,
+                    y = cy + lx * sinRot + ly * cosRot
+                )
+            )
+        }
+        return pts
+    }
+
     fun parse(input: InputStream): DxfModel {
-        val lines = input.bufferedReader(Charsets.UTF_8).readLines()
+        val bytes = readAllBytes(input)
+        val headerPrefix = String(bytes.copyOfRange(0, min(bytes.size, 32)), Charsets.US_ASCII)
+        if (headerPrefix.startsWith("AutoCAD Binary DXF")) {
+            return DxfModel(emptyList(), 0f, 0f, 100f, 100f, isBinaryDxf = true)
+        }
+
+        val text = decodeText(bytes)
+        val lines = text.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
+
         val blocks = mutableMapOf<String, MutableList<DxfEntity>>()
         val entities = mutableListOf<DxfEntity>()
         var nextId = 1
 
         var section = ""
+        var sawSectionZero = false
         var inBlocks = false
         var inEntities = false
         var currentBlockName: String? = null
@@ -124,7 +203,7 @@ private object DxfParser {
             }
 
             fun strVal(code: Int, default: String = "0"): String =
-                pairs.firstOrNull { it.first == code }?.second?.trim() ?: default
+                pairs.firstOrNull { it.first == code }?.second ?: default
 
             fun floatVal(code: Int, default: Float = 0f): Float =
                 strVal(code, default.toString()).toFloatOrNull() ?: default
@@ -145,9 +224,9 @@ private object DxfParser {
                     var pendingX: Float? = null
                     for ((code, value) in pairs) {
                         if (code == 10) {
-                            pendingX = value.trim().toFloatOrNull()
+                            pendingX = value.toFloatOrNull()
                         } else if (code == 20 && pendingX != null) {
-                            val y = value.trim().toFloatOrNull()
+                            val y = value.toFloatOrNull()
                             if (y != null) {
                                 pts.add(Pt2D(pendingX, y))
                             }
@@ -191,6 +270,41 @@ private object DxfParser {
                                 floatVal(51)
                             )
                         )
+                    }
+                }
+                "ELLIPSE" -> {
+                    val pts = sampleEllipse(
+                        cx = floatVal(10),
+                        cy = floatVal(20),
+                        mx = floatVal(11),
+                        my = floatVal(21),
+                        ratio = floatVal(40, 1f),
+                        startParam = floatVal(41, 0f),
+                        endParam = floatVal(42, (PI * 2.0).toFloat())
+                    )
+                    if (pts.size >= 2) {
+                        val isFull = abs((floatVal(42) - floatVal(41)) - (PI * 2.0).toFloat()) < 1e-3f ||
+                            abs(floatVal(42) - floatVal(41)) < 1e-5f
+                        targetList.add(DxfEntity.PolylineEntity(nextId++, layer, pts, isFull))
+                    }
+                }
+                "SPLINE" -> {
+                    val ctrlPts = mutableListOf<Pt2D>()
+                    var pendingX: Float? = null
+                    for ((code, value) in pairs) {
+                        if (code == 10) {
+                            pendingX = value.toFloatOrNull()
+                        } else if (code == 20 && pendingX != null) {
+                            val y = value.toFloatOrNull()
+                            if (y != null) {
+                                ctrlPts.add(Pt2D(pendingX, y))
+                            }
+                            pendingX = null
+                        }
+                    }
+                    if (ctrlPts.size >= 2) {
+                        val closed = (intVal(70, 0) and 1) == 1
+                        targetList.add(DxfEntity.PolylineEntity(nextId++, layer, ctrlPts, closed))
                     }
                 }
                 "INSERT" -> {
@@ -258,23 +372,28 @@ private object DxfParser {
 
         var i = 0
         while (i + 1 < lines.size) {
-            val code = lines[i].trim().toIntOrNull()
-            val value = lines[i + 1].trim()
+            val code = lines[i].toIntOrNull()
+            val value = lines[i + 1]
             i += 2
             if (code == null) continue
 
             if (code == 0 && value == "SECTION") {
                 flushEntity()
                 section = ""
-                continue
-            }
-            if (code == 2 && section.isEmpty() && pairs.any { it.first == 0 && it.second == "SECTION" }) {
-                section = value
-                inBlocks = section == "BLOCKS"
-                inEntities = section == "ENTITIES"
+                sawSectionZero = true
                 pairs.clear()
                 continue
             }
+            if (code == 2 && sawSectionZero && section.isEmpty()) {
+                section = value
+                inBlocks = section == "BLOCKS"
+                inEntities = section == "ENTITIES"
+                sawSectionZero = false
+                pairs.clear()
+                continue
+            }
+            sawSectionZero = false
+
             if (code == 0 && value == "ENDSEC") {
                 flushEntity()
                 inBlocks = false
@@ -361,7 +480,7 @@ private object DxfParser {
             minX = 0f; minY = 0f; maxX = 100f; maxY = 100f
         }
 
-        return DxfModel(entities, minX, minY, maxX, maxY)
+        return DxfModel(entities, minX, minY, maxX, maxY, isBinaryDxf = false)
     }
 }
 
@@ -655,7 +774,11 @@ fun CadCanvasView(
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+
+        val incomingUri: Uri? = intent?.data
+
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
@@ -664,22 +787,49 @@ class MainActivity : ComponentActivity() {
                     var fitTrigger by remember { mutableIntStateOf(0) }
                     var statusText by remember { mutableStateOf("请选择 DXF 文件") }
 
-                    val selectedEntity = remember(model, selectedId) {
-                        model?.entities?.firstOrNull { it.id == selectedId }
+                    fun loadDxfUri(uri: Uri) {
+                        try {
+                            contentResolver.openInputStream(uri)?.use { stream ->
+                                val parsed = DxfParser.parse(stream)
+                                model = parsed
+                                selectedId = -1
+                                fitTrigger++
+                                statusText = when {
+                                    parsed.isBinaryDxf -> "二进制 DXF 暂不支持"
+                                    parsed.entities.isEmpty() -> "未解析出图元 (0 个)"
+                                    else -> "已加载图元: ${parsed.entities.size} 个"
+                                }
+                            } ?: run {
+                                statusText = "无法读取该文件"
+                            }
+                        } catch (e: Exception) {
+                            statusText = "打开失败: ${e.message ?: "读取异常"}"
+                        }
+                    }
+
+                    LaunchedEffect(incomingUri) {
+                        if (incomingUri != null) {
+                            loadDxfUri(incomingUri)
+                        }
                     }
 
                     val picker = rememberLauncherForActivityResult(
                         contract = ActivityResultContracts.OpenDocument()
                     ) { uri: Uri? ->
                         if (uri != null) {
-                            contentResolver.openInputStream(uri)?.use { stream ->
-                                val parsed = DxfParser.parse(stream)
-                                model = parsed
-                                selectedId = -1
-                                fitTrigger++
-                                statusText = "已加载图元: ${parsed.entities.size} 个"
+                            try {
+                                contentResolver.takePersistableUriPermission(
+                                    uri,
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                )
+                            } catch (_: SecurityException) {
                             }
+                            loadDxfUri(uri)
                         }
+                    }
+
+                    val selectedEntity = remember(model, selectedId) {
+                        model?.entities?.firstOrNull { it.id == selectedId }
                     }
 
                     Column(
@@ -691,6 +841,7 @@ class MainActivity : ComponentActivity() {
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(Color(0xFF1E293B))
+                                .statusBarsPadding()
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
