@@ -27,6 +27,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -380,12 +381,7 @@ private fun distToSegment(p: Pt2D, a: Pt2D, b: Pt2D): Float {
 private fun formatEntityDetail(entity: DxfEntity): String = when (entity) {
     is DxfEntity.LineEntity -> {
         val len = hypot(entity.end.x - entity.start.x, entity.end.y - entity.start.y)
-        String.format(
-            Locale.US,
-            "LINE | 图层: %s | 长度: %.2f",
-            entity.layer,
-            len
-        )
+        String.format(Locale.US, "LINE | 图层: %s | 长度: %.2f", entity.layer, len)
     }
     is DxfEntity.PolylineEntity -> {
         String.format(
@@ -397,12 +393,7 @@ private fun formatEntityDetail(entity: DxfEntity): String = when (entity) {
         )
     }
     is DxfEntity.CircleEntity -> {
-        String.format(
-            Locale.US,
-            "CIRCLE | 图层: %s | 半径: %.2f",
-            entity.layer,
-            entity.radius
-        )
+        String.format(Locale.US, "CIRCLE | 图层: %s | 半径: %.2f", entity.layer, entity.radius)
     }
     is DxfEntity.ArcEntity -> {
         String.format(
@@ -424,9 +415,6 @@ fun CadCanvasView(
     fitTrigger: Int,
     modifier: Modifier = Modifier
 ) {
-    // 变换定义：
-    // screenX = worldX * scale + pan.x
-    // screenY = -worldY * scale + pan.y  (Y 轴翻转，CAD 世界坐标 Y 向上)
     var scale by remember { mutableFloatStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
     var canvasSize by remember { mutableStateOf(Size.Zero) }
@@ -445,7 +433,7 @@ fun CadCanvasView(
         )
     }
 
-    androidx.compose.runtime.LaunchedEffect(model, fitTrigger, canvasSize) {
+    LaunchedEffect(model, fitTrigger, canvasSize) {
         val currentModel = model ?: return@LaunchedEffect
         if (canvasSize.width > 0f && canvasSize.height > 0f) {
             fitToScreen(currentModel, canvasSize)
@@ -466,7 +454,6 @@ fun CadCanvasView(
         modifier = modifier
             .fillMaxSize()
             .background(Color(0xFF0B1120))
-            // 双指锚点缩放 + 单指平移
             .pointerInput(Unit) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
@@ -475,8 +462,7 @@ fun CadCanvasView(
 
                     do {
                         val event = awaitPointerEvent()
-                        val canceled = event.changes.any { it.isConsumed }
-                        if (canceled) break
+                        if (event.changes.any { it.isConsumed }) break
 
                         val zoomChange = event.calculateZoom()
                         val panChange = event.calculatePan()
@@ -494,12 +480,8 @@ fun CadCanvasView(
                             val oldScale = scale
                             val newScale = (oldScale * zoomChange).coerceIn(0.0005f, 2000f)
                             val ratio = newScale / oldScale
-
-                            // 以 centroid（双指中心/触摸中心）为锚点：
-                            // 锚点对应的屏幕坐标保持不变，pan 随缩放比率和单指位移更新
-                            val anchoredPan = centroid - (centroid - pan) * ratio + panChange
+                            pan = centroid - (centroid - pan) * ratio + panChange
                             scale = newScale
-                            pan = anchoredPan
 
                             event.changes.forEach { change ->
                                 if (change.position != change.previousPosition || zoomChange != 1f) {
@@ -510,7 +492,6 @@ fun CadCanvasView(
                     } while (event.changes.any { it.pressed })
                 }
             }
-            // 点击选中图元
             .pointerInput(model, scale, pan) {
                 detectTapGestures { tapPos ->
                     val currentModel = model ?: return@detectTapGestures
@@ -522,9 +503,7 @@ fun CadCanvasView(
 
                     for (ent in currentModel.entities) {
                         val d = when (ent) {
-                            is DxfEntity.LineEntity -> {
-                                distToSegment(worldTap, ent.start, ent.end)
-                            }
+                            is DxfEntity.LineEntity -> distToSegment(worldTap, ent.start, ent.end)
                             is DxfEntity.PolylineEntity -> {
                                 if (ent.points.size < 2) {
                                     Float.POSITIVE_INFINITY
@@ -546,12 +525,10 @@ fun CadCanvasView(
                                 }
                             }
                             is DxfEntity.CircleEntity -> {
-                                val distToCenter = hypot(worldTap.x - ent.center.x, worldTap.y - ent.center.y)
-                                abs(distToCenter - ent.radius)
+                                abs(hypot(worldTap.x - ent.center.x, worldTap.y - ent.center.y) - ent.radius)
                             }
                             is DxfEntity.ArcEntity -> {
-                                val distToCenter = hypot(worldTap.x - ent.center.x, worldTap.y - ent.center.y)
-                                abs(distToCenter - ent.radius)
+                                abs(hypot(worldTap.x - ent.center.x, worldTap.y - ent.center.y) - ent.radius)
                             }
                         }
 
@@ -570,7 +547,6 @@ fun CadCanvasView(
                 canvasSize = size
             }
 
-            // 绘制轻微坐标参考轴（屏幕中心十字）
             val axisColor = Color(0xFF1E293B)
             drawLine(
                 color = axisColor,
@@ -586,8 +562,6 @@ fun CadCanvasView(
             )
 
             val currentModel = model ?: return@Canvas
-
-            // 先绘制未选中图元，最后绘制高亮选中图元，确保高亮不被覆盖
             val normalEntities = currentModel.entities.filter { it.id != selectedId }
             val selectedEntities = currentModel.entities.filter { it.id == selectedId }
 
@@ -656,7 +630,6 @@ fun CadCanvasView(
                         val c = worldToScreen(ent.center)
                         val rPx = max(ent.radius * scale, 1.5f)
                         val topLeft = Offset(c.x - rPx, c.y - rPx)
-                        // DXF 角度为逆时针（Y 向上），Canvas 角度为顺时针（Y 向下），因此符号取反
                         val sweep = (ent.endAngleDeg - ent.startAngleDeg).let { diff ->
                             val norm = diff % 360f
                             if (norm <= 0f) norm + 360f else norm
