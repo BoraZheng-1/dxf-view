@@ -1,20 +1,45 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Android Vector Drawable (res/drawable/ic_launcher_foreground.xml) generated from uploaded DXF VIEWER icon -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
+    <!-- Top horizontal axis arrow pointing right (Y axis) -->
     <path
-        android:pathData="M24,34 L68,26 L84,72 L34,82 Z"
-        android:strokeColor="#38BDF8"
-        android:strokeWidth="4.5"
-        android:fillColor="#1A38BDF8" />
-    <path
-        android:pathData="M34,56 L76,48"
-        android:strokeColor="#FBBF24"
-        android:strokeWidth="3"
+        android:pathData="M24,22 L78,22"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
         android:strokeLineCap="round" />
     <path
-        android:pathData="M49,54 A5,5 0 1,0 59,54 A5,5 0 1,0 49,54 Z"
+        android:pathData="M78,16 L88,22 L78,28 Z"
+        android:fillColor="#FFFFFF" />
+
+    <!-- Left vertical axis arrow pointing up -->
+    <path
+        android:pathData="M20,72 L20,30"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M14,30 L20,20 L26,30 Z"
+        android:fillColor="#FFFFFF" />
+
+    <!-- Right vertical axis segment (X axis) -->
+    <path
+        android:pathData="M86,28 L86,70"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round" />
+
+    <!-- Bottom horizontal axis arrow pointing left (X axis) -->
+    <path
+        android:pathData="M82,74 L30,74"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M30,68 L20,74 L30,80 Z"
         android:fillColor="#FFFFFF" />
 </vector>
