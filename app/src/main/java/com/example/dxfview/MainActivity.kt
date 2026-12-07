@@ -1,4 +1,114 @@
-package com.example.dxfview
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MainActivity.kt — DXF &amp; Gerber 源码下载与修复说明</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+    pre, code {
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen antialiased selection:bg-sky-500/30 selection:text-sky-200">
+  <div class="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-10 space-y-6">
+    <!-- 顶部标题与操作栏 -->
+    <header class="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 sm:p-6 shadow-xl flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+      <div class="space-y-1.5">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-sky-500/15 text-sky-300 border border-sky-500/30">
+            Kotlin · Jetpack Compose · Material3
+          </span>
+          <span class="text-xs text-slate-400">app/src/main/java/com/example/dxfview/MainActivity.kt</span>
+        </div>
+        <h1 class="text-xl sm:text-2xl font-bold text-white tracking-tight">
+          MainActivity.kt 完整更新源码
+        </h1>
+        <p class="text-sm text-slate-400">
+          已恢复 DXF 单位（mm / cm / inch）、保留多条测量线长标注、修复第4点多余连线与控制点局部编辑、增强 Gerber ZIP / .TMP 裁片解析。
+        </p>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-3 shrink-0">
+        <button
+          id="copyBtn"
+          type="button"
+          onclick="copySourceCode()"
+          class="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium bg-slate-800 hover:bg-slate-700 active:scale-[0.99] text-slate-100 border border-slate-700 transition cursor-pointer"
+        >
+          <svg class="w-4 h-4 text-sky-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
+          </svg>
+          <span id="copyBtnText">一键复制源码</span>
+        </button>
+
+        <button
+          id="downloadBtn"
+          type="button"
+          onclick="downloadKotlinFile()"
+          class="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold bg-sky-500 hover:bg-sky-400 active:scale-[0.99] text-slate-950 shadow-lg shadow-sky-500/20 transition cursor-pointer"
+        >
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5m0 0l5-5m-5 5V4" />
+          </svg>
+          <span>下载 MainActivity.kt</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- 状态提示框 -->
+    <div id="statusBanner" class="hidden rounded-xl px-4 py-3 text-sm border transition-all"></div>
+
+    <!-- 4 项修复说明 -->
+    <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 space-y-1.5">
+        <div class="text-xs font-semibold text-sky-400">01 · 恢复 mm / cm / inch 单位</div>
+        <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">
+          <code class="text-sky-300">LengthUnit</code> 恢复 <code class="text-sky-300">MM</code>、<code class="text-sky-300">CM</code>、<code class="text-sky-300">INCH</code>（<code class="text-sky-300">mmFactor</code> 为 <code class="text-sky-300">1f</code>、<code class="text-sky-300">10f</code>、<code class="text-sky-300">25.4f</code>），DXF 弹窗可选三档单位，Gerber ZIP / <code class="text-sky-300">.TMP</code> 导入不受单位弹窗影响。
+        </p>
+      </div>
+
+      <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 space-y-1.5">
+        <div class="text-xs font-semibold text-emerald-400">02 · 多条线长叠加与点同一线关闭</div>
+        <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">
+          使用 <code class="text-sky-300">measuredSegments: List&lt;MeasuredSegmentRef&gt;</code> 保存所有已测线条，点击其他线不会覆盖之前的长度显示；再次点击同一条已测线才移除该条标注，不点则持续保留。
+        </p>
+      </div>
+
+      <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 space-y-1.5">
+        <div class="text-xs font-semibold text-amber-400">03 · 第4点无多余连线与局部控制点编辑</div>
+        <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">
+          多点弧线按相邻三点子弧严格顺序采样并首尾精确衔接，避免第4点出现多余跨段连线；拖动控制点时仅修改对应控制点与相邻区段，不整体平移或扭曲整条线。
+        </p>
+      </div>
+
+      <div class="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 space-y-1.5">
+        <div class="text-xs font-semibold text-purple-400">04 · Gerber ZIP 与 .TMP 裁片解析</div>
+        <p class="text-xs sm:text-sm text-slate-300 leading-relaxed">
+          强化 <code class="text-sky-300">parseGerberAsciiEntry</code> 与 <code class="text-sky-300">parseZipArchiveWithSession</code>，完整支持 <code class="text-sky-300">.TMP</code> 条目、Gerber/AAMA 指令（<code class="text-sky-300">FSLAX</code>、<code class="text-sky-300">MOIN/MOMM</code>、<code class="text-sky-300">G01/G02/G03</code>、<code class="text-sky-300">D01/D02/D03</code>、分段标记与坐标对）。
+        </p>
+      </div>
+    </section>
+
+    <!-- 源码预览区 -->
+    <section class="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
+      <div class="flex items-center justify-between px-4 sm:px-5 py-3 bg-slate-900/95 border-b border-slate-800">
+        <div class="flex items-center gap-2 text-xs sm:text-sm text-slate-300">
+          <span class="w-2.5 h-2.5 rounded-full bg-emerald-400"></span>
+          <span class="font-medium">app/src/main/java/com/example/dxfview/MainActivity.kt</span>
+        </div>
+        <span id="lineCountBadge" class="text-xs text-slate-400"></span>
+      </div>
+
+      <div class="overflow-x-auto max-h-[72vh] overflow-y-auto p-4 sm:p-5 bg-slate-950/70">
+        <pre class="text-xs sm:text-[13px] leading-relaxed text-slate-200"><code id="kotlinCode">package com.example.dxfview
 
 import android.content.Context
 import android.content.Intent
@@ -89,18 +199,21 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.sin
 
 data class Pt2D(val x: Float, val y: Float)
 
-// DXF 单位仅保留 cm 与 inch（1 inch = 2.54 cm）
-enum class LengthUnit(val label: String, val cmFactor: Float) {
-    CM("cm", 1f),
-    INCH("inch", 2.54f);
+// 长度单位：mm、cm、inch（内部以 mmFactor 换算，1 cm = 10 mm，1 inch = 25.4 mm）
+enum class LengthUnit(val label: String, val mmFactor: Float) {
+    MM("mm", 1f),
+    CM("cm", 10f),
+    INCH("inch", 25.4f);
 
     fun next(): LengthUnit = when (this) {
+        MM -> CM
         CM -> INCH
-        INCH -> CM
+        INCH -> MM
     }
 }
 
@@ -124,7 +237,7 @@ data class ZipSourceEntry(
 )
 
 data class ZipArchiveSession(
-    val entries: List<ZipSourceEntry>,
+    val entries: List&lt;ZipSourceEntry&gt;,
     val parsedEntryCount: Int
 )
 
@@ -150,15 +263,15 @@ sealed class DxfEntity {
     data class PolylineEntity(
         override val id: Int,
         override val layer: String,
-        val points: List<Pt2D>,
+        val points: List&lt;Pt2D&gt;,
         val closed: Boolean,
         override val isInternal: Boolean = false,
         override val colorArgb: Int? = null,
         override val dxfColorIndex: Int? = null,
-        val controlPoints: List<Pt2D> = emptyList(),
+        val controlPoints: List&lt;Pt2D&gt; = emptyList(),
         val isSmoothArc: Boolean = false,
-        val shadowControlPoints: List<Pt2D> = emptyList(),
-        val shadowPoints: List<Pt2D> = emptyList(),
+        val shadowControlPoints: List&lt;Pt2D&gt; = emptyList(),
+        val shadowPoints: List&lt;Pt2D&gt; = emptyList(),
         val showShadow: Boolean = false,
         override val sourceZipEntry: String? = null
     ) : DxfEntity()
@@ -202,7 +315,7 @@ sealed class DxfEntity {
 }
 
 data class DxfModel(
-    val entities: List<DxfEntity>,
+    val entities: List&lt;DxfEntity&gt;,
     val minX: Float,
     val minY: Float,
     val maxX: Float,
@@ -227,14 +340,14 @@ data class MeasuredSegmentRef(
     val labelPrefix: String = "长度 "
 )
 
-private fun computeBounds(entities: List<DxfEntity>, includeTexts: Boolean = true): FloatArray {
+private fun computeBounds(entities: List&lt;DxfEntity&gt;, includeTexts: Boolean = true): FloatArray {
     var minX = Float.POSITIVE_INFINITY
     var minY = Float.POSITIVE_INFINITY
     var maxX = Float.NEGATIVE_INFINITY
     var maxY = Float.NEGATIVE_INFINITY
 
     fun includePt(p: Pt2D) {
-        if (p.x.isFinite() && p.y.isFinite()) {
+        if (p.x.isFinite() &amp;&amp; p.y.isFinite()) {
             minX = min(minX, p.x)
             minY = min(minY, p.y)
             maxX = max(maxX, p.x)
@@ -244,23 +357,23 @@ private fun computeBounds(entities: List<DxfEntity>, includeTexts: Boolean = tru
 
     for (ent in entities) {
         when (ent) {
-            is DxfEntity.LineEntity -> {
+            is DxfEntity.LineEntity -&gt; {
                 includePt(ent.start)
                 includePt(ent.end)
             }
-            is DxfEntity.PolylineEntity -> {
+            is DxfEntity.PolylineEntity -&gt; {
                 for (pt in ent.points) includePt(pt)
                 for (cp in ent.controlPoints) includePt(cp)
             }
-            is DxfEntity.CircleEntity -> {
+            is DxfEntity.CircleEntity -&gt; {
                 includePt(Pt2D(ent.center.x - ent.radius, ent.center.y - ent.radius))
                 includePt(Pt2D(ent.center.x + ent.radius, ent.center.y + ent.radius))
             }
-            is DxfEntity.ArcEntity -> {
+            is DxfEntity.ArcEntity -&gt; {
                 includePt(Pt2D(ent.center.x - ent.radius, ent.center.y - ent.radius))
                 includePt(Pt2D(ent.center.x + ent.radius, ent.center.y + ent.radius))
             }
-            is DxfEntity.TextEntity -> {
+            is DxfEntity.TextEntity -&gt; {
                 if (includeTexts) includePt(ent.position)
             }
         }
@@ -273,28 +386,28 @@ private fun computeBounds(entities: List<DxfEntity>, includeTexts: Boolean = tru
 }
 
 private fun scaleModel(model: DxfModel, ratio: Float): DxfModel {
-    if (abs(ratio - 1f) < 1e-6f) return model
-    val scaledEntities = model.entities.map { ent ->
+    if (abs(ratio - 1f) &lt; 1e-6f) return model
+    val scaledEntities = model.entities.map { ent -&gt;
         when (ent) {
-            is DxfEntity.LineEntity -> ent.copy(
+            is DxfEntity.LineEntity -&gt; ent.copy(
                 start = Pt2D(ent.start.x * ratio, ent.start.y * ratio),
                 end = Pt2D(ent.end.x * ratio, ent.end.y * ratio)
             )
-            is DxfEntity.PolylineEntity -> ent.copy(
+            is DxfEntity.PolylineEntity -&gt; ent.copy(
                 points = ent.points.map { Pt2D(it.x * ratio, it.y * ratio) },
                 controlPoints = ent.controlPoints.map { Pt2D(it.x * ratio, it.y * ratio) },
                 shadowPoints = ent.shadowPoints.map { Pt2D(it.x * ratio, it.y * ratio) },
                 shadowControlPoints = ent.shadowControlPoints.map { Pt2D(it.x * ratio, it.y * ratio) }
             )
-            is DxfEntity.CircleEntity -> ent.copy(
+            is DxfEntity.CircleEntity -&gt; ent.copy(
                 center = Pt2D(ent.center.x * ratio, ent.center.y * ratio),
                 radius = ent.radius * ratio
             )
-            is DxfEntity.ArcEntity -> ent.copy(
+            is DxfEntity.ArcEntity -&gt; ent.copy(
                 center = Pt2D(ent.center.x * ratio, ent.center.y * ratio),
                 radius = ent.radius * ratio
             )
-            is DxfEntity.TextEntity -> ent.copy(
+            is DxfEntity.TextEntity -&gt; ent.copy(
                 position = Pt2D(ent.position.x * ratio, ent.position.y * ratio),
                 height = max(ent.height * ratio, 1f)
             )
@@ -316,7 +429,7 @@ private fun sampleThreePointArc(
     pEnd: Pt2D,
     includeFirst: Boolean,
     steps: Int = 18
-): List<Pt2D> {
+): List&lt;Pt2D&gt; {
     val x1 = pStart.x.toDouble()
     val y1 = pStart.y.toDouble()
     val x2 = pMid.x.toDouble()
@@ -325,8 +438,8 @@ private fun sampleThreePointArc(
     val y3 = pEnd.y.toDouble()
 
     val d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
-    if (abs(d) < 1e-7) {
-        val out = ArrayList<Pt2D>()
+    if (abs(d) &lt; 1e-7) {
+        val out = ArrayList&lt;Pt2D&gt;()
         if (includeFirst) out.add(pStart)
         out.add(pMid)
         out.add(pEnd)
@@ -339,7 +452,7 @@ private fun sampleThreePointArc(
 
     fun deg(x: Double, y: Double): Double {
         val a = Math.toDegrees(atan2(y - uy, x - ux))
-        return if (a < 0.0) a + 360.0 else a
+        return if (a &lt; 0.0) a + 360.0 else a
     }
 
     val a1 = deg(x1, y1)
@@ -348,15 +461,15 @@ private fun sampleThreePointArc(
 
     fun ccwDiff(from: Double, to: Double): Double {
         val diff = (to - from) % 360.0
-        return if (diff < 0.0) diff + 360.0 else diff
+        return if (diff &lt; 0.0) diff + 360.0 else diff
     }
 
     val ccw12 = ccwDiff(a1, a2)
     val ccw13 = ccwDiff(a1, a3)
-    val goesCcw = ccw12 <= ccw13
+    val goesCcw = ccw12 &lt;= ccw13
     val totalSweep = if (goesCcw) ccw13 else (360.0 - ccw13)
 
-    val out = ArrayList<Pt2D>(steps + 1)
+    val out = ArrayList&lt;Pt2D&gt;(steps + 1)
     val startIdx = if (includeFirst) 0 else 1
     for (s in startIdx..steps) {
         val frac = s.toDouble() / steps.toDouble()
@@ -376,20 +489,14 @@ private fun sampleThreePointArc(
 }
 
 /**
- * 局部重建弧线/折线：仅对拖动控制点相邻的局部区段进行平滑衔接，
- * 其余未受影响区段保持原曲线形态，避免拖动某个控制点时整条线发生跳动。
+ * 构建多点弧线：严格按控制点顺序依次采样子弧，不跨点生成额外连线；
+ * 第 4 点及后续点加入时仅顺延拼接下一段弧线，保证整条线不会额外多出线段。
  */
-private fun buildPartialArcPoints(
-    pts: List<Pt2D>,
-    changedIndex: Int? = null,
-    existingPoints: List<Pt2D>? = null
-): List<Pt2D> {
-    if (pts.size < 3) return pts
-
-    val segmentCount = pts.size - 2
-    val segmentLists = ArrayList<List<Pt2D>>(segmentCount)
-
-    for (s in 0 until segmentCount) {
+private fun buildMultiPointArcPoints(pts: List&lt;Pt2D&gt;): List&lt;Pt2D&gt; {
+    if (pts.size &lt; 3) return pts
+    val combined = ArrayList&lt;Pt2D&gt;()
+    var s = 0
+    while (s &lt;= pts.size - 3) {
         val pStart = pts[s]
         val pMid = pts[s + 1]
         val pEnd = pts[s + 2]
@@ -397,64 +504,48 @@ private fun buildPartialArcPoints(
             pStart = pStart,
             pMid = pMid,
             pEnd = pEnd,
-            includeFirst = (s == 0),
+            includeFirst = combined.isEmpty(),
             steps = 18
         )
-        segmentLists.add(segPts)
-    }
-
-    val combined = ArrayList<Pt2D>()
-    for (s in segmentLists.indices) {
-        val seg = segmentLists[s]
-        if (seg.isEmpty()) continue
-        if (combined.isEmpty()) {
-            combined.addAll(seg)
-        } else {
-            val prevLast = combined.last()
-            val curFirst = seg.first()
-            val affectedByEdit = changedIndex != null && (changedIndex in s..(s + 2))
-            if (affectedByEdit && hypot(prevLast.x - curFirst.x, prevLast.y - curFirst.y) > 1e-4f) {
-                val blendSteps = min(6, seg.size)
-                for (b in 0 until blendSteps) {
-                    val t = (b + 1).toFloat() / (blendSteps + 1).toFloat()
-                    val targetPt = seg[b]
-                    val blended = Pt2D(
-                        x = prevLast.x * (1f - t) + targetPt.x * t,
-                        y = prevLast.y * (1f - t) + targetPt.y * t
-                    )
-                    if (b == 0) {
-                        combined[combined.lastIndex] = blended
-                    } else {
-                        combined.add(blended)
-                    }
-                }
-                for (k in blendSteps until seg.size) {
-                    combined.add(seg[k])
+        if (segPts.isNotEmpty()) {
+            if (combined.isNotEmpty()) {
+                val prevLast = combined.last()
+                val curFirst = segPts.first()
+                if (hypot(prevLast.x - curFirst.x, prevLast.y - curFirst.y) &lt; 1e-4f) {
+                    combined.addAll(segPts.drop(1))
+                } else {
+                    combined.addAll(segPts)
                 }
             } else {
-                combined.addAll(seg)
+                combined.addAll(segPts)
             }
         }
+        s += 2
     }
-
-    if (combined.size >= 2) {
+    val remainingStart = s
+    if (remainingStart &lt; pts.size - 1) {
+        for (idx in (remainingStart + 1) until pts.size) {
+            combined.add(pts[idx])
+        }
+    }
+    if (combined.size &gt;= 2) {
         combined[0] = pts.first()
         combined[combined.lastIndex] = pts.last()
     }
-    return if (combined.size >= 2) combined else existingPoints ?: pts
+    return combined
 }
 
 private fun buildMultiPointArcPolyline(
     id: Int,
     layer: String,
-    pts: List<Pt2D>,
+    pts: List&lt;Pt2D&gt;,
     colorArgb: Int?,
     dxfColorIndex: Int?,
     sourceZipEntry: String? = null
 ): DxfEntity.PolylineEntity? {
-    if (pts.size < 3) return null
-    val sampled = buildPartialArcPoints(pts)
-    if (sampled.size < 2) return null
+    if (pts.size &lt; 3) return null
+    val sampled = buildMultiPointArcPoints(pts)
+    if (sampled.size &lt; 2) return null
     return DxfEntity.PolylineEntity(
         id = id,
         layer = layer,
@@ -469,31 +560,86 @@ private fun buildMultiPointArcPolyline(
     )
 }
 
+/**
+ * 局部编辑控制点：仅更新被拖控制点对应的局部区间，其余区间保持原有位置与形状不变，
+ * 不整体平移或扭曲整条线。
+ */
 private fun rebuildEditedPolyline(
     entity: DxfEntity.PolylineEntity,
-    newControlPts: List<Pt2D>,
+    newControlPts: List&lt;Pt2D&gt;,
     editedIndex: Int
 ): DxfEntity.PolylineEntity {
-    if (newControlPts.size < 2) return entity
-    return if (entity.isSmoothArc && newControlPts.size >= 3) {
-        val updatedPts = buildPartialArcPoints(
-            pts = newControlPts,
-            changedIndex = editedIndex,
-            existingPoints = entity.points
-        )
-        entity.copy(
-            points = updatedPts,
+    if (newControlPts.size &lt; 2) return entity
+    val oldControlPts = if (entity.controlPoints.size == newControlPts.size) {
+        entity.controlPoints
+    } else {
+        newControlPts
+    }
+
+    if (entity.isSmoothArc &amp;&amp; newControlPts.size &gt;= 3) {
+        // 找到受 editedIndex 影响的局部控制点窗口 [winStart..winEnd]
+        val winStart = max(0, editedIndex - 1)
+        val winEnd = min(newControlPts.lastIndex, editedIndex + 1)
+        if (winEnd - winStart &gt;= 2 &amp;&amp; entity.points.size &gt;= 2) {
+            val anchorStart = oldControlPts[winStart]
+            val anchorEnd = oldControlPts[winEnd]
+
+            fun findClosestPointIndex(ptsList: List&lt;Pt2D&gt;, target: Pt2D, fromIdx: Int = 0): Int {
+                var bestI = fromIdx.coerceIn(0, ptsList.lastIndex)
+                var bestD = Float.POSITIVE_INFINITY
+                for (i in fromIdx until ptsList.size) {
+                    val d = hypot(ptsList[i].x - target.x, ptsList[i].y - target.y)
+                    if (d &lt; bestD) {
+                        bestD = d
+                        bestI = i
+                    }
+                }
+                return bestI
+            }
+
+            val splitStartIdx = findClosestPointIndex(entity.points, anchorStart, 0)
+            val splitEndIdx = max(splitStartIdx + 1, findClosestPointIndex(entity.points, anchorEnd, splitStartIdx))
+
+            val localSubPts = sampleThreePointArc(
+                pStart = newControlPts[winStart],
+                pMid = newControlPts[min(winStart + 1, winEnd)],
+                pEnd = newControlPts[winEnd],
+                includeFirst = true,
+                steps = 20
+            )
+
+            val updatedPts = ArrayList&lt;Pt2D&gt;(entity.points.size + localSubPts.size)
+            for (i in 0..splitStartIdx) {
+                updatedPts.add(entity.points[i])
+            }
+            if (localSubPts.isNotEmpty()) {
+                updatedPts.addAll(localSubPts.drop(1))
+            }
+            for (i in splitEndIdx until entity.points.size) {
+                updatedPts.add(entity.points[i])
+            }
+
+            return entity.copy(
+                points = if (updatedPts.size &gt;= 2) updatedPts else buildMultiPointArcPoints(newControlPts),
+                controlPoints = newControlPts
+            )
+        }
+        return entity.copy(
+            points = buildMultiPointArcPoints(newControlPts),
             controlPoints = newControlPts
         )
     } else {
         val updatedPts = entity.points.toMutableList()
         if (editedIndex in updatedPts.indices) {
             updatedPts[editedIndex] = newControlPts[editedIndex]
-        } else {
-            return entity.copy(points = newControlPts, controlPoints = newControlPts)
+            return entity.copy(
+                points = updatedPts,
+                controlPoints = newControlPts,
+                isSmoothArc = false
+            )
         }
-        entity.copy(
-            points = updatedPts,
+        return entity.copy(
+            points = newControlPts,
             controlPoints = newControlPts,
             isSmoothArc = false
         )
@@ -506,7 +652,7 @@ private object DxfParser {
         val buf = ByteArray(16384)
         while (true) {
             val n = input.read(buf)
-            if (n <= 0) break
+            if (n &lt;= 0) break
             out.write(buf, 0, n)
         }
         return out.toByteArray()
@@ -520,25 +666,28 @@ private object DxfParser {
         }
         val utf8 = String(bytes, Charsets.UTF_8)
 
-        if (gb18030 != null && (gb18030.contains("ENTITIES") || gb18030.contains("SECTION"))) {
+        if (gb18030 != null &amp;&amp; (gb18030.contains("ENTITIES") || gb18030.contains("SECTION"))) {
             val gbBad = gb18030.count { it == '\ufffd' }
             val utf8Bad = utf8.count { it == '\ufffd' }
-            if (gbBad <= utf8Bad) return gb18030
+            if (gbBad &lt;= utf8Bad) return gb18030
+        }
+        if (gb18030 != null &amp;&amp; utf8.count { it == '\ufffd' } &gt; gb18030.count { it == '\ufffd' }) {
+            return gb18030
         }
         return utf8
     }
 
     private fun looksLikePlainText(bytes: ByteArray): Boolean {
         if (bytes.isEmpty()) return false
-        val sampleLen = min(bytes.size, 8192)
+        val sampleLen = min(bytes.size, 16384)
         var nonPrintable = 0
         for (i in 0 until sampleLen) {
             val b = bytes[i].toInt() and 0xFF
-            if (b == 0x00 || (b < 0x09) || (b in 0x0E..0x1F) || b == 0x7F) {
+            if (b == 0x00 || (b &lt; 0x09) || (b in 0x0E..0x1F) || b == 0x7F) {
                 nonPrintable++
             }
         }
-        return nonPrintable.toFloat() / sampleLen.toFloat() < 0.05f
+        return nonPrintable.toFloat() / sampleLen.toFloat() &lt; 0.08f
     }
 
     private fun cleanAndFilterText(raw: String): String? {
@@ -554,9 +703,9 @@ private object DxfParser {
 
         val cleaned = step1
             .split("\n")
-            .map { s -> s.replace(Regex("\\s+"), " ").trim() }
-            .filter { s -> s.isNotEmpty() }
-            .filterNot { s ->
+            .map { s -&gt; s.replace(Regex("\\s+"), " ").trim() }
+            .filter { s -&gt; s.isNotEmpty() }
+            .filterNot { s -&gt;
                 s.matches(Regex("^#\\s*\\d+$")) || s.matches(Regex("^[Pp]\\d+$"))
             }
             .joinToString("\n")
@@ -579,10 +728,10 @@ private object DxfParser {
     }
 
     private fun aciToArgb(aci: Int?): Int? = when (aci) {
-        1 -> Color(0xFFEF4444).toArgb()
-        2 -> Color(0xFFFACC15).toArgb()
-        3 -> Color(0xFF22C55E).toArgb()
-        else -> null
+        1 -&gt; Color(0xFFEF4444).toArgb()
+        2 -&gt; Color(0xFFFACC15).toArgb()
+        3 -&gt; Color(0xFF22C55E).toArgb()
+        else -&gt; null
     }
 
     private fun sampleEllipse(
@@ -593,19 +742,19 @@ private object DxfParser {
         ratio: Float,
         startParam: Float,
         endParam: Float
-    ): List<Pt2D> {
+    ): List&lt;Pt2D&gt; {
         val majorLen = hypot(mx, my)
-        if (majorLen <= 1e-5f) return emptyList()
+        if (majorLen &lt;= 1e-5f) return emptyList()
         val rot = atan2(my, mx)
         val minorLen = majorLen * (if (ratio == 0f) 1f else abs(ratio))
         var sweep = endParam - startParam
-        if (abs(sweep) <= 1e-5f) {
+        if (abs(sweep) &lt;= 1e-5f) {
             sweep = (PI * 2.0).toFloat()
-        } else if (sweep < 0f) {
+        } else if (sweep &lt; 0f) {
             sweep += (PI * 2.0).toFloat()
         }
         val steps = 36
-        val pts = ArrayList<Pt2D>(steps + 1)
+        val pts = ArrayList&lt;Pt2D&gt;(steps + 1)
         val cosRot = cos(rot)
         val sinRot = sin(rot)
         for (i in 0..steps) {
@@ -627,7 +776,7 @@ private object DxfParser {
         startId: Int = 1,
         layerPrefix: String? = null,
         sourceZipEntry: String? = null
-    ): Pair<DxfModel, Int> {
+    ): Pair&lt;DxfModel, Int&gt; {
         val headerPrefix = String(bytes.copyOfRange(0, min(bytes.size, 32)), Charsets.US_ASCII)
         if (headerPrefix.startsWith("AutoCAD Binary DXF")) {
             return DxfModel(emptyList(), 0f, 0f, 100f, 100f, isBinaryDxf = true) to startId
@@ -639,8 +788,8 @@ private object DxfParser {
             .filter { it.isNotEmpty() }
             .toList()
 
-        val blocks = mutableMapOf<String, MutableList<DxfEntity>>()
-        val entities = mutableListOf<DxfEntity>()
+        val blocks = mutableMapOf&lt;String, MutableList&lt;DxfEntity&gt;&gt;()
+        val entities = mutableListOf&lt;DxfEntity&gt;()
         var nextId = startId
 
         var section = ""
@@ -651,14 +800,14 @@ private object DxfParser {
         var inBlockEntities = false
 
         var currentType: String? = null
-        val pairs = mutableListOf<Pair<Int, String>>()
+        val pairs = mutableListOf&lt;Pair&lt;Int, String&gt;&gt;()
 
         fun formatLayer(rawLayer: String): String =
             if (layerPrefix.isNullOrBlank()) rawLayer else "$layerPrefix/$rawLayer"
 
         fun flushEntity() {
             val type = currentType ?: return
-            val targetList = if (inBlockEntities && currentBlockName != null) {
+            val targetList = if (inBlockEntities &amp;&amp; currentBlockName != null) {
                 blocks.getOrPut(currentBlockName!!) { mutableListOf() }
             } else {
                 entities
@@ -678,7 +827,7 @@ private object DxfParser {
             val mappedColor = aciToArgb(rawColor)
 
             when (type) {
-                "LINE" -> {
+                "LINE" -&gt; {
                     val p1 = Pt2D(floatVal(10), floatVal(20))
                     val p2 = Pt2D(floatVal(11), floatVal(21))
                     targetList.add(
@@ -694,13 +843,13 @@ private object DxfParser {
                         )
                     )
                 }
-                "LWPOLYLINE" -> {
-                    val pts = mutableListOf<Pt2D>()
+                "LWPOLYLINE" -&gt; {
+                    val pts = mutableListOf&lt;Pt2D&gt;()
                     var pendingX: Float? = null
                     for ((code, value) in pairs) {
                         if (code == 10) {
                             pendingX = value.toFloatOrNull()
-                        } else if (code == 20 && pendingX != null) {
+                        } else if (code == 20 &amp;&amp; pendingX != null) {
                             val y = value.toFloatOrNull()
                             if (y != null) {
                                 pts.add(Pt2D(pendingX, y))
@@ -709,7 +858,7 @@ private object DxfParser {
                         }
                     }
                     val closed = (intVal(70, 0) and 1) == 1
-                    if (pts.size >= 2) {
+                    if (pts.size &gt;= 2) {
                         targetList.add(
                             DxfEntity.PolylineEntity(
                                 id = nextId++,
@@ -724,7 +873,7 @@ private object DxfParser {
                         )
                     }
                 }
-                "POLYLINE" -> {
+                "POLYLINE" -&gt; {
                     val closed = (intVal(70, 0) and 1) == 1
                     targetList.add(
                         DxfEntity.PolylineEntity(
@@ -739,16 +888,16 @@ private object DxfParser {
                         )
                     )
                 }
-                "VERTEX" -> {
+                "VERTEX" -&gt; {
                     val lastPoly = targetList.lastOrNull() as? DxfEntity.PolylineEntity
-                    if (lastPoly != null && lastPoly.points is MutableList) {
+                    if (lastPoly != null &amp;&amp; lastPoly.points is MutableList) {
                         lastPoly.points.add(Pt2D(floatVal(10), floatVal(20)))
                     }
                 }
-                "SEQEND" -> Unit
-                "CIRCLE" -> {
+                "SEQEND" -&gt; Unit
+                "CIRCLE" -&gt; {
                     val r = floatVal(40)
-                    if (r > 0f) {
+                    if (r &gt; 0f) {
                         targetList.add(
                             DxfEntity.CircleEntity(
                                 id = nextId++,
@@ -763,9 +912,9 @@ private object DxfParser {
                         )
                     }
                 }
-                "ARC" -> {
+                "ARC" -&gt; {
                     val r = floatVal(40)
-                    if (r > 0f) {
+                    if (r &gt; 0f) {
                         targetList.add(
                             DxfEntity.ArcEntity(
                                 id = nextId++,
@@ -782,7 +931,7 @@ private object DxfParser {
                         )
                     }
                 }
-                "TEXT" -> {
+                "TEXT" -&gt; {
                     val filtered = cleanAndFilterText(strVal(1, ""))
                     if (filtered != null) {
                         val alignX = floatVal(11, 0f)
@@ -809,7 +958,7 @@ private object DxfParser {
                         )
                     }
                 }
-                "MTEXT" -> {
+                "MTEXT" -&gt; {
                     val sb = StringBuilder()
                     for ((code, value) in pairs) {
                         if (code == 1 || code == 3) {
@@ -819,7 +968,7 @@ private object DxfParser {
                     val cleaned = cleanAndFilterText(sb.toString())
                     if (cleaned != null) {
                         val h = max(floatVal(40, 12f), 2f)
-                        val rotDeg = if (abs(floatVal(11, 0f)) > 1e-4f || abs(floatVal(21, 0f)) > 1e-4f) {
+                        val rotDeg = if (abs(floatVal(11, 0f)) &gt; 1e-4f || abs(floatVal(21, 0f)) &gt; 1e-4f) {
                             (atan2(floatVal(21), floatVal(11)) * 180.0 / PI).toFloat()
                         } else {
                             floatVal(50, 0f)
@@ -840,7 +989,7 @@ private object DxfParser {
                         )
                     }
                 }
-                "ELLIPSE" -> {
+                "ELLIPSE" -&gt; {
                     val pts = sampleEllipse(
                         cx = floatVal(10),
                         cy = floatVal(20),
@@ -850,9 +999,9 @@ private object DxfParser {
                         startParam = floatVal(41, 0f),
                         endParam = floatVal(42, (PI * 2.0).toFloat())
                     )
-                    if (pts.size >= 2) {
-                        val isFull = abs((floatVal(42) - floatVal(41)) - (PI * 2.0).toFloat()) < 1e-3f ||
-                            abs(floatVal(42) - floatVal(41)) < 1e-5f
+                    if (pts.size &gt;= 2) {
+                        val isFull = abs((floatVal(42) - floatVal(41)) - (PI * 2.0).toFloat()) &lt; 1e-3f ||
+                            abs(floatVal(42) - floatVal(41)) &lt; 1e-5f
                         targetList.add(
                             DxfEntity.PolylineEntity(
                                 id = nextId++,
@@ -867,13 +1016,13 @@ private object DxfParser {
                         )
                     }
                 }
-                "SPLINE" -> {
-                    val ctrlPts = mutableListOf<Pt2D>()
+                "SPLINE" -&gt; {
+                    val ctrlPts = mutableListOf&lt;Pt2D&gt;()
                     var pendingX: Float? = null
                     for ((code, value) in pairs) {
                         if (code == 10) {
                             pendingX = value.toFloatOrNull()
-                        } else if (code == 20 && pendingX != null) {
+                        } else if (code == 20 &amp;&amp; pendingX != null) {
                             val y = value.toFloatOrNull()
                             if (y != null) {
                                 ctrlPts.add(Pt2D(pendingX, y))
@@ -881,7 +1030,7 @@ private object DxfParser {
                             pendingX = null
                         }
                     }
-                    if (ctrlPts.size >= 2) {
+                    if (ctrlPts.size &gt;= 2) {
                         val closed = (intVal(70, 0) and 1) == 1
                         targetList.add(
                             DxfEntity.PolylineEntity(
@@ -897,7 +1046,7 @@ private object DxfParser {
                         )
                     }
                 }
-                "INSERT" -> {
+                "INSERT" -&gt; {
                     val blockName = strVal(2, "")
                     val insX = floatVal(10)
                     val insY = floatVal(20)
@@ -917,12 +1066,12 @@ private object DxfParser {
                         )
                     }
 
-                    blocks[blockName]?.forEach { bEnt ->
+                    blocks[blockName]?.forEach { bEnt -&gt;
                         val mappedLayer = if (bEnt.layer == "0") layer else bEnt.layer
                         val effArgb = bEnt.colorArgb ?: mappedColor
                         val effIdx = bEnt.dxfColorIndex ?: rawColor
                         when (bEnt) {
-                            is DxfEntity.LineEntity -> {
+                            is DxfEntity.LineEntity -&gt; {
                                 targetList.add(
                                     DxfEntity.LineEntity(
                                         id = nextId++,
@@ -936,7 +1085,7 @@ private object DxfParser {
                                     )
                                 )
                             }
-                            is DxfEntity.PolylineEntity -> {
+                            is DxfEntity.PolylineEntity -&gt; {
                                 targetList.add(
                                     DxfEntity.PolylineEntity(
                                         id = nextId++,
@@ -950,7 +1099,7 @@ private object DxfParser {
                                     )
                                 )
                             }
-                            is DxfEntity.CircleEntity -> {
+                            is DxfEntity.CircleEntity -&gt; {
                                 targetList.add(
                                     DxfEntity.CircleEntity(
                                         id = nextId++,
@@ -964,7 +1113,7 @@ private object DxfParser {
                                     )
                                 )
                             }
-                            is DxfEntity.ArcEntity -> {
+                            is DxfEntity.ArcEntity -&gt; {
                                 targetList.add(
                                     DxfEntity.ArcEntity(
                                         id = nextId++,
@@ -980,7 +1129,7 @@ private object DxfParser {
                                     )
                                 )
                             }
-                            is DxfEntity.TextEntity -> {
+                            is DxfEntity.TextEntity -&gt; {
                                 targetList.add(
                                     DxfEntity.TextEntity(
                                         id = nextId++,
@@ -1005,20 +1154,20 @@ private object DxfParser {
         }
 
         var i = 0
-        while (i + 1 < lines.size) {
+        while (i + 1 &lt; lines.size) {
             val code = lines[i].toIntOrNull()
             val value = lines[i + 1]
             i += 2
             if (code == null) continue
 
-            if (code == 0 && value == "SECTION") {
+            if (code == 0 &amp;&amp; value == "SECTION") {
                 flushEntity()
                 section = ""
                 sawSectionZero = true
                 pairs.clear()
                 continue
             }
-            if (code == 2 && sawSectionZero && section.isEmpty()) {
+            if (code == 2 &amp;&amp; sawSectionZero &amp;&amp; section.isEmpty()) {
                 section = value
                 inBlocks = section == "BLOCKS"
                 inEntities = section == "ENTITIES"
@@ -1028,7 +1177,7 @@ private object DxfParser {
             }
             sawSectionZero = false
 
-            if (code == 0 && value == "ENDSEC") {
+            if (code == 0 &amp;&amp; value == "ENDSEC") {
                 flushEntity()
                 inBlocks = false
                 inEntities = false
@@ -1040,24 +1189,24 @@ private object DxfParser {
             }
 
             if (inBlocks) {
-                if (code == 0 && value == "BLOCK") {
+                if (code == 0 &amp;&amp; value == "BLOCK") {
                     flushEntity()
                     inBlockEntities = false
                     currentBlockName = null
                     pairs.clear()
                     continue
                 }
-                if (code == 0 && value == "ENDBLK") {
+                if (code == 0 &amp;&amp; value == "ENDBLK") {
                     flushEntity()
                     inBlockEntities = false
                     currentBlockName = null
                     pairs.clear()
                     continue
                 }
-                if (!inBlockEntities && code == 2) {
+                if (!inBlockEntities &amp;&amp; code == 2) {
                     currentBlockName = value
                 }
-                if (code == 0 && value != "BLOCK" && value != "ENDBLK") {
+                if (code == 0 &amp;&amp; value != "BLOCK" &amp;&amp; value != "ENDBLK") {
                     if (currentBlockName != null) {
                         inBlockEntities = true
                     }
@@ -1085,31 +1234,56 @@ private object DxfParser {
     fun parse(input: InputStream): DxfModel = parseBytes(readAllBytes(input), startId = 1).first
 
     /**
-     * 解析 Gerber / 服装裁片轮廓与绘图轨迹文本条目：
-     * 支持 X..Y.. 指令（含 MOVE/LINE/PEN/D01/D02/G00/G01）、逗号/空格坐标对、
-     * 裁片分段标记（PIECE/PN/PART/BLOCK/NAME）及闭合轮廓检测。
+     * 解析 Gerber / .TMP / 服装裁片轮廓条目：
+     * 支持 X...Y... 坐标、Gerber 格式声明（FSLAX...、MOIN/MOMM）、
+     * D01/D02/D03 与 G00/G01/G02/G03 运动/圆弧指令、裁片名称标记、
+     * 以及空格/逗号/分号/制表符分隔的二维坐标序列。
      */
     fun parseGerberAsciiEntry(
         bytes: ByteArray,
         entryName: String,
         startId: Int
-    ): Pair<List<DxfEntity>, Int> {
+    ): Pair&lt;List&lt;DxfEntity&gt;, Int&gt; {
         val text = decodeText(bytes)
-        val out = mutableListOf<DxfEntity>()
+        val out = mutableListOf&lt;DxfEntity&gt;()
         var id = startId
-        var currentPts = mutableListOf<Pt2D>()
-        var currentPiece = entryName
+
+        val basePiece = entryName
             .substringAfterLast('/')
             .substringAfterLast('\\')
             .substringBeforeLast('.')
-            .ifBlank { "GERBER" }
+            .ifBlank { "TMP" }
+        var currentPiece = basePiece
+
+        // 支持 Gerber 小数位数声明，如 %FSLAX24Y24*% 或 %FSLAX34Y34*%
+        var intDigitsX = 0
+        var decDigitsX = 0
+        var intDigitsY = 0
+        var decDigitsY = 0
+        var unitScale = 1.0
+
+        var curX = 0.0
+        var curY = 0.0
+        var interpMode = 1 // 1=直线, 2=顺时针圆弧, 3=逆时针圆弧
+        var currentPts = mutableListOf&lt;Pt2D&gt;()
+
+        fun parseCoordToken(rawToken: String, isY: Boolean): Double? {
+            val cleaned = rawToken.trim()
+            if (cleaned.isEmpty()) return null
+            if (cleaned.contains('.')) {
+                return cleaned.toDoubleOrNull()
+            }
+            val dec = if (isY) decDigitsY else decDigitsX
+            val num = cleaned.toDoubleOrNull() ?: return null
+            return if (dec &gt; 0) num / 10.0.pow(dec.toDouble()) else num
+        }
 
         fun flushPts() {
-            if (currentPts.size >= 2) {
+            if (currentPts.size &gt;= 2) {
                 val first = currentPts.first()
                 val last = currentPts.last()
-                val closed = currentPts.size >= 3 && hypot(last.x - first.x, last.y - first.y) < 0.25f
-                val cleanPts = if (closed && currentPts.size > 3) {
+                val closed = currentPts.size &gt;= 3 &amp;&amp; hypot(last.x - first.x, last.y - first.y) &lt; 0.5f
+                val cleanPts = if (closed &amp;&amp; currentPts.size &gt; 3) {
                     currentPts.dropLast(1)
                 } else {
                     currentPts.toList()
@@ -1117,7 +1291,7 @@ private object DxfParser {
                 out.add(
                     DxfEntity.PolylineEntity(
                         id = id++,
-                        layer = "GBR:$currentPiece",
+                        layer = "TMP:$currentPiece",
                         points = cleanPts,
                         closed = closed,
                         isInternal = false,
@@ -1130,20 +1304,74 @@ private object DxfParser {
             currentPts = mutableListOf()
         }
 
-        val xyRegex = Regex("""X\s*([+-]?\d+(?:\.\d+)?)\s*[,;:\s]*Y\s*([+-]?\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
-        val numPairRegex = Regex("""^\s*([+-]?\d+(?:\.\d+)?)\s*[,;\s]\s*([+-]?\d+(?:\.\d+)?)\s*$""")
-        val pieceRegex = Regex("""^(?:PIECE|PN|PART|CUT|BN|LAYER|NAME)\s*[:=\s]\s*(.+)$""", RegexOption.IGNORE_CASE)
+        fun appendArcTo(targetX: Double, targetY: Double, iOff: Double, jOff: Double, ccw: Boolean) {
+            val r = hypot(iOff, jOff)
+            if (r &lt;= 1e-5) {
+                currentPts.add(Pt2D((targetX * unitScale).toFloat(), (targetY * unitScale).toFloat()))
+                curX = targetX
+                curY = targetY
+                return
+            }
+            val cx = curX + iOff
+            val cy = curY + jOff
+            val startAng = atan2(curY - cy, curX - cx)
+            val endAng = atan2(targetY - cy, targetX - cx)
+            var sweep = endAng - startAng
+            if (ccw) {
+                while (sweep &lt;= 1e-6) sweep += PI * 2.0
+            } else {
+                while (sweep &gt;= -1e-6) sweep -= PI * 2.0
+            }
+            val steps = max(8, (abs(sweep) / (PI / 12.0)).toInt())
+            for (s in 1..steps) {
+                val a = startAng + sweep * (s.toDouble() / steps.toDouble())
+                val px = (cx + r * cos(a)) * unitScale
+                val py = (cy + r * sin(a)) * unitScale
+                currentPts.add(Pt2D(px.toFloat(), py.toFloat()))
+            }
+            curX = targetX
+            curY = targetY
+        }
 
-        for (rawLine in text.lineSequence()) {
-            val line = rawLine.trim().removeSuffix("*").trim()
+        val fsRegex = Regex("""FS[LA][XT](\d)(\d)Y(\d)(\d)""", RegexOption.IGNORE_CASE)
+        val xyRegex = Regex("""X\s*([+-]?\d+(?:\.\d+)?)\s*[,;:\s]*Y\s*([+-]?\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
+        val iRegex = Regex("""I\s*([+-]?\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
+        val jRegex = Regex("""J\s*([+-]?\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
+        val numPairRegex = Regex("""^\s*([+-]?\d+(?:\.\d+)?)\s*[,;\s\t]+\s*([+-]?\d+(?:\.\d+)?)\s*$""")
+        val pieceRegex = Regex("""^(?:PIECE|PN|PART|CUT|BN|LAYER|NAME|BLOCK|SECTION)\s*[:=\s]\s*(.+)$""", RegexOption.IGNORE_CASE)
+
+        val statements = text
+            .replace("\r\n", "\n")
+            .split(Regex("[*\n]"))
+
+        for (rawStmt in statements) {
+            val line = rawStmt.trim()
             if (line.isEmpty()) continue
             val upper = line.uppercase(Locale.ROOT)
+
+            if (upper.contains("MOIN")) {
+                unitScale = 25.4
+                continue
+            }
+            if (upper.contains("MOMM")) {
+                unitScale = 1.0
+                continue
+            }
+
+            val fsMatch = fsRegex.find(upper)
+            if (fsMatch != null) {
+                intDigitsX = fsMatch.groupValues[1].toIntOrNull() ?: 0
+                decDigitsX = fsMatch.groupValues[2].toIntOrNull() ?: 0
+                intDigitsY = fsMatch.groupValues[3].toIntOrNull() ?: 0
+                decDigitsY = fsMatch.groupValues[4].toIntOrNull() ?: 0
+                continue
+            }
 
             val pieceMatch = pieceRegex.find(line)
             if (pieceMatch != null) {
                 flushPts()
-                val partName = pieceMatch.groupValues[1].trim()
-                if (partName.isNotBlank()) currentPiece = partName
+                val pName = pieceMatch.groupValues[1].trim()
+                if (pName.isNotBlank()) currentPiece = pName
                 continue
             }
 
@@ -1152,21 +1380,64 @@ private object DxfParser {
                 continue
             }
 
+            if (upper.contains("G01") || upper.contains("G1")) {
+                interpMode = 1
+            } else if (upper.contains("G02") || upper.contains("G2")) {
+                interpMode = 2
+            } else if (upper.contains("G03") || upper.contains("G3")) {
+                interpMode = 3
+            }
+
             val xyMatch = xyRegex.find(line)
             if (xyMatch != null) {
-                val x = xyMatch.groupValues[1].toFloatOrNull()
-                val y = xyMatch.groupValues[2].toFloatOrNull()
-                if (x != null && y != null && x.isFinite() && y.isFinite()) {
+                val parsedX = parseCoordToken(xyMatch.groupValues[1], isY = false)
+                val parsedY = parseCoordToken(xyMatch.groupValues[2], isY = true)
+                if (parsedX != null &amp;&amp; parsedY != null &amp;&amp; parsedX.isFinite() &amp;&amp; parsedY.isFinite()) {
                     val isMove = upper.startsWith("M") ||
                         upper.startsWith("MOVE") ||
                         upper.startsWith("PNT") ||
                         upper.startsWith("PU") ||
                         upper.startsWith("G00") ||
-                        upper.contains("D02")
-                    if (isMove && currentPts.size >= 2) {
+                        upper.contains("D02") ||
+                        upper.contains("D2")
+                    val isFlash = upper.contains("D03") || upper.contains("D3")
+
+                    if (isMove) {
+                        if (currentPts.size &gt;= 2) {
+                            flushPts()
+                        } else {
+                            currentPts.clear()
+                        }
+                        curX = parsedX
+                        curY = parsedY
+                        currentPts.add(Pt2D((curX * unitScale).toFloat(), (curY * unitScale).toFloat()))
+                    } else if (isFlash) {
+                        if (currentPts.size &gt;= 2) flushPts()
+                        curX = parsedX
+                        curY = parsedY
+                        val fx = (curX * unitScale).toFloat()
+                        val fy = (curY * unitScale).toFloat()
+                        val r = 1.5f
+                        currentPts.add(Pt2D(fx - r, fy))
+                        currentPts.add(Pt2D(fx, fy + r))
+                        currentPts.add(Pt2D(fx + r, fy))
+                        currentPts.add(Pt2D(fx, fy - r))
+                        currentPts.add(Pt2D(fx - r, fy))
                         flushPts()
+                    } else {
+                        if (currentPts.isEmpty()) {
+                            currentPts.add(Pt2D((curX * unitScale).toFloat(), (curY * unitScale).toFloat()))
+                        }
+                        if (interpMode == 2 || interpMode == 3) {
+                            val iVal = iRegex.find(line)?.groupValues?.getOrNull(1)?.let { parseCoordToken(it, false) } ?: 0.0
+                            val jVal = jRegex.find(line)?.groupValues?.getOrNull(1)?.let { parseCoordToken(it, true) } ?: 0.0
+                            appendArcTo(parsedX, parsedY, iVal, jVal, ccw = (interpMode == 3))
+                        } else {
+                            curX = parsedX
+                            curY = parsedY
+                            currentPts.add(Pt2D((curX * unitScale).toFloat(), (curY * unitScale).toFloat()))
+                        }
                     }
-                    currentPts.add(Pt2D(x, y))
                 }
                 continue
             }
@@ -1175,10 +1446,12 @@ private object DxfParser {
             if (pairMatch != null) {
                 val x = pairMatch.groupValues[1].toFloatOrNull()
                 val y = pairMatch.groupValues[2].toFloatOrNull()
-                if (x != null && y != null && x.isFinite() && y.isFinite()) {
-                    currentPts.add(Pt2D(x, y))
+                if (x != null &amp;&amp; y != null &amp;&amp; x.isFinite() &amp;&amp; y.isFinite()) {
+                    curX = x.toDouble()
+                    curY = y.toDouble()
+                    currentPts.add(Pt2D((curX * unitScale).toFloat(), (curY * unitScale).toFloat()))
                 }
-            } else if (currentPts.size >= 2) {
+            } else if (currentPts.size &gt;= 2) {
                 flushPts()
             }
         }
@@ -1187,16 +1460,16 @@ private object DxfParser {
     }
 
     /**
-     * 扫描 Gerber ZIP 内所有非目录条目（支持多级子目录），
-     * 优先解析 .dxf 裁片与各类文本制版/绘图条目。
+     * 扫描 Gerber ZIP 内所有条目（支持多级子目录）：
+     * 优先解析 .dxf 裁片，并对 .tmp 以及其他文本裁片/绘图条目调用 parseGerberAsciiEntry。
      */
-    fun parseZipArchiveWithSession(input: InputStream, startId: Int = 1): Triple<DxfModel, Int, ZipArchiveSession> {
-        val allEntities = mutableListOf<DxfEntity>()
-        val sourceEntries = mutableListOf<ZipSourceEntry>()
+    fun parseZipArchiveWithSession(input: InputStream, startId: Int = 1): Triple&lt;DxfModel, Int, ZipArchiveSession&gt; {
+        val allEntities = mutableListOf&lt;DxfEntity&gt;()
+        val sourceEntries = mutableListOf&lt;ZipSourceEntry&gt;()
         var nextId = startId
         var parsedEntryCount = 0
 
-        ZipInputStream(input).use { zis ->
+        ZipInputStream(input).use { zis -&gt;
             while (true) {
                 val entry = zis.nextEntry ?: break
                 if (entry.isDirectory) {
@@ -1213,7 +1486,8 @@ private object DxfParser {
                     .substringAfterLast('\\')
                     .substringBeforeLast('.')
                     .ifBlank { "ZIP" }
-                val isText = entryBytes.isNotEmpty() && looksLikePlainText(entryBytes)
+                val isTmpFile = nameLower.endsWith(".tmp")
+                val isText = entryBytes.isNotEmpty() &amp;&amp; (isTmpFile || looksLikePlainText(entryBytes))
                 val sep = if (isText) {
                     val sample = decodeText(entryBytes)
                     if (sample.contains("\r\n")) "\r\n" else "\n"
@@ -1281,24 +1555,24 @@ private object DxfParser {
             .groupBy { it.sourceZipEntry!! }
         val unassignedEntities = model.entities.filter { it.sourceZipEntry.isNullOrBlank() }
 
-        ZipOutputStream(out).use { zos ->
-            if (session != null && session.entries.isNotEmpty()) {
+        ZipOutputStream(out).use { zos -&gt;
+            if (session != null &amp;&amp; session.entries.isNotEmpty()) {
                 for (src in session.entries) {
                     zos.putNextEntry(ZipEntry(src.name))
                     val matched = entitiesByEntry[src.name]
-                    if (src.parsedAsText && matched != null && matched.isNotEmpty()) {
+                    if (src.parsedAsText &amp;&amp; matched != null &amp;&amp; matched.isNotEmpty()) {
                         val sb = StringBuilder()
                         val sep = src.lineSeparator
                         for (ent in matched) {
                             when (ent) {
-                                is DxfEntity.LineEntity -> {
+                                is DxfEntity.LineEntity -&gt; {
                                     sb.append("MOVE X").append(String.format(Locale.US, "%.3f", ent.start.x))
                                         .append(" Y").append(String.format(Locale.US, "%.3f", ent.start.y)).append(sep)
                                     sb.append("LINE X").append(String.format(Locale.US, "%.3f", ent.end.x))
                                         .append(" Y").append(String.format(Locale.US, "%.3f", ent.end.y)).append(sep)
                                 }
-                                is DxfEntity.PolylineEntity -> {
-                                    if (ent.points.size >= 2) {
+                                is DxfEntity.PolylineEntity -&gt; {
+                                    if (ent.points.size &gt;= 2) {
                                         sb.append("MOVE X").append(String.format(Locale.US, "%.3f", ent.points.first().x))
                                             .append(" Y").append(String.format(Locale.US, "%.3f", ent.points.first().y)).append(sep)
                                         for (i in 1 until ent.points.size) {
@@ -1313,7 +1587,7 @@ private object DxfParser {
                                         }
                                     }
                                 }
-                                else -> Unit
+                                else -&gt; Unit
                             }
                         }
                         zos.write(sb.toString().toByteArray(Charsets.UTF_8))
@@ -1330,14 +1604,14 @@ private object DxfParser {
                 val sb = StringBuilder()
                 for (ent in extraOrAll) {
                     when (ent) {
-                        is DxfEntity.LineEntity -> {
+                        is DxfEntity.LineEntity -&gt; {
                             sb.append("MOVE X").append(String.format(Locale.US, "%.3f", ent.start.x))
                                 .append(" Y").append(String.format(Locale.US, "%.3f", ent.start.y)).append('\n')
                             sb.append("LINE X").append(String.format(Locale.US, "%.3f", ent.end.x))
                                 .append(" Y").append(String.format(Locale.US, "%.3f", ent.end.y)).append('\n')
                         }
-                        is DxfEntity.PolylineEntity -> {
-                            if (ent.points.size >= 2) {
+                        is DxfEntity.PolylineEntity -&gt; {
+                            if (ent.points.size &gt;= 2) {
                                 sb.append("MOVE X").append(String.format(Locale.US, "%.3f", ent.points.first().x))
                                     .append(" Y").append(String.format(Locale.US, "%.3f", ent.points.first().y)).append('\n')
                                 for (i in 1 until ent.points.size) {
@@ -1352,7 +1626,7 @@ private object DxfParser {
                                 }
                             }
                         }
-                        else -> Unit
+                        else -&gt; Unit
                     }
                 }
                 zos.write(sb.toString().toByteArray(Charsets.UTF_8))
@@ -1374,7 +1648,7 @@ private object DxfParser {
 
         for (ent in model.entities) {
             when (ent) {
-                is DxfEntity.LineEntity -> {
+                is DxfEntity.LineEntity -&gt; {
                     pair(0, "LINE")
                     pair(8, ent.layer)
                     ent.dxfColorIndex?.let { pair(62, it) }
@@ -1385,8 +1659,8 @@ private object DxfParser {
                     pair(21, ent.end.y)
                     pair(31, 0.0)
                 }
-                is DxfEntity.PolylineEntity -> {
-                    if (ent.points.size >= 2) {
+                is DxfEntity.PolylineEntity -&gt; {
+                    if (ent.points.size &gt;= 2) {
                         pair(0, "LWPOLYLINE")
                         pair(8, ent.layer)
                         ent.dxfColorIndex?.let { pair(62, it) }
@@ -1398,7 +1672,7 @@ private object DxfParser {
                         }
                     }
                 }
-                is DxfEntity.CircleEntity -> {
+                is DxfEntity.CircleEntity -&gt; {
                     pair(0, "CIRCLE")
                     pair(8, ent.layer)
                     ent.dxfColorIndex?.let { pair(62, it) }
@@ -1407,7 +1681,7 @@ private object DxfParser {
                     pair(30, 0.0)
                     pair(40, ent.radius)
                 }
-                is DxfEntity.ArcEntity -> {
+                is DxfEntity.ArcEntity -&gt; {
                     pair(0, "ARC")
                     pair(8, ent.layer)
                     ent.dxfColorIndex?.let { pair(62, it) }
@@ -1418,7 +1692,7 @@ private object DxfParser {
                     pair(50, ent.startAngleDeg)
                     pair(51, ent.endAngleDeg)
                 }
-                is DxfEntity.TextEntity -> {
+                is DxfEntity.TextEntity -&gt; {
                     pair(0, "TEXT")
                     pair(8, ent.layer)
                     ent.dxfColorIndex?.let { pair(62, it) }
@@ -1445,7 +1719,7 @@ private object DxfParser {
         val maxX = b[2]
         val maxY = b[3]
 
-        val cmPerUnit = unit.cmFactor
+        val cmPerUnit = unit.mmFactor / 10f
         val marginCm = 1.5f
         val widthCm = max((maxX - minX) * cmPerUnit + marginCm * 2f, 5f)
         val heightCm = max((maxY - minY) * cmPerUnit + marginCm * 2f, 5f)
@@ -1484,7 +1758,7 @@ private object DxfParser {
         val originXCm = marginCm - minX * cmPerUnit
         val originYCm = marginCm + maxY * cmPerUnit
 
-        fun toPt(pt: Pt2D): Pair<Float, Float> {
+        fun toPt(pt: Pt2D): Pair&lt;Float, Float&gt; {
             val xPt = ((originXCm + pt.x * cmPerUnit) * cmToPt).toFloat()
             val yPt = ((originYCm - pt.y * cmPerUnit) * cmToPt).toFloat()
             return xPt to yPt
@@ -1505,7 +1779,7 @@ private object DxfParser {
 
         for (ent in model.entities) {
             val p = paintFor(ent)
-            if (ent is DxfEntity.PolylineEntity && ent.showShadow && ent.shadowPoints.size >= 2) {
+            if (ent is DxfEntity.PolylineEntity &amp;&amp; ent.showShadow &amp;&amp; ent.shadowPoints.size &gt;= 2) {
                 val sPath = android.graphics.Path()
                 val (sx, sy) = toPt(ent.shadowPoints.first())
                 sPath.moveTo(sx, sy)
@@ -1518,13 +1792,13 @@ private object DxfParser {
             }
 
             when (ent) {
-                is DxfEntity.LineEntity -> {
+                is DxfEntity.LineEntity -&gt; {
                     val (x1, y1) = toPt(ent.start)
                     val (x2, y2) = toPt(ent.end)
                     canvas.drawLine(x1, y1, x2, y2, p)
                 }
-                is DxfEntity.PolylineEntity -> {
-                    if (ent.points.size >= 2) {
+                is DxfEntity.PolylineEntity -&gt; {
+                    if (ent.points.size &gt;= 2) {
                         val path = android.graphics.Path()
                         val (fx, fy) = toPt(ent.points.first())
                         path.moveTo(fx, fy)
@@ -1536,21 +1810,21 @@ private object DxfParser {
                         canvas.drawPath(path, p)
                     }
                 }
-                is DxfEntity.CircleEntity -> {
+                is DxfEntity.CircleEntity -&gt; {
                     val (cx, cy) = toPt(ent.center)
                     val rPt = (ent.radius * cmPerUnit * cmToPt).toFloat()
                     canvas.drawCircle(cx, cy, rPt, p)
                 }
-                is DxfEntity.ArcEntity -> {
+                is DxfEntity.ArcEntity -&gt; {
                     val (cx, cy) = toPt(ent.center)
                     val rPt = (ent.radius * cmPerUnit * cmToPt).toFloat()
-                    val sweep = (ent.endAngleDeg - ent.startAngleDeg).let { diff ->
+                    val sweep = (ent.endAngleDeg - ent.startAngleDeg).let { diff -&gt;
                         val norm = diff % 360f
-                        if (norm <= 0f) norm + 360f else norm
+                        if (norm &lt;= 0f) norm + 360f else norm
                     }
                     canvas.drawArc(cx - rPt, cy - rPt, cx + rPt, cy + rPt, -ent.endAngleDeg, sweep, false, p)
                 }
-                is DxfEntity.TextEntity -> {
+                is DxfEntity.TextEntity -&gt; {
                     val (tx, ty) = toPt(ent.position)
                     canvas.drawText(ent.text.replace("\n", " "), tx, ty, textPaint)
                 }
@@ -1570,15 +1844,15 @@ private fun distToSegment(p: Pt2D, a: Pt2D, b: Pt2D): Float {
     val wx = p.x - a.x
     val wy = p.y - a.y
     val lenSq = vx * vx + vy * vy
-    if (lenSq <= 1e-6f) return hypot(wx, wy)
+    if (lenSq &lt;= 1e-6f) return hypot(wx, wy)
     val t = ((wx * vx + wy * vy) / lenSq).coerceIn(0f, 1f)
     val projX = a.x + t * vx
     val projY = a.y + t * vy
     return hypot(p.x - projX, p.y - projY)
 }
 
-private fun polylineTotalLength(points: List<Pt2D>, closed: Boolean): Float {
-    if (points.size < 2) return 0f
+private fun polylineTotalLength(points: List&lt;Pt2D&gt;, closed: Boolean): Float {
+    if (points.size &lt; 2) return 0f
     var total = 0f
     for (i in 0 until points.size - 1) {
         total += hypot(points[i + 1].x - points[i].x, points[i + 1].y - points[i].y)
@@ -1589,13 +1863,9 @@ private fun polylineTotalLength(points: List<Pt2D>, closed: Boolean): Float {
     return total
 }
 
-/**
- * 测量线条长度：支持所有 LINE / POLYLINE / ARC / CIRCLE 图元，
- * 点击线条即可计算出长度并在画布与状态栏显示。
- */
 private fun findNearestSegment(
     worldPt: Pt2D,
-    entities: List<DxfEntity>,
+    entities: List&lt;DxfEntity&gt;,
     maxDist: Float
 ): MeasuredSegmentRef? {
     var bestRef: MeasuredSegmentRef? = null
@@ -1603,9 +1873,9 @@ private fun findNearestSegment(
 
     for (ent in entities) {
         when (ent) {
-            is DxfEntity.LineEntity -> {
+            is DxfEntity.LineEntity -&gt; {
                 val d = distToSegment(worldPt, ent.start, ent.end)
-                if (d < bestDist) {
+                if (d &lt; bestDist) {
                     bestDist = d
                     bestRef = MeasuredSegmentRef(
                         entityId = ent.id,
@@ -1617,8 +1887,8 @@ private fun findNearestSegment(
                     )
                 }
             }
-            is DxfEntity.PolylineEntity -> {
-                if (ent.points.size >= 2) {
+            is DxfEntity.PolylineEntity -&gt; {
+                if (ent.points.size &gt;= 2) {
                     var minSegDist = Float.POSITIVE_INFINITY
                     var hitA = ent.points[0]
                     var hitB = ent.points[1]
@@ -1628,7 +1898,7 @@ private fun findNearestSegment(
                         val a = ent.points[i]
                         val b = ent.points[i + 1]
                         val d = distToSegment(worldPt, a, b)
-                        if (d < minSegDist) {
+                        if (d &lt; minSegDist) {
                             minSegDist = d
                             hitA = a
                             hitB = b
@@ -1639,7 +1909,7 @@ private fun findNearestSegment(
                         val a = ent.points.last()
                         val b = ent.points.first()
                         val d = distToSegment(worldPt, a, b)
-                        if (d < minSegDist) {
+                        if (d &lt; minSegDist) {
                             minSegDist = d
                             hitA = a
                             hitB = b
@@ -1647,7 +1917,7 @@ private fun findNearestSegment(
                         }
                     }
 
-                    if (minSegDist < bestDist) {
+                    if (minSegDist &lt; bestDist) {
                         bestDist = minSegDist
                         val totalLen = polylineTotalLength(ent.points, ent.closed)
                         bestRef = MeasuredSegmentRef(
@@ -1655,20 +1925,20 @@ private fun findNearestSegment(
                             segIndex = hitIdx,
                             a = hitA,
                             b = hitB,
-                            length = if (totalLen > 1e-5f) totalLen else hypot(hitB.x - hitA.x, hitB.y - hitA.y),
+                            length = if (totalLen &gt; 1e-5f) totalLen else hypot(hitB.x - hitA.x, hitB.y - hitA.y),
                             labelPrefix = if (ent.closed) "周长 " else "线长 "
                         )
                     }
                 }
             }
-            is DxfEntity.ArcEntity -> {
+            is DxfEntity.ArcEntity -&gt; {
                 val radialDist = abs(hypot(worldPt.x - ent.center.x, worldPt.y - ent.center.y) - ent.radius)
-                if (radialDist < bestDist) {
+                if (radialDist &lt; bestDist) {
                     bestDist = radialDist
                     val sweepRad = Math.toRadians(
-                        (ent.endAngleDeg - ent.startAngleDeg).let { diff ->
+                        (ent.endAngleDeg - ent.startAngleDeg).let { diff -&gt;
                             val norm = diff % 360f
-                            if (norm <= 0f) norm + 360f else norm
+                            if (norm &lt;= 0f) norm + 360f else norm
                         }.toDouble()
                     )
                     val sRad = Math.toRadians(ent.startAngleDeg.toDouble())
@@ -1691,9 +1961,9 @@ private fun findNearestSegment(
                     )
                 }
             }
-            is DxfEntity.CircleEntity -> {
+            is DxfEntity.CircleEntity -&gt; {
                 val radialDist = abs(hypot(worldPt.x - ent.center.x, worldPt.y - ent.center.y) - ent.radius)
-                if (radialDist < bestDist) {
+                if (radialDist &lt; bestDist) {
                     bestDist = radialDist
                     val pLeft = Pt2D(ent.center.x - ent.radius, ent.center.y)
                     val pRight = Pt2D(ent.center.x + ent.radius, ent.center.y)
@@ -1707,7 +1977,7 @@ private fun findNearestSegment(
                     )
                 }
             }
-            else -> Unit
+            else -&gt; Unit
         }
     }
     return bestRef
@@ -1715,15 +1985,15 @@ private fun findNearestSegment(
 
 private fun snapToNearestPoint(
     worldTap: Pt2D,
-    entities: List<DxfEntity>,
+    entities: List&lt;DxfEntity&gt;,
     snapRadiusWorld: Float
-): Pair<Pt2D, Boolean> {
+): Pair&lt;Pt2D, Boolean&gt; {
     var bestPt = worldTap
     var bestDist = snapRadiusWorld
 
     fun consider(pt: Pt2D) {
         val d = hypot(worldTap.x - pt.x, worldTap.y - pt.y)
-        if (d < bestDist) {
+        if (d &lt; bestDist) {
             bestDist = d
             bestPt = pt
         }
@@ -1731,37 +2001,37 @@ private fun snapToNearestPoint(
 
     for (ent in entities) {
         when (ent) {
-            is DxfEntity.LineEntity -> {
+            is DxfEntity.LineEntity -&gt; {
                 consider(ent.start)
                 consider(ent.end)
             }
-            is DxfEntity.PolylineEntity -> {
+            is DxfEntity.PolylineEntity -&gt; {
                 for (pt in ent.points) consider(pt)
                 for (cp in ent.controlPoints) consider(cp)
             }
-            is DxfEntity.CircleEntity -> {
+            is DxfEntity.CircleEntity -&gt; {
                 consider(ent.center)
             }
-            is DxfEntity.ArcEntity -> {
+            is DxfEntity.ArcEntity -&gt; {
                 consider(ent.center)
                 val sRad = ent.startAngleDeg * (PI / 180.0).toFloat()
                 val eRad = ent.endAngleDeg * (PI / 180.0).toFloat()
                 consider(Pt2D(ent.center.x + ent.radius * cos(sRad), ent.center.y + ent.radius * sin(sRad)))
                 consider(Pt2D(ent.center.x + ent.radius * cos(eRad), ent.center.y + ent.radius * sin(eRad)))
             }
-            is DxfEntity.TextEntity -> Unit
+            is DxfEntity.TextEntity -&gt; Unit
         }
     }
 
-    return bestPt to (bestDist < snapRadiusWorld)
+    return bestPt to (bestDist &lt; snapRadiusWorld)
 }
 
 private fun formatEntityDetail(entity: DxfEntity, unit: LengthUnit): String = when (entity) {
-    is DxfEntity.LineEntity -> {
+    is DxfEntity.LineEntity -&gt; {
         val len = hypot(entity.end.x - entity.start.x, entity.end.y - entity.start.y)
         String.format(Locale.US, "LINE | 图层: %s | 长度: %.2f %s", entity.layer, len, unit.label)
     }
-    is DxfEntity.PolylineEntity -> {
+    is DxfEntity.PolylineEntity -&gt; {
         val len = polylineTotalLength(entity.points, entity.closed)
         String.format(
             Locale.US,
@@ -1772,10 +2042,10 @@ private fun formatEntityDetail(entity: DxfEntity, unit: LengthUnit): String = wh
             if (entity.closed) "闭合" else "开放"
         )
     }
-    is DxfEntity.CircleEntity -> {
+    is DxfEntity.CircleEntity -&gt; {
         String.format(Locale.US, "CIRCLE | 图层: %s | 半径: %.2f %s", entity.layer, entity.radius, unit.label)
     }
-    is DxfEntity.ArcEntity -> {
+    is DxfEntity.ArcEntity -&gt; {
         String.format(
             Locale.US,
             "ARC | 图层: %s | 半径: %.2f %s | %.1f°~%.1f°",
@@ -1786,7 +2056,7 @@ private fun formatEntityDetail(entity: DxfEntity, unit: LengthUnit): String = wh
             entity.endAngleDeg
         )
     }
-    is DxfEntity.TextEntity -> {
+    is DxfEntity.TextEntity -&gt; {
         "TEXT | 图层: ${entity.layer} | 内容: ${entity.text.replace("\n", " ")}"
     }
 }
@@ -1802,7 +2072,7 @@ private fun resolveDisplayName(context: Context, uri: Uri): String {
         cursor?.use {
             if (it.moveToFirst()) {
                 val idx = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0) result = it.getString(idx)
+                if (idx &gt;= 0) result = it.getString(idx)
             }
         }
     }
@@ -1816,9 +2086,9 @@ private fun resolveDisplayName(context: Context, uri: Uri): String {
 private fun isZipBytesOrUri(context: Context, uri: Uri, bytes: ByteArray): Boolean {
     val name = resolveDisplayName(context, uri).lowercase(Locale.ROOT)
     val lastSeg = (uri.lastPathSegment ?: "").lowercase(Locale.ROOT)
-    val hasZipSig = bytes.size >= 4 &&
-        bytes[0] == 'P'.code.toByte() &&
-        bytes[1] == 'K'.code.toByte() &&
+    val hasZipSig = bytes.size &gt;= 4 &amp;&amp;
+        bytes[0] == 'P'.code.toByte() &amp;&amp;
+        bytes[1] == 'K'.code.toByte() &amp;&amp;
         (bytes[2] == 0x03.toByte() || bytes[2] == 0x05.toByte())
     return hasZipSig || name.endsWith(".zip") || lastSeg.endsWith(".zip")
 }
@@ -1827,20 +2097,20 @@ private fun isZipBytesOrUri(context: Context, uri: Uri, bytes: ByteArray): Boole
 fun CadCanvasView(
     model: DxfModel?,
     selectedId: Int,
-    onSelectEntity: (Int) -> Unit,
+    onSelectEntity: (Int) -&gt; Unit,
     showTexts: Boolean,
     activeTool: CanvasTool,
     activeDrawColor: Color,
     measureStart: Pt2D?,
     measureEnd: Pt2D?,
-    measuredSegment: MeasuredSegmentRef?,
+    measuredSegments: List&lt;MeasuredSegmentRef&gt;,
     unitLabel: String,
-    onMeasurePoint: (Pt2D, Boolean) -> Unit,
-    onMeasureSegmentClick: (MeasuredSegmentRef) -> Unit,
-    drawPoints: List<Pt2D>,
-    onDrawPoint: (Pt2D, Boolean) -> Unit,
-    onEditDragStart: () -> Unit,
-    onEditControlMove: (Int, Pt2D) -> Unit,
+    onMeasurePoint: (Pt2D, Boolean) -&gt; Unit,
+    onMeasureSegmentClick: (MeasuredSegmentRef) -&gt; Unit,
+    drawPoints: List&lt;Pt2D&gt;,
+    onDrawPoint: (Pt2D, Boolean) -&gt; Unit,
+    onEditDragStart: () -&gt; Unit,
+    onEditControlMove: (Int, Pt2D) -&gt; Unit,
     snappedPoint: Pt2D?,
     fitCounter: Int,
     modifier: Modifier = Modifier
@@ -1848,7 +2118,7 @@ fun CadCanvasView(
     var scale by remember { mutableFloatStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
     var canvasSize by remember { mutableStateOf(Size.Zero) }
-    var activeControlIdx by remember { mutableStateOf<Int?>(null) }
+    var activeControlIdx by remember { mutableStateOf&lt;Int?&gt;(null) }
 
     val latestModel by rememberUpdatedState(model)
     val latestScale by rememberUpdatedState(scale)
@@ -1879,7 +2149,7 @@ fun CadCanvasView(
     }
 
     fun fitToScreen(m: DxfModel, size: Size) {
-        if (size.width <= 0f || size.height <= 0f) return
+        if (size.width &lt;= 0f || size.height &lt;= 0f) return
         val b = computeBounds(m.entities, includeTexts = false)
         val spanX = max(b[2] - b[0], 1e-3f)
         val spanY = max(b[3] - b[1], 1e-3f)
@@ -1894,9 +2164,9 @@ fun CadCanvasView(
     }
 
     LaunchedEffect(fitCounter) {
-        if (fitCounter <= 0) return@LaunchedEffect
+        if (fitCounter &lt;= 0) return@LaunchedEffect
         val currentModel = model ?: return@LaunchedEffect
-        if (canvasSize.width > 0f && canvasSize.height > 0f) {
+        if (canvasSize.width &gt; 0f &amp;&amp; canvasSize.height &gt; 0f) {
             fitToScreen(currentModel, canvasSize)
         }
     }
@@ -1923,9 +2193,9 @@ fun CadCanvasView(
                     val curSelectedId = latestSelectedId
 
                     var draggingHandle = false
-                    if (curTool == CanvasTool.EDIT_SHAPE && curModel != null) {
+                    if (curTool == CanvasTool.EDIT_SHAPE &amp;&amp; curModel != null) {
                         val selectedPoly = curModel.entities.firstOrNull {
-                            it.id == curSelectedId && it is DxfEntity.PolylineEntity
+                            it.id == curSelectedId &amp;&amp; it is DxfEntity.PolylineEntity
                         } as? DxfEntity.PolylineEntity
 
                         if (selectedPoly != null) {
@@ -1938,14 +2208,14 @@ fun CadCanvasView(
                             val handleRadiusWorld = 64f / max(latestScale, 1e-4f)
                             var bestIdx = -1
                             var bestD = handleRadiusWorld
-                            handles.forEachIndexed { idx, hp ->
+                            handles.forEachIndexed { idx, hp -&gt;
                                 val d = hypot(downWorld.x - hp.x, downWorld.y - hp.y)
-                                if (d < bestD) {
+                                if (d &lt; bestD) {
                                     bestD = d
                                     bestIdx = idx
                                 }
                             }
-                            if (bestIdx >= 0) {
+                            if (bestIdx &gt;= 0) {
                                 draggingHandle = true
                                 activeControlIdx = bestIdx
                                 latestOnEditDragStart()
@@ -1964,20 +2234,20 @@ fun CadCanvasView(
                             val panChange = event.calculatePan()
                             val centroid = event.calculateCentroid(useCurrent = true)
                             if (!pastTouchSlop) {
-                                if (abs(1f - zoomChange) * 100f > 1f ||
-                                    event.calculateCentroidSize(useCurrent = false) > touchSlop ||
-                                    panChange.getDistance() > touchSlop
+                                if (abs(1f - zoomChange) * 100f &gt; 1f ||
+                                    event.calculateCentroidSize(useCurrent = false) &gt; touchSlop ||
+                                    panChange.getDistance() &gt; touchSlop
                                 ) {
                                     pastTouchSlop = true
                                 }
                             }
-                            if (pastTouchSlop && centroid != Offset.Unspecified) {
+                            if (pastTouchSlop &amp;&amp; centroid != Offset.Unspecified) {
                                 val oldScale = scale
                                 val newScale = (oldScale * zoomChange).coerceIn(0.0005f, 2000f)
                                 val ratio = newScale / oldScale
                                 pan = centroid - (centroid - pan) * ratio + panChange
                                 scale = newScale
-                                event.changes.forEach { change ->
+                                event.changes.forEach { change -&gt;
                                     if (change.position != change.previousPosition || zoomChange != 1f) {
                                         change.consume()
                                     }
@@ -1990,7 +2260,7 @@ fun CadCanvasView(
                     do {
                         val event = awaitPointerEvent()
                         val ch = event.changes.firstOrNull()
-                        if (ch != null && ch.pressed) {
+                        if (ch != null &amp;&amp; ch.pressed) {
                             val idx = latestActiveControlIdx
                             if (idx != null) {
                                 val worldPt = screenToWorld(ch.position, latestScale, latestPan)
@@ -2002,8 +2272,8 @@ fun CadCanvasView(
                     activeControlIdx = null
                 }
             }
-            .pointerInput(model, scale, pan, activeTool, showTexts, drawPoints, measureStart, measureEnd, measuredSegment) {
-                detectTapGestures { tapPos ->
+            .pointerInput(model, scale, pan, activeTool, showTexts, drawPoints, measureStart, measureEnd, measuredSegments) {
+                detectTapGestures { tapPos -&gt;
                     val currentModel = model ?: return@detectTapGestures
                     val worldTap = screenToWorld(tapPos)
                     val snapRadiusWorld = 44f / max(scale, 1e-4f)
@@ -2011,7 +2281,7 @@ fun CadCanvasView(
 
                     if (activeTool == CanvasTool.MEASURE) {
                         val (snapped, hitSnap) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
-                        val waitingSecondPoint = measureStart != null && measureEnd == null
+                        val waitingSecondPoint = measureStart != null &amp;&amp; measureEnd == null
                         if (waitingSecondPoint) {
                             onMeasurePoint(snapped, hitSnap)
                             return@detectTapGestures
@@ -2035,11 +2305,11 @@ fun CadCanvasView(
                     var bestDist = hitToleranceWorld
 
                     for (ent in currentModel.entities) {
-                        if (ent is DxfEntity.TextEntity && !showTexts) continue
+                        if (ent is DxfEntity.TextEntity &amp;&amp; !showTexts) continue
                         val d = when (ent) {
-                            is DxfEntity.LineEntity -> distToSegment(worldTap, ent.start, ent.end)
-                            is DxfEntity.PolylineEntity -> {
-                                if (ent.points.size < 2) {
+                            is DxfEntity.LineEntity -&gt; distToSegment(worldTap, ent.start, ent.end)
+                            is DxfEntity.PolylineEntity -&gt; {
+                                if (ent.points.size &lt; 2) {
                                     Float.POSITIVE_INFINITY
                                 } else {
                                     var minSegDist = Float.POSITIVE_INFINITY
@@ -2058,18 +2328,18 @@ fun CadCanvasView(
                                     minSegDist
                                 }
                             }
-                            is DxfEntity.CircleEntity -> {
+                            is DxfEntity.CircleEntity -&gt; {
                                 abs(hypot(worldTap.x - ent.center.x, worldTap.y - ent.center.y) - ent.radius)
                             }
-                            is DxfEntity.ArcEntity -> {
+                            is DxfEntity.ArcEntity -&gt; {
                                 abs(hypot(worldTap.x - ent.center.x, worldTap.y - ent.center.y) - ent.radius)
                             }
-                            is DxfEntity.TextEntity -> {
+                            is DxfEntity.TextEntity -&gt; {
                                 hypot(worldTap.x - ent.position.x, worldTap.y - ent.position.y)
                             }
                         }
 
-                        if (d < bestDist) {
+                        if (d &lt; bestDist) {
                             bestDist = d
                             bestId = ent.id
                         }
@@ -2083,7 +2353,7 @@ fun CadCanvasView(
             val firstSize = canvasSize == Size.Zero
             if (canvasSize != size) {
                 canvasSize = size
-                if (firstSize && model != null) {
+                if (firstSize &amp;&amp; model != null) {
                     fitToScreen(model, size)
                 }
             }
@@ -2104,22 +2374,23 @@ fun CadCanvasView(
 
             val currentModel = model ?: return@Canvas
             val nativeCanvas = drawContext.canvas.nativeCanvas
+            val measuredIds = measuredSegments.map { it.entityId }.toSet()
 
             for (ent in currentModel.entities) {
                 val isSelected = ent.id == selectedId
-                val isMeasured = measuredSegment?.entityId == ent.id
+                val isMeasured = measuredIds.contains(ent.id)
                 val customColor = ent.colorArgb?.let { Color(it) }
 
                 val strokeColor = when {
-                    isMeasured -> Color(0xFF34D399)
-                    customColor != null -> customColor
-                    isSelected -> Color(0xFFFACC15)
-                    else -> Color(0xFF38BDF8)
+                    isMeasured -&gt; Color(0xFF34D399)
+                    customColor != null -&gt; customColor
+                    isSelected -&gt; Color(0xFFFACC15)
+                    else -&gt; Color(0xFF38BDF8)
                 }
                 val strokeWidth = if (isSelected || isMeasured) 5f else if (customColor != null) 3.2f else 2.2f
-                val effect: PathEffect? = if (!isSelected && !isMeasured && ent.isInternal && customColor == null) dashedEffect else null
+                val effect: PathEffect? = if (!isSelected &amp;&amp; !isMeasured &amp;&amp; ent.isInternal &amp;&amp; customColor == null) dashedEffect else null
 
-                if (ent is DxfEntity.PolylineEntity && ent.showShadow && ent.shadowPoints.size >= 2) {
+                if (ent is DxfEntity.PolylineEntity &amp;&amp; ent.showShadow &amp;&amp; ent.shadowPoints.size &gt;= 2) {
                     val sPath = Path()
                     val sFirst = worldToScreen(ent.shadowPoints.first())
                     sPath.moveTo(sFirst.x, sFirst.y)
@@ -2156,7 +2427,7 @@ fun CadCanvasView(
                         drawCircle(color = Color(0xFFFB923C), radius = 7f, center = p2)
                     }
                 } else if (ent is DxfEntity.PolylineEntity) {
-                    if (ent.points.size >= 2) {
+                    if (ent.points.size &gt;= 2) {
                         val path = Path()
                         val firstPt = worldToScreen(ent.points.first())
                         path.moveTo(firstPt.x, firstPt.y)
@@ -2176,9 +2447,9 @@ fun CadCanvasView(
                             )
                         )
                     }
-                    if (isSelected && activeTool == CanvasTool.EDIT_SHAPE) {
+                    if (isSelected &amp;&amp; activeTool == CanvasTool.EDIT_SHAPE) {
                         val handles = if (ent.controlPoints.isNotEmpty()) ent.controlPoints else ent.points
-                        handles.forEachIndexed { idx, hp ->
+                        handles.forEachIndexed { idx, hp -&gt;
                             val sp = worldToScreen(hp)
                             val isAct = idx == activeControlIdx
                             drawCircle(
@@ -2205,9 +2476,9 @@ fun CadCanvasView(
                 } else if (ent is DxfEntity.ArcEntity) {
                     val c = worldToScreen(ent.center)
                     val rPx = max(ent.radius * scale, 1.5f)
-                    val sweep = (ent.endAngleDeg - ent.startAngleDeg).let { diff ->
+                    val sweep = (ent.endAngleDeg - ent.startAngleDeg).let { diff -&gt;
                         val norm = diff % 360f
-                        if (norm <= 0f) norm + 360f else norm
+                        if (norm &lt;= 0f) norm + 360f else norm
                     }
                     drawArc(
                         color = strokeColor,
@@ -2228,22 +2499,23 @@ fun CadCanvasView(
                             android.graphics.Color.parseColor("#FDE68A")
                         }
                         val linesOfText = ent.text.split("\n")
-                        linesOfText.forEachIndexed { idx, line ->
+                        linesOfText.forEachIndexed { idx, line -&gt;
                             nativeCanvas.drawText(line, posPx.x, posPx.y + idx * 36f, fixedTextPaint)
                         }
                     }
                 }
             }
 
-            if (measuredSegment != null) {
-                val sa = worldToScreen(measuredSegment.a)
-                val sb = worldToScreen(measuredSegment.b)
+            measuredSegments.forEachIndexed { mIdx, seg -&gt;
+                val sa = worldToScreen(seg.a)
+                val sb = worldToScreen(seg.b)
                 drawCircle(color = Color(0xFF34D399), radius = 9f, center = sa)
                 drawCircle(color = Color(0xFF34D399), radius = 9f, center = sb)
-                val midX = ((sa.x + sb.x) * 0.5f + 14f).coerceIn(16f, max(size.width - 240f, 16f))
-                val midY = ((sa.y + sb.y) * 0.5f - 14f).coerceIn(48f, max(size.height - 24f, 48f))
+                val midX = ((sa.x + sb.x) * 0.5f + 14f).coerceIn(16f, max(size.width - 260f, 16f))
+                val rawMidY = (sa.y + sb.y) * 0.5f - 14f + (mIdx % 3) * 34f
+                val midY = rawMidY.coerceIn(48f, max(size.height - 24f, 48f))
                 nativeCanvas.drawText(
-                    String.format(Locale.US, "%s%.2f %s", measuredSegment.labelPrefix, measuredSegment.length, unitLabel),
+                    String.format(Locale.US, "%s%.2f %s", seg.labelPrefix, seg.length, unitLabel),
                     midX,
                     midY,
                     measureLabelPaint
@@ -2276,7 +2548,7 @@ fun CadCanvasView(
             }
 
             if (drawPoints.isNotEmpty()) {
-                if (activeTool == CanvasTool.DRAW_LINE && drawPoints.size >= 2) {
+                if (activeTool == CanvasTool.DRAW_LINE &amp;&amp; drawPoints.size &gt;= 2) {
                     val path = Path()
                     val f = worldToScreen(drawPoints.first())
                     path.moveTo(f.x, f.y)
@@ -2289,20 +2561,14 @@ fun CadCanvasView(
                         color = activeDrawColor,
                         style = Stroke(width = 3f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                     )
-                } else if (activeTool == CanvasTool.DRAW_ARC && drawPoints.size >= 3) {
-                    val previewArc = buildMultiPointArcPolyline(
-                        id = -999,
-                        layer = "PREVIEW",
-                        pts = drawPoints,
-                        colorArgb = activeDrawColor.toArgb(),
-                        dxfColorIndex = null
-                    )
-                    if (previewArc != null && previewArc.points.size >= 2) {
+                } else if (activeTool == CanvasTool.DRAW_ARC &amp;&amp; drawPoints.size &gt;= 3) {
+                    val previewPts = buildMultiPointArcPoints(drawPoints)
+                    if (previewPts.size &gt;= 2) {
                         val path = Path()
-                        val f = worldToScreen(previewArc.points.first())
+                        val f = worldToScreen(previewPts.first())
                         path.moveTo(f.x, f.y)
-                        for (i in 1 until previewArc.points.size) {
-                            val sp = worldToScreen(previewArc.points[i])
+                        for (i in 1 until previewPts.size) {
+                            val sp = worldToScreen(previewPts[i])
                             path.lineTo(sp.x, sp.y)
                         }
                         drawPath(
@@ -2336,7 +2602,7 @@ private fun FloatingToolButton(
     active: Boolean,
     activeColor: Color,
     enabled: Boolean = true,
-    onClick: () -> Unit
+    onClick: () -&gt; Unit
 ) {
     Button(
         onClick = onClick,
@@ -2372,10 +2638,10 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    var model by remember { mutableStateOf<DxfModel?>(null) }
-                    var zipSession by remember { mutableStateOf<ZipArchiveSession?>(null) }
-                    var undoStack by remember { mutableStateOf<List<DxfModel>>(emptyList()) }
-                    var redoStack by remember { mutableStateOf<List<DxfModel>>(emptyList()) }
+                    var model by remember { mutableStateOf&lt;DxfModel?&gt;(null) }
+                    var zipSession by remember { mutableStateOf&lt;ZipArchiveSession?&gt;(null) }
+                    var undoStack by remember { mutableStateOf&lt;List&lt;DxfModel&gt;&gt;(emptyList()) }
+                    var redoStack by remember { mutableStateOf&lt;List&lt;DxfModel&gt;&gt;(emptyList()) }
                     var nextEntityId by remember { mutableIntStateOf(100000) }
                     var currentBaseFileName by remember { mutableStateOf("pattern") }
 
@@ -2385,17 +2651,17 @@ class MainActivity : ComponentActivity() {
                     var currentUnit by remember { mutableStateOf(LengthUnit.CM) }
                     var pendingOpenUnit by remember { mutableStateOf(LengthUnit.CM) }
                     var showDxfUnitDialog by remember { mutableStateOf(false) }
-                    var pendingDxfUri by remember { mutableStateOf<Uri?>(null) }
+                    var pendingDxfUri by remember { mutableStateOf&lt;Uri?&gt;(null) }
                     var saveAsMenuExpanded by remember { mutableStateOf(false) }
 
                     var activeColorPreset by remember { mutableStateOf(DrawColorPreset.RED) }
                     var showTexts by remember { mutableStateOf(false) }
                     var activeTool by remember { mutableStateOf(CanvasTool.SELECT) }
-                    var measureStart by remember { mutableStateOf<Pt2D?>(null) }
-                    var measureEnd by remember { mutableStateOf<Pt2D?>(null) }
-                    var measuredSegment by remember { mutableStateOf<MeasuredSegmentRef?>(null) }
-                    var drawPoints by remember { mutableStateOf<List<Pt2D>>(emptyList()) }
-                    var snappedPoint by remember { mutableStateOf<Pt2D?>(null) }
+                    var measureStart by remember { mutableStateOf&lt;Pt2D?&gt;(null) }
+                    var measureEnd by remember { mutableStateOf&lt;Pt2D?&gt;(null) }
+                    var measuredSegments by remember { mutableStateOf&lt;List&lt;MeasuredSegmentRef&gt;&gt;(emptyList()) }
+                    var drawPoints by remember { mutableStateOf&lt;List&lt;Pt2D&gt;&gt;(emptyList()) }
+                    var snappedPoint by remember { mutableStateOf&lt;Pt2D?&gt;(null) }
 
                     var shadowToggleEnabled by remember { mutableStateOf(true) }
 
@@ -2409,7 +2675,7 @@ class MainActivity : ComponentActivity() {
                     fun finishCurrentDrawing() {
                         val current = model ?: return
                         val defaultZipEntry = zipSession?.entries?.firstOrNull { it.parsedAsText }?.name
-                        if (activeTool == CanvasTool.DRAW_LINE && drawPoints.size >= 2) {
+                        if (activeTool == CanvasTool.DRAW_LINE &amp;&amp; drawPoints.size &gt;= 2) {
                             val newPoly = DxfEntity.PolylineEntity(
                                 id = nextEntityId++,
                                 layer = "CUSTOM_LINE",
@@ -2425,7 +2691,7 @@ class MainActivity : ComponentActivity() {
                             commitModelChange(current.copy(entities = current.entities + newPoly))
                             selectedId = newPoly.id
                             statusText = "已添加折线(${drawPoints.size}点)"
-                        } else if (activeTool == CanvasTool.DRAW_ARC && drawPoints.size >= 3) {
+                        } else if (activeTool == CanvasTool.DRAW_ARC &amp;&amp; drawPoints.size &gt;= 3) {
                             val arcPoly = buildMultiPointArcPolyline(
                                 id = nextEntityId++,
                                 layer = "CUSTOM_ARC",
@@ -2452,7 +2718,7 @@ class MainActivity : ComponentActivity() {
                         sourceUnit: LengthUnit?
                     ) {
                         val ratio = if (sourceUnit != null) {
-                            sourceUnit.cmFactor / currentUnit.cmFactor
+                            sourceUnit.mmFactor / currentUnit.mmFactor
                         } else {
                             1f
                         }
@@ -2463,27 +2729,27 @@ class MainActivity : ComponentActivity() {
                         selectedId = -1
                         measureStart = null
                         measureEnd = null
-                        measuredSegment = null
+                        measuredSegments = emptyList()
                         drawPoints = emptyList()
                         snappedPoint = null
                         fitCounter++
                         val textCount = parsed.entities.count { it is DxfEntity.TextEntity }
                         statusText = when {
-                            parsed.isBinaryDxf -> "二进制 DXF 暂不支持"
-                            parsed.entities.isEmpty() -> "未解析出图元 (0 个)"
-                            isZip -> {
+                            parsed.isBinaryDxf -&gt; "二进制 DXF 暂不支持"
+                            parsed.entities.isEmpty() -&gt; "未解析出图元 (0 个)"
+                            isZip -&gt; {
                                 val activeEntries = zipSession?.parsedEntryCount ?: 0
                                 val totalEntries = zipSession?.entries?.size ?: 0
                                 "Gerber ZIP($activeEntries/$totalEntries 条目) | 裁片/图元: ${parsed.entities.size}"
                             }
-                            else -> "DXF(${sourceUnit?.label ?: currentUnit.label}) -> ${currentUnit.label} | 图元: ${parsed.entities.size} (文字: $textCount)"
+                            else -&gt; "DXF(${sourceUnit?.label ?: currentUnit.label}) -&gt; ${currentUnit.label} | 图元: ${parsed.entities.size} (文字: $textCount)"
                         }
                     }
 
                     fun loadDxfUri(uri: Uri, sourceUnit: LengthUnit?) {
                         try {
                             currentBaseFileName = resolveDisplayName(this@MainActivity, uri)
-                            contentResolver.openInputStream(uri)?.use { stream ->
+                            contentResolver.openInputStream(uri)?.use { stream -&gt;
                                 val rawBytes = DxfParser.readAllBytes(stream)
                                 val isZip = isZipBytesOrUri(this@MainActivity, uri, rawBytes)
                                 val rawParsed = if (isZip) {
@@ -2509,11 +2775,11 @@ class MainActivity : ComponentActivity() {
 
                     val saveGerberZipLauncher = rememberLauncherForActivityResult(
                         contract = ActivityResultContracts.CreateDocument("application/zip")
-                    ) { uri: Uri? ->
+                    ) { uri: Uri? -&gt;
                         val current = model ?: return@rememberLauncherForActivityResult
                         if (uri != null) {
                             try {
-                                contentResolver.openOutputStream(uri)?.use { out ->
+                                contentResolver.openOutputStream(uri)?.use { out -&gt;
                                     DxfParser.exportGerberZip(zipSession, current, out)
                                 }
                                 statusText = "已另存GERBER ZIP（未覆盖原文件）"
@@ -2525,11 +2791,11 @@ class MainActivity : ComponentActivity() {
 
                     val saveDxfLauncher = rememberLauncherForActivityResult(
                         contract = ActivityResultContracts.CreateDocument("application/dxf")
-                    ) { uri: Uri? ->
+                    ) { uri: Uri? -&gt;
                         val current = model ?: return@rememberLauncherForActivityResult
                         if (uri != null) {
                             try {
-                                contentResolver.openOutputStream(uri)?.use { out ->
+                                contentResolver.openOutputStream(uri)?.use { out -&gt;
                                     DxfParser.exportDxf(current, out)
                                 }
                                 statusText = "已另存DXF（未覆盖原文件）"
@@ -2541,11 +2807,11 @@ class MainActivity : ComponentActivity() {
 
                     val savePdfLauncher = rememberLauncherForActivityResult(
                         contract = ActivityResultContracts.CreateDocument("application/pdf")
-                    ) { uri: Uri? ->
+                    ) { uri: Uri? -&gt;
                         val current = model ?: return@rememberLauncherForActivityResult
                         if (uri != null) {
                             try {
-                                contentResolver.openOutputStream(uri)?.use { out ->
+                                contentResolver.openOutputStream(uri)?.use { out -&gt;
                                     DxfParser.exportScaleOnePdf(current, currentUnit, out)
                                 }
                                 statusText = "已另存1:1PDF（未覆盖原文件）"
@@ -2557,7 +2823,7 @@ class MainActivity : ComponentActivity() {
 
                     val picker = rememberLauncherForActivityResult(
                         contract = ActivityResultContracts.OpenDocument()
-                    ) { uri: Uri? ->
+                    ) { uri: Uri? -&gt;
                         if (uri != null) {
                             try {
                                 contentResolver.takePersistableUriPermission(
@@ -2593,6 +2859,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    // DXF 打开单位选择弹窗（mm、cm、inch）
                     if (showDxfUnitDialog) {
                         AlertDialog(
                             onDismissRequest = {
@@ -2603,11 +2870,11 @@ class MainActivity : ComponentActivity() {
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text(
-                                        "请选择 DXF 文件使用的长度单位（cm 或 inch）：",
+                                        "请选择 DXF 文件使用的长度单位（mm、cm 或 inch）：",
                                         fontSize = 13.sp
                                     )
                                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        listOf(LengthUnit.CM, LengthUnit.INCH).forEach { u ->
+                                        listOf(LengthUnit.MM, LengthUnit.CM, LengthUnit.INCH).forEach { u -&gt;
                                             val selected = pendingOpenUnit == u
                                             Button(
                                                 onClick = { pendingOpenUnit = u },
@@ -2680,7 +2947,7 @@ class MainActivity : ComponentActivity() {
                                     currentUnit = nextUnit
                                     val current = model
                                     if (current != null) {
-                                        val ratio = prevUnit.cmFactor / nextUnit.cmFactor
+                                        val ratio = prevUnit.mmFactor / nextUnit.mmFactor
                                         model = scaleModel(current, ratio)
                                         fitCounter++
                                         statusText = "单位: ${nextUnit.label}（已居中）"
@@ -2761,7 +3028,7 @@ class MainActivity : ComponentActivity() {
                                 color = Color.White,
                                 fontSize = 12.sp
                             )
-                            if (selectedEntity != null && activeTool == CanvasTool.SELECT) {
+                            if (selectedEntity != null &amp;&amp; activeTool == CanvasTool.SELECT) {
                                 Text(
                                     text = formatEntityDetail(selectedEntity, currentUnit),
                                     color = Color(0xFFFACC15),
@@ -2779,7 +3046,7 @@ class MainActivity : ComponentActivity() {
                             CadCanvasView(
                                 model = model,
                                 selectedId = selectedId,
-                                onSelectEntity = { id ->
+                                onSelectEntity = { id -&gt;
                                     selectedId = id
                                     val hit = model?.entities?.firstOrNull { it.id == id }
                                     if (hit != null) {
@@ -2791,29 +3058,29 @@ class MainActivity : ComponentActivity() {
                                 activeDrawColor = activeColorPreset.color,
                                 measureStart = measureStart,
                                 measureEnd = measureEnd,
-                                measuredSegment = measuredSegment,
+                                measuredSegments = measuredSegments,
                                 unitLabel = currentUnit.label,
-                                onMeasureSegmentClick = { segHit ->
-                                    val cur = measuredSegment
-                                    if (cur != null && cur.entityId == segHit.entityId && cur.segIndex == segHit.segIndex) {
-                                        measuredSegment = null
-                                        statusText = "已取消该线条长度显示"
+                                onMeasureSegmentClick = { segHit -&gt;
+                                    val existingIdx = measuredSegments.indexOfFirst { it.entityId == segHit.entityId }
+                                    if (existingIdx &gt;= 0) {
+                                        measuredSegments = measuredSegments.filterIndexed { i, _ -&gt; i != existingIdx }
+                                        statusText = "已关闭该线条长度显示（其余测量保留）"
                                     } else {
-                                        measuredSegment = segHit
+                                        measuredSegments = measuredSegments + segHit
                                         measureStart = null
                                         measureEnd = null
                                         statusText = String.format(
                                             Locale.US,
-                                            "%s%.2f %s（再点同一线取消）",
+                                            "%s%.2f %s（已显示 %d 条，再点同一线关闭）",
                                             segHit.labelPrefix,
                                             segHit.length,
-                                            currentUnit.label
+                                            currentUnit.label,
+                                            measuredSegments.size
                                         )
                                     }
                                 },
-                                onMeasurePoint = { pt, hitSnap ->
+                                onMeasurePoint = { pt, hitSnap -&gt;
                                     snappedPoint = if (hitSnap) pt else null
-                                    measuredSegment = null
                                     if (measureStart == null || measureEnd != null) {
                                         measureStart = pt
                                         measureEnd = null
@@ -2831,7 +3098,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 drawPoints = drawPoints,
-                                onDrawPoint = { pt, hitSnap ->
+                                onDrawPoint = { pt, hitSnap -&gt;
                                     snappedPoint = if (hitSnap) pt else null
                                     if (model == null) return@CadCanvasView
                                     if (activeTool == CanvasTool.DRAW_LINE) {
@@ -2841,7 +3108,7 @@ class MainActivity : ComponentActivity() {
                                     } else if (activeTool == CanvasTool.DRAW_ARC) {
                                         val nextPts = drawPoints + pt
                                         drawPoints = nextPts
-                                        statusText = if (nextPts.size < 3) {
+                                        statusText = if (nextPts.size &lt; 3) {
                                             "弧线第 ${nextPts.size} 点(至少3点)"
                                         } else {
                                             "弧线已点 ${nextPts.size} 点(点完成/切工具生成)"
@@ -2850,8 +3117,8 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onEditDragStart = {
                                     val current = model ?: return@CadCanvasView
-                                    val updatedEntities = current.entities.map { ent ->
-                                        if (ent.id == selectedId && ent is DxfEntity.PolylineEntity) {
+                                    val updatedEntities = current.entities.map { ent -&gt;
+                                        if (ent.id == selectedId &amp;&amp; ent is DxfEntity.PolylineEntity) {
                                             val baseCtrl = if (ent.controlPoints.isNotEmpty()) {
                                                 ent.controlPoints.toList()
                                             } else {
@@ -2878,10 +3145,10 @@ class MainActivity : ComponentActivity() {
                                     redoStack = emptyList()
                                     model = current.copy(entities = updatedEntities)
                                 },
-                                onEditControlMove = { ctrlIdx, newWorldPt ->
+                                onEditControlMove = { ctrlIdx, newWorldPt -&gt;
                                     val current = model ?: return@CadCanvasView
-                                    val updatedEntities = current.entities.map { ent ->
-                                        if (ent.id == selectedId && ent is DxfEntity.PolylineEntity) {
+                                    val updatedEntities = current.entities.map { ent -&gt;
+                                        if (ent.id == selectedId &amp;&amp; ent is DxfEntity.PolylineEntity) {
                                             val baseCtrl = if (ent.controlPoints.isNotEmpty()) {
                                                 ent.controlPoints.toMutableList()
                                             } else {
@@ -2918,7 +3185,7 @@ class MainActivity : ComponentActivity() {
                                     activeColor = Color(0xFFD97706),
                                     onClick = {
                                         if (activeTool == CanvasTool.DRAW_LINE) {
-                                            if (drawPoints.size >= 2) {
+                                            if (drawPoints.size &gt;= 2) {
                                                 finishCurrentDrawing()
                                             }
                                             activeTool = CanvasTool.SELECT
@@ -2926,13 +3193,12 @@ class MainActivity : ComponentActivity() {
                                             snappedPoint = null
                                             statusText = "选择模式"
                                         } else {
-                                            if (activeTool == CanvasTool.DRAW_ARC && drawPoints.size >= 3) {
+                                            if (activeTool == CanvasTool.DRAW_ARC &amp;&amp; drawPoints.size &gt;= 3) {
                                                 finishCurrentDrawing()
                                             }
                                             activeTool = CanvasTool.DRAW_LINE
                                             measureStart = null
                                             measureEnd = null
-                                            measuredSegment = null
                                             drawPoints = emptyList()
                                             snappedPoint = null
                                             statusText = "折线(${activeColorPreset.label})：连续点选"
@@ -2945,7 +3211,7 @@ class MainActivity : ComponentActivity() {
                                     activeColor = Color(0xFFDB2777),
                                     onClick = {
                                         if (activeTool == CanvasTool.DRAW_ARC) {
-                                            if (drawPoints.size >= 3) {
+                                            if (drawPoints.size &gt;= 3) {
                                                 finishCurrentDrawing()
                                             }
                                             activeTool = CanvasTool.SELECT
@@ -2953,13 +3219,12 @@ class MainActivity : ComponentActivity() {
                                             snappedPoint = null
                                             statusText = "选择模式"
                                         } else {
-                                            if (activeTool == CanvasTool.DRAW_LINE && drawPoints.size >= 2) {
+                                            if (activeTool == CanvasTool.DRAW_LINE &amp;&amp; drawPoints.size &gt;= 2) {
                                                 finishCurrentDrawing()
                                             }
                                             activeTool = CanvasTool.DRAW_ARC
                                             measureStart = null
                                             measureEnd = null
-                                            measuredSegment = null
                                             drawPoints = emptyList()
                                             snappedPoint = null
                                             statusText = "弧线(${activeColorPreset.label})：点3点或更多"
@@ -2979,14 +3244,13 @@ class MainActivity : ComponentActivity() {
                                             activeTool = CanvasTool.EDIT_SHAPE
                                             measureStart = null
                                             measureEnd = null
-                                            measuredSegment = null
                                             snappedPoint = null
                                             val curPoly = model?.entities?.firstOrNull {
-                                                it.id == selectedId && it is DxfEntity.PolylineEntity
+                                                it.id == selectedId &amp;&amp; it is DxfEntity.PolylineEntity
                                             }
                                             if (curPoly == null) {
                                                 val lastDrawn = model?.entities?.lastOrNull {
-                                                    it is DxfEntity.PolylineEntity &&
+                                                    it is DxfEntity.PolylineEntity &amp;&amp;
                                                         (it.layer == "CUSTOM_LINE" || it.layer == "CUSTOM_ARC")
                                                 }
                                                 if (lastDrawn != null) {
@@ -3033,8 +3297,8 @@ class MainActivity : ComponentActivity() {
                                         shadowToggleEnabled = updatedVal
                                         val current = model
                                         if (current != null) {
-                                            val updatedEntities = current.entities.map { ent ->
-                                                if (ent.id == selectedId && ent is DxfEntity.PolylineEntity) {
+                                            val updatedEntities = current.entities.map { ent -&gt;
+                                                if (ent.id == selectedId &amp;&amp; ent is DxfEntity.PolylineEntity) {
                                                     ent.copy(showShadow = updatedVal)
                                                 } else {
                                                     ent
@@ -3048,8 +3312,8 @@ class MainActivity : ComponentActivity() {
                             }
 
                             if (drawPoints.isNotEmpty()) {
-                                val canFinish = (activeTool == CanvasTool.DRAW_LINE && drawPoints.size >= 2) ||
-                                    (activeTool == CanvasTool.DRAW_ARC && drawPoints.size >= 3)
+                                val canFinish = (activeTool == CanvasTool.DRAW_LINE &amp;&amp; drawPoints.size &gt;= 2) ||
+                                    (activeTool == CanvasTool.DRAW_ARC &amp;&amp; drawPoints.size &gt;= 3)
                                 Column(
                                     modifier = Modifier
                                         .align(Alignment.CenterEnd)
@@ -3089,7 +3353,6 @@ class MainActivity : ComponentActivity() {
                                             activeTool = CanvasTool.SELECT
                                             measureStart = null
                                             measureEnd = null
-                                            measuredSegment = null
                                             snappedPoint = null
                                             statusText = "选择模式"
                                         } else {
@@ -3098,9 +3361,8 @@ class MainActivity : ComponentActivity() {
                                             drawPoints = emptyList()
                                             measureStart = null
                                             measureEnd = null
-                                            measuredSegment = null
                                             snappedPoint = null
-                                            statusText = "测量模式：点线测长或依次点两点测距"
+                                            statusText = "测量模式：点线测长或依次点两点测距（再点同一线关闭）"
                                         }
                                     }
                                 )
@@ -3156,4 +3418,104 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
-}
+}</code></pre>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    function getPlainKotlinCode() {
+      const el = document.getElementById("kotlinCode");
+      return el ? el.textContent : "";
+    }
+
+    function showStatus(message, isSuccess = true) {
+      const banner = document.getElementById("statusBanner");
+      banner.className = isSuccess
+        ? "rounded-xl px-4 py-3 text-sm border bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+        : "rounded-xl px-4 py-3 text-sm border bg-rose-500/10 border-rose-500/30 text-rose-300";
+      banner.textContent = message;
+    }
+
+    function copySourceCode() {
+      const code = getPlainKotlinCode();
+      if (!code) {
+        showStatus("未找到可复制的源码内容。", false);
+        return;
+      }
+
+      const copyBtnText = document.getElementById("copyBtnText");
+      let copied = false;
+
+      try {
+        const textarea = document.createElement("textarea");
+        textarea.value = code;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "fixed";
+        textarea.style.left = "-9999px";
+        document.body.appendChild(textarea);
+        textarea.select();
+        copied = document.execCommand("copy");
+        document.body.removeChild(textarea);
+      } catch (_err) {
+        copied = false;
+      }
+
+      if (copied) {
+        copyBtnText.textContent = "已复制";
+        showStatus("MainActivity.kt 源码已复制到剪贴板。");
+        setTimeout(() => {
+          copyBtnText.textContent = "一键复制源码";
+        }, 2000);
+      } else if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(code).then(
+          () => {
+            copyBtnText.textContent = "已复制";
+            showStatus("MainActivity.kt 源码已复制到剪贴板。");
+            setTimeout(() => {
+              copyBtnText.textContent = "一键复制源码";
+            }, 2000);
+          },
+          () => {
+            showStatus("复制失败，请手动全选下方代码块复制。", false);
+          }
+        );
+      } else {
+        showStatus("当前环境不支持自动复制，请手动选择代码块复制。", false);
+      }
+    }
+
+    function downloadKotlinFile() {
+      const code = getPlainKotlinCode();
+      if (!code) {
+        showStatus("未找到可下载的源码内容。", false);
+        return;
+      }
+
+      try {
+        const blob = new Blob([code], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "MainActivity.kt";
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showStatus("已开始下载 MainActivity.kt。");
+      } catch (err) {
+        showStatus("下载失败：" + (err && err.message ? err.message : "未知错误"), false);
+      }
+    }
+
+    window.addEventListener("DOMContentLoaded", () => {
+      const code = getPlainKotlinCode();
+      const lines = code ? code.split("\n").length : 0;
+      const badge = document.getElementById("lineCountBadge");
+      if (badge) {
+        badge.textContent = `共 ${lines} 行 · UTF-8`;
+      }
+    });
+  </script>
+</body>
+</html>
