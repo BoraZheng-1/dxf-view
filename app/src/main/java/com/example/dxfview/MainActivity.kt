@@ -1,11 +1,13 @@
 package com.example.dxfview
 
 import android.content.Intent
+import android.database.Cursor
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -24,6 +26,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -130,7 +133,9 @@ sealed class DxfEntity {
         val closed: Boolean,
         override val isInternal: Boolean = false,
         override val colorArgb: Int? = null,
-        override val dxfColorIndex: Int? = null
+        override val dxfColorIndex: Int? = null,
+        val controlPoints: List<Pt2D> = emptyList(),
+        val isSmoothArc: Boolean = false
     ) : DxfEntity()
 
     data class CircleEntity(
@@ -181,8 +186,17 @@ enum class CanvasTool {
     SELECT,
     MEASURE,
     DRAW_LINE,
-    DRAW_ARC
+    DRAW_ARC,
+    EDIT_SHAPE
 }
+
+data class MeasuredSegmentRef(
+    val entityId: Int,
+    val segIndex: Int,
+    val a: Pt2D,
+    val b: Pt2D,
+    val length: Float
+)
 
 private fun computeBounds(entities: List<DxfEntity>, includeTexts: Boolean = true): FloatArray {
     var minX = Float.POSITIVE_INFINITY
@@ -207,6 +221,7 @@ private fun computeBounds(entities: List<DxfEntity>, includeTexts: Boolean = tru
             }
             is DxfEntity.PolylineEntity -> {
                 for (pt in ent.points) includePt(pt)
+                for (cp in ent.controlPoints) includePt(cp)
             }
             is DxfEntity.CircleEntity -> {
                 includePt(Pt2D(ent.center.x - ent.radius, ent.center.y - ent.radius))
@@ -237,7 +252,8 @@ private fun scaleModel(model: DxfModel, ratio: Float): DxfModel {
                 end = Pt2D(ent.end.x * ratio, ent.end.y * ratio)
             )
             is DxfEntity.PolylineEntity -> ent.copy(
-                points = ent.points.map { Pt2D(it.x * ratio, it.y * ratio) }
+                points = ent.points.map { Pt2D(it.x * ratio, it.y * ratio) },
+                controlPoints = ent.controlPoints.map { Pt2D(it.x * ratio, it.y * ratio) }
             )
             is DxfEntity.CircleEntity -> ent.copy(
                 center = Pt2D(ent.center.x * ratio, ent.center.y * ratio),
@@ -263,6 +279,76 @@ private fun scaleModel(model: DxfModel, ratio: Float): DxfModel {
     )
 }
 
+private fun sampleThreePointArc(
+    pStart: Pt2D,
+    pMid: Pt2D,
+    pEnd: Pt2D,
+    includeFirst: Boolean,
+    steps: Int = 18
+): List<Pt2D> {
+    val x1 = pStart.x.toDouble()
+    val y1 = pStart.y.toDouble()
+    val x2 = pMid.x.toDouble()
+    val y2 = pMid.y.toDouble()
+    val x3 = pEnd.x.toDouble()
+    val y3 = pEnd.y.toDouble()
+
+    val d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+    if (abs(d) < 1e-7) {
+        val out = ArrayList<Pt2D>()
+        if (includeFirst) out.add(pStart)
+        out.add(pMid)
+        out.add(pEnd)
+        return out
+    }
+
+    val ux = ((x1 * x1 + y1 * y1) * (y2 - y3) + (x2 * x2 + y2 * y2) * (y3 - y1) + (x3 * x3 + y3 * y3) * (y1 - y2)) / d
+    val uy = ((x1 * x1 + y1 * y1) * (x3 - x2) + (x2 * x2 + y2 * y2) * (x1 - x3) + (x3 * x3 + y3 * y3) * (x2 - x1)) / d
+    val r = hypot(x1 - ux, y1 - uy)
+
+    fun deg(x: Double, y: Double): Double {
+        val a = Math.toDegrees(atan2(y - uy, x - ux))
+        return if (a < 0.0) a + 360.0 else a
+    }
+
+    val a1 = deg(x1, y1)
+    val a2 = deg(x2, y2)
+    val a3 = deg(x3, y3)
+
+    fun ccwDiff(from: Double, to: Double): Double {
+        val diff = (to - from) % 360.0
+        return if (diff < 0.0) diff + 360.0 else diff
+    }
+
+    val ccw12 = ccwDiff(a1, a2)
+    val ccw13 = ccwDiff(a1, a3)
+    val goesCcw = ccw12 <= ccw13
+    val totalSweep = if (goesCcw) ccw13 else (360.0 - ccw13)
+
+    val out = ArrayList<Pt2D>(steps + 1)
+    val startIdx = if (includeFirst) 0 else 1
+    for (s in startIdx..steps) {
+        val frac = s.toDouble() / steps.toDouble()
+        val curDeg = if (goesCcw) a1 + totalSweep * frac else a1 - totalSweep * frac
+        val rad = Math.toRadians(curDeg)
+        out.add(
+            Pt2D(
+                x = (ux + r * cos(rad)).toFloat(),
+                y = (uy + r * sin(rad)).toFloat()
+            )
+        )
+    }
+    if (out.isNotEmpty()) {
+        out[out.lastIndex] = pEnd
+    }
+    return out
+}
+
+/**
+ * 连续多点弧线生成：
+ * - 第 1 段（前 3 点 p0, p1, p2）：从 p0 经 p1 到 p2
+ * - 第 4 点及之后（p_k, k >= 3）：严格从上一终点 p_{k-1} 出发，利用前段末切线方向顺滑过渡到 p_k，绝不跳回 p1 产生多余连线
+ */
 private fun buildMultiPointArcPolyline(
     id: Int,
     layer: String,
@@ -273,61 +359,87 @@ private fun buildMultiPointArcPolyline(
     if (pts.size < 3) return null
     val sampled = ArrayList<Pt2D>()
 
-    for (segIdx in 0..(pts.size - 3)) {
-        val p1 = pts[segIdx]
-        val p2 = pts[segIdx + 1]
-        val p3 = pts[segIdx + 2]
+    sampled.addAll(sampleThreePointArc(pts[0], pts[1], pts[2], includeFirst = true, steps = 18))
 
-        val x1 = p1.x.toDouble()
-        val y1 = p1.y.toDouble()
-        val x2 = p2.x.toDouble()
-        val y2 = p2.y.toDouble()
-        val x3 = p3.x.toDouble()
-        val y3 = p3.y.toDouble()
+    for (k in 3 until pts.size) {
+        val prevEnd = sampled.last()
+        val prevBefore = if (sampled.size >= 2) sampled[sampled.size - 2] else pts[k - 1]
+        val target = pts[k]
 
-        val d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
-        if (abs(d) < 1e-7) {
-            if (sampled.isEmpty()) sampled.add(p1)
-            sampled.add(p2)
-            sampled.add(p3)
-            continue
-        }
+        val tx = (prevEnd.x - prevBefore.x).toDouble()
+        val ty = (prevEnd.y - prevBefore.y).toDouble()
+        val tLen = hypot(tx, ty)
 
-        val ux = ((x1 * x1 + y1 * y1) * (y2 - y3) + (x2 * x2 + y2 * y2) * (y3 - y1) + (x3 * x3 + y3 * y3) * (y1 - y2)) / d
-        val uy = ((x1 * x1 + y1 * y1) * (x3 - x2) + (x2 * x2 + y2 * y2) * (x1 - x3) + (x3 * x3 + y3 * y3) * (x2 - x1)) / d
-        val r = hypot(x1 - ux, y1 - uy)
+        if (tLen < 1e-6) {
+            val mid = Pt2D((prevEnd.x + target.x) * 0.5f, (prevEnd.y + target.y) * 0.5f)
+            sampled.addAll(sampleThreePointArc(prevEnd, mid, target, includeFirst = false, steps = 16))
+        } else {
+            val ux = tx / tLen
+            val uy = ty / tLen
+            val dx = (target.x - prevEnd.x).toDouble()
+            val dy = (target.y - prevEnd.y).toDouble()
+            val chordLen = hypot(dx, dy)
+            if (chordLen < 1e-6) continue
 
-        fun deg(x: Double, y: Double): Double {
-            val a = Math.toDegrees(atan2(y - uy, x - ux))
-            return if (a < 0.0) a + 360.0 else a
-        }
+            val dot = ux * dx + uy * dy
+            val cross = ux * dy - uy * dx
 
-        val a1 = deg(x1, y1)
-        val a2 = deg(x2, y2)
-        val a3 = deg(x3, y3)
-
-        fun ccwDiff(from: Double, to: Double): Double {
-            val diff = (to - from) % 360.0
-            return if (diff < 0.0) diff + 360.0 else diff
-        }
-
-        val ccw12 = ccwDiff(a1, a2)
-        val ccw13 = ccwDiff(a1, a3)
-        val goesCcw = ccw12 <= ccw13
-        val totalSweep = if (goesCcw) ccw13 else (360.0 - ccw13)
-
-        val steps = 16
-        val startIdx = if (sampled.isEmpty()) 0 else 1
-        for (s in startIdx..steps) {
-            val frac = s.toDouble() / steps.toDouble()
-            val curDeg = if (goesCcw) a1 + totalSweep * frac else a1 - totalSweep * frac
-            val rad = Math.toRadians(curDeg)
-            sampled.add(
-                Pt2D(
-                    x = (ux + r * cos(rad)).toFloat(),
-                    y = (uy + r * sin(rad)).toFloat()
+            if (abs(cross) < 1e-5 || dot <= 0.0) {
+                val mid = Pt2D(
+                    x = (prevEnd.x + target.x) * 0.5f + (-uy * chordLen * 0.18).toFloat(),
+                    y = (prevEnd.y + target.y) * 0.5f + (ux * chordLen * 0.18).toFloat()
                 )
-            )
+                sampled.addAll(sampleThreePointArc(prevEnd, mid, target, includeFirst = false, steps = 16))
+            } else {
+                val nx = -uy
+                val ny = ux
+                val denom = 2.0 * (nx * dx + ny * dy)
+                if (abs(denom) < 1e-7) {
+                    val steps = 16
+                    for (s in 1..steps) {
+                        val t = s.toDouble() / steps.toDouble()
+                        sampled.add(
+                            Pt2D(
+                                x = (prevEnd.x + dx * t).toFloat(),
+                                y = (prevEnd.y + dy * t).toFloat()
+                            )
+                        )
+                    }
+                } else {
+                    val distToCenter = (dx * dx + dy * dy) / denom
+                    val cx = prevEnd.x.toDouble() + nx * distToCenter
+                    val cy = prevEnd.y.toDouble() + ny * distToCenter
+                    val radius = hypot(prevEnd.x.toDouble() - cx, prevEnd.y.toDouble() - cy)
+
+                    val aStart = Math.toDegrees(atan2(prevEnd.y.toDouble() - cy, prevEnd.x.toDouble() - cx))
+                    val aEnd = Math.toDegrees(atan2(target.y.toDouble() - cy, target.x.toDouble() - cx))
+
+                    val isLeftTurn = cross > 0.0
+                    var sweep = if (isLeftTurn) {
+                        var s = (aEnd - aStart) % 360.0
+                        if (s <= 0.0) s += 360.0
+                        s
+                    } else {
+                        var s = (aStart - aEnd) % 360.0
+                        if (s <= 0.0) s += 360.0
+                        -s
+                    }
+
+                    val steps = 16
+                    for (s in 1..steps) {
+                        val frac = s.toDouble() / steps.toDouble()
+                        val curDeg = aStart + sweep * frac
+                        val rad = Math.toRadians(curDeg)
+                        sampled.add(
+                            Pt2D(
+                                x = (cx + radius * cos(rad)).toFloat(),
+                                y = (cy + radius * sin(rad)).toFloat()
+                            )
+                        )
+                    }
+                    sampled[sampled.lastIndex] = target
+                }
+            }
         }
     }
 
@@ -339,8 +451,33 @@ private fun buildMultiPointArcPolyline(
         closed = false,
         isInternal = false,
         colorArgb = colorArgb,
-        dxfColorIndex = dxfColorIndex
+        dxfColorIndex = dxfColorIndex,
+        controlPoints = pts,
+        isSmoothArc = true
     )
+}
+
+private fun rebuildEditedPolyline(entity: DxfEntity.PolylineEntity, newControlPts: List<Pt2D>): DxfEntity.PolylineEntity {
+    if (newControlPts.size < 2) return entity
+    return if (entity.isSmoothArc && newControlPts.size >= 3) {
+        val rebuilt = buildMultiPointArcPolyline(
+            id = entity.id,
+            layer = entity.layer,
+            pts = newControlPts,
+            colorArgb = entity.colorArgb,
+            dxfColorIndex = entity.dxfColorIndex
+        )
+        rebuilt?.copy(closed = entity.closed, isInternal = entity.isInternal) ?: entity.copy(
+            points = newControlPts,
+            controlPoints = newControlPts
+        )
+    } else {
+        entity.copy(
+            points = newControlPts,
+            controlPoints = newControlPts,
+            isSmoothArc = false
+        )
+    }
 }
 
 private object DxfParser {
@@ -987,7 +1124,7 @@ private object DxfParser {
         val page = pdf.startPage(pageInfo)
         val canvas = page.canvas
 
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val basePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = android.graphics.Color.BLACK
             style = Paint.Style.STROKE
             strokeWidth = 0.85f
@@ -1012,8 +1149,21 @@ private object DxfParser {
             return xPt to yPt
         }
 
+        fun paintFor(ent: DxfEntity): Paint {
+            if (ent.colorArgb != null) {
+                return Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = ent.colorArgb!!
+                    style = Paint.Style.STROKE
+                    strokeWidth = 1.4f
+                    strokeCap = Paint.Cap.ROUND
+                    strokeJoin = Paint.Join.ROUND
+                }
+            }
+            return if (ent.isInternal) dashPaint else basePaint
+        }
+
         for (ent in model.entities) {
-            val p = if (ent.isInternal) dashPaint else paint
+            val p = paintFor(ent)
             when (ent) {
                 is DxfEntity.LineEntity -> {
                     val (x1, y1) = toPt(ent.start)
@@ -1074,6 +1224,69 @@ private fun distToSegment(p: Pt2D, a: Pt2D, b: Pt2D): Float {
     return hypot(p.x - projX, p.y - projY)
 }
 
+private fun findNearestSegment(
+    worldPt: Pt2D,
+    entities: List<DxfEntity>,
+    maxDist: Float
+): MeasuredSegmentRef? {
+    var bestRef: MeasuredSegmentRef? = null
+    var bestDist = maxDist
+
+    for (ent in entities) {
+        when (ent) {
+            is DxfEntity.LineEntity -> {
+                val d = distToSegment(worldPt, ent.start, ent.end)
+                if (d < bestDist) {
+                    bestDist = d
+                    bestRef = MeasuredSegmentRef(
+                        entityId = ent.id,
+                        segIndex = 0,
+                        a = ent.start,
+                        b = ent.end,
+                        length = hypot(ent.end.x - ent.start.x, ent.end.y - ent.start.y)
+                    )
+                }
+            }
+            is DxfEntity.PolylineEntity -> {
+                if (ent.points.size >= 2) {
+                    for (i in 0 until ent.points.size - 1) {
+                        val a = ent.points[i]
+                        val b = ent.points[i + 1]
+                        val d = distToSegment(worldPt, a, b)
+                        if (d < bestDist) {
+                            bestDist = d
+                            bestRef = MeasuredSegmentRef(
+                                entityId = ent.id,
+                                segIndex = i,
+                                a = a,
+                                b = b,
+                                length = hypot(b.x - a.x, b.y - a.y)
+                            )
+                        }
+                    }
+                    if (ent.closed) {
+                        val a = ent.points.last()
+                        val b = ent.points.first()
+                        val d = distToSegment(worldPt, a, b)
+                        if (d < bestDist) {
+                            bestDist = d
+                            bestRef = MeasuredSegmentRef(
+                                entityId = ent.id,
+                                segIndex = ent.points.size - 1,
+                                a = a,
+                                b = b,
+                                length = hypot(b.x - a.x, b.y - a.y)
+                            )
+                        }
+                    }
+                }
+            }
+            else -> Unit
+        }
+    }
+    return bestRef
+}
+
 private fun snapToNearestPoint(
     worldTap: Pt2D,
     entities: List<DxfEntity>,
@@ -1098,6 +1311,7 @@ private fun snapToNearestPoint(
             }
             is DxfEntity.PolylineEntity -> {
                 for (pt in ent.points) consider(pt)
+                for (cp in ent.controlPoints) consider(cp)
             }
             is DxfEntity.CircleEntity -> {
                 consider(ent.center)
@@ -1149,6 +1363,28 @@ private fun formatEntityDetail(entity: DxfEntity, unit: LengthUnit): String = wh
     }
 }
 
+private fun resolveDisplayName(context: android.content.Context, uri: Uri): String {
+    var result: String? = null
+    if (uri.scheme == "content") {
+        val cursor: Cursor? = try {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+        } catch (_: Exception) {
+            null
+        }
+        cursor?.use {
+            if (it.moveToFirst()) {
+                val idx = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) result = it.getString(idx)
+            }
+        }
+    }
+    if (result.isNullOrBlank()) {
+        result = uri.lastPathSegment
+    }
+    val rawName = result ?: "pattern"
+    return rawName.substringBeforeLast('.').ifBlank { "pattern" }
+}
+
 @Composable
 fun CadCanvasView(
     model: DxfModel?,
@@ -1159,9 +1395,14 @@ fun CadCanvasView(
     activeDrawColor: Color,
     measureStart: Pt2D?,
     measureEnd: Pt2D?,
+    measuredSegment: MeasuredSegmentRef?,
+    unitLabel: String,
     onMeasurePoint: (Pt2D, Boolean) -> Unit,
+    onMeasureSegmentClick: (MeasuredSegmentRef) -> Unit,
     drawPoints: List<Pt2D>,
     onDrawPoint: (Pt2D, Boolean) -> Unit,
+    onEditDragStart: () -> Unit,
+    onEditControlMove: (Int, Pt2D) -> Unit,
     snappedPoint: Pt2D?,
     fitCounter: Int,
     modifier: Modifier = Modifier
@@ -1169,6 +1410,7 @@ fun CadCanvasView(
     var scale by remember { mutableFloatStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
     var canvasSize by remember { mutableStateOf(Size.Zero) }
+    var activeControlIdx by remember { mutableStateOf<Int?>(null) }
 
     val dashedEffect = remember { PathEffect.dashPathEffect(floatArrayOf(16f, 10f), 0f) }
     val fixedTextPaint = remember {
@@ -1176,6 +1418,13 @@ fun CadCanvasView(
             isAntiAlias = true
             textSize = 30f
             color = android.graphics.Color.parseColor("#FDE68A")
+        }
+    }
+    val measureLabelPaint = remember {
+        Paint().apply {
+            isAntiAlias = true
+            textSize = 28f
+            color = android.graphics.Color.parseColor("#34D399")
         }
     }
 
@@ -1216,7 +1465,85 @@ fun CadCanvasView(
         modifier = modifier
             .fillMaxSize()
             .background(Color(0xFF0B1120))
-            .pointerInput(Unit) {
+            .pointerInput(model, scale, pan, activeTool, selectedId) {
+                if (activeTool != CanvasTool.EDIT_SHAPE) return@pointerInput
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val currentModel = model
+                    val selectedPoly = currentModel?.entities?.firstOrNull {
+                        it.id == selectedId && it is DxfEntity.PolylineEntity
+                    } as? DxfEntity.PolylineEntity
+
+                    var draggingHandle = false
+                    if (selectedPoly != null) {
+                        val handles = if (selectedPoly.controlPoints.isNotEmpty()) {
+                            selectedPoly.controlPoints
+                        } else {
+                            selectedPoly.points
+                        }
+                        val downWorld = screenToWorld(down.position)
+                        val handleRadiusWorld = 34f / max(scale, 1e-4f)
+                        var bestIdx = -1
+                        var bestD = handleRadiusWorld
+                        handles.forEachIndexed { idx, hp ->
+                            val d = hypot(downWorld.x - hp.x, downWorld.y - hp.y)
+                            if (d < bestD) {
+                                bestD = d
+                                bestIdx = idx
+                            }
+                        }
+                        if (bestIdx >= 0) {
+                            draggingHandle = true
+                            activeControlIdx = bestIdx
+                            onEditDragStart()
+                            down.consume()
+                        }
+                    }
+
+                    if (!draggingHandle) {
+                        var pastTouchSlop = false
+                        val touchSlop = viewConfiguration.touchSlop
+                        do {
+                            val event = awaitPointerEvent()
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            val centroid = event.calculateCentroid(useCurrent = true)
+                            if (!pastTouchSlop) {
+                                if (abs(1f - zoomChange) * 100f > 1f ||
+                                    event.calculateCentroidSize(useCurrent = false) > touchSlop ||
+                                    panChange.getDistance() > touchSlop
+                                ) {
+                                    pastTouchSlop = true
+                                }
+                            }
+                            if (pastTouchSlop && centroid != Offset.Unspecified) {
+                                val oldScale = scale
+                                val newScale = (oldScale * zoomChange).coerceIn(0.0005f, 2000f)
+                                val ratio = newScale / oldScale
+                                pan = centroid - (centroid - pan) * ratio + panChange
+                                scale = newScale
+                                event.changes.forEach { it.consume() }
+                            }
+                        } while (event.changes.any { it.pressed })
+                        return@awaitEachGesture
+                    }
+
+                    do {
+                        val event = awaitPointerEvent()
+                        val ch = event.changes.firstOrNull()
+                        if (ch != null && ch.pressed) {
+                            val idx = activeControlIdx
+                            if (idx != null) {
+                                onEditControlMove(idx, screenToWorld(ch.position))
+                            }
+                            ch.consume()
+                        }
+                    } while (event.changes.any { it.pressed })
+                    activeControlIdx = null
+                }
+            }
+            .pointerInput(activeTool) {
+                if (activeTool == CanvasTool.EDIT_SHAPE) return@pointerInput
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
                     var pastTouchSlop = false
@@ -1254,13 +1581,19 @@ fun CadCanvasView(
                     } while (event.changes.any { it.pressed })
                 }
             }
-            .pointerInput(model, scale, pan, activeTool, showTexts, drawPoints, measureStart, measureEnd) {
+            .pointerInput(model, scale, pan, activeTool, showTexts, drawPoints, measureStart, measureEnd, measuredSegment) {
                 detectTapGestures { tapPos ->
                     val currentModel = model ?: return@detectTapGestures
                     val worldTap = screenToWorld(tapPos)
                     val snapRadiusWorld = 36f / max(scale, 1e-4f)
+                    val hitToleranceWorld = 28f / max(scale, 1e-4f)
 
                     if (activeTool == CanvasTool.MEASURE) {
+                        val segHit = findNearestSegment(worldTap, currentModel.entities, hitToleranceWorld)
+                        if (segHit != null && measureStart == null) {
+                            onMeasureSegmentClick(segHit)
+                            return@detectTapGestures
+                        }
                         val (snapped, hitSnap) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
                         onMeasurePoint(snapped, hitSnap)
                         return@detectTapGestures
@@ -1272,7 +1605,6 @@ fun CadCanvasView(
                         return@detectTapGestures
                     }
 
-                    val hitToleranceWorld = 28f / max(scale, 1e-4f)
                     var bestId = -1
                     var bestDist = hitToleranceWorld
 
@@ -1355,7 +1687,7 @@ fun CadCanvasView(
                     customColor != null -> customColor
                     else -> Color(0xFF38BDF8)
                 }
-                val strokeWidth = if (isSelected) 5.5f else if (customColor != null) 3.2f else 2.2f
+                val strokeWidth = if (isSelected) 5f else if (customColor != null) 3.2f else 2.2f
                 val effect: PathEffect? = if (!isSelected && ent.isInternal && customColor == null) dashedEffect else null
 
                 if (ent is DxfEntity.LineEntity) {
@@ -1393,6 +1725,23 @@ fun CadCanvasView(
                                 pathEffect = effect
                             )
                         )
+                    }
+                    if (isSelected && activeTool == CanvasTool.EDIT_SHAPE) {
+                        val handles = if (ent.controlPoints.isNotEmpty()) ent.controlPoints else ent.points
+                        handles.forEachIndexed { idx, hp ->
+                            val sp = worldToScreen(hp)
+                            val isAct = idx == activeControlIdx
+                            drawCircle(
+                                color = if (isAct) Color(0xFF38BDF8) else Color(0xFFFACC15),
+                                radius = if (isAct) 13f else 10f,
+                                center = sp
+                            )
+                            drawCircle(
+                                color = Color(0xFF0F172A),
+                                radius = if (isAct) 6f else 4.5f,
+                                center = sp
+                            )
+                        }
                     }
                 } else if (ent is DxfEntity.CircleEntity) {
                     val c = worldToScreen(ent.center)
@@ -1434,6 +1783,28 @@ fun CadCanvasView(
                         }
                     }
                 }
+            }
+
+            if (measuredSegment != null) {
+                val sa = worldToScreen(measuredSegment.a)
+                val sb = worldToScreen(measuredSegment.b)
+                drawLine(
+                    color = Color(0xFF34D399),
+                    start = sa,
+                    end = sb,
+                    strokeWidth = 5f,
+                    cap = StrokeCap.Round
+                )
+                drawCircle(color = Color(0xFF34D399), radius = 8f, center = sa)
+                drawCircle(color = Color(0xFF34D399), radius = 8f, center = sb)
+                val midX = (sa.x + sb.x) * 0.5f + 12f
+                val midY = (sa.y + sb.y) * 0.5f - 12f
+                nativeCanvas.drawText(
+                    String.format(Locale.US, "%.2f %s", measuredSegment.length, unitLabel),
+                    midX,
+                    midY,
+                    measureLabelPaint
+                )
             }
 
             if (measureStart != null) {
@@ -1519,6 +1890,7 @@ private fun FloatingToolButton(
         onClick = onClick,
         enabled = enabled,
         shape = RoundedCornerShape(10.dp),
+        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
         colors = ButtonDefaults.buttonColors(
             containerColor = if (active) activeColor else Color(0xCC1E293B),
             contentColor = Color.White,
@@ -1526,13 +1898,14 @@ private fun FloatingToolButton(
             disabledContentColor = Color(0xFF64748B)
         ),
         modifier = Modifier
-            .width(56.dp)
-            .height(40.dp)
+            .width(52.dp)
+            .height(36.dp)
     ) {
         Text(
             text = label,
             fontSize = 11.sp,
-            maxLines = 1
+            maxLines = 1,
+            softWrap = false
         )
     }
 }
@@ -1551,6 +1924,7 @@ class MainActivity : ComponentActivity() {
                     var undoStack by remember { mutableStateOf<List<DxfModel>>(emptyList()) }
                     var redoStack by remember { mutableStateOf<List<DxfModel>>(emptyList()) }
                     var nextEntityId by remember { mutableIntStateOf(100000) }
+                    var currentBaseFileName by remember { mutableStateOf("pattern") }
 
                     var selectedId by remember { mutableIntStateOf(-1) }
                     var fitCounter by remember { mutableIntStateOf(0) }
@@ -1561,10 +1935,11 @@ class MainActivity : ComponentActivity() {
                     var pendingUri by remember { mutableStateOf<Uri?>(null) }
 
                     var activeColorPreset by remember { mutableStateOf(DrawColorPreset.RED) }
-                    var showTexts by remember { mutableStateOf(true) }
+                    var showTexts by remember { mutableStateOf(false) }
                     var activeTool by remember { mutableStateOf(CanvasTool.SELECT) }
                     var measureStart by remember { mutableStateOf<Pt2D?>(null) }
                     var measureEnd by remember { mutableStateOf<Pt2D?>(null) }
+                    var measuredSegment by remember { mutableStateOf<MeasuredSegmentRef?>(null) }
                     var drawPoints by remember { mutableStateOf<List<Pt2D>>(emptyList()) }
                     var snappedPoint by remember { mutableStateOf<Pt2D?>(null) }
 
@@ -1585,10 +1960,13 @@ class MainActivity : ComponentActivity() {
                                 closed = false,
                                 isInternal = false,
                                 colorArgb = activeColorPreset.color.toArgb(),
-                                dxfColorIndex = activeColorPreset.dxfColorIndex
+                                dxfColorIndex = activeColorPreset.dxfColorIndex,
+                                controlPoints = drawPoints,
+                                isSmoothArc = false
                             )
                             commitModelChange(current.copy(entities = current.entities + newPoly))
-                            statusText = "已添加多点直线(${drawPoints.size}点)"
+                            selectedId = newPoly.id
+                            statusText = "已添加折线(${drawPoints.size}点)"
                         } else if (activeTool == CanvasTool.DRAW_ARC && drawPoints.size >= 3) {
                             val arcPoly = buildMultiPointArcPolyline(
                                 id = nextEntityId++,
@@ -1599,7 +1977,8 @@ class MainActivity : ComponentActivity() {
                             )
                             if (arcPoly != null) {
                                 commitModelChange(current.copy(entities = current.entities + arcPoly))
-                                statusText = "已添加多点弧线(${drawPoints.size}点)"
+                                selectedId = arcPoly.id
+                                statusText = "已添加弧线(${drawPoints.size}点)"
                             } else {
                                 statusText = "无法生成弧线"
                             }
@@ -1610,6 +1989,7 @@ class MainActivity : ComponentActivity() {
 
                     fun loadDxfUri(uri: Uri, sourceUnit: LengthUnit) {
                         try {
+                            currentBaseFileName = resolveDisplayName(this@MainActivity, uri)
                             contentResolver.openInputStream(uri)?.use { stream ->
                                 val rawParsed = DxfParser.parse(stream)
                                 val ratio = sourceUnit.mmFactor / currentUnit.mmFactor
@@ -1620,6 +2000,7 @@ class MainActivity : ComponentActivity() {
                                 selectedId = -1
                                 measureStart = null
                                 measureEnd = null
+                                measuredSegment = null
                                 drawPoints = emptyList()
                                 snappedPoint = null
                                 fitCounter++
@@ -1662,7 +2043,7 @@ class MainActivity : ComponentActivity() {
                                 contentResolver.openOutputStream(uri)?.use { out ->
                                     DxfParser.exportScaleOnePdf(current, currentUnit, out)
                                 }
-                                statusText = "已另存 1:1 PDF (${currentUnit.label})"
+                                statusText = "已导出 1:1 PDF (${currentBaseFileName}_1to1.pdf)"
                             } catch (e: Exception) {
                                 statusText = "导出 PDF 失败: ${e.message ?: ""}"
                             }
@@ -1776,7 +2157,7 @@ class MainActivity : ComponentActivity() {
                                     showUnitPickerDialog = true
                                 }
                             ) {
-                                Text("打开", fontSize = 12.sp)
+                                Text("打开", fontSize = 12.sp, maxLines = 1, softWrap = false)
                             }
                             Button(
                                 onClick = {
@@ -1787,12 +2168,15 @@ class MainActivity : ComponentActivity() {
                                     if (current != null) {
                                         val ratio = prevUnit.mmFactor / nextUnit.mmFactor
                                         model = scaleModel(current, ratio)
+                                        fitCounter++
+                                        statusText = "单位: ${nextUnit.label}（已居中）"
+                                    } else {
+                                        statusText = "单位: ${nextUnit.label}"
                                     }
-                                    statusText = "单位: ${nextUnit.label}"
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF334155))
                             ) {
-                                Text("单位:${currentUnit.label}", fontSize = 12.sp)
+                                Text("单位:${currentUnit.label}", fontSize = 12.sp, maxLines = 1, softWrap = false)
                             }
                             Button(
                                 onClick = {
@@ -1802,27 +2186,27 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             ) {
-                                Text("居中", fontSize = 12.sp)
+                                Text("居中", fontSize = 12.sp, maxLines = 1, softWrap = false)
                             }
                             Button(
                                 onClick = {
                                     if (model != null) {
-                                        saveDxfLauncher.launch("pattern_edited.dxf")
+                                        saveDxfLauncher.launch("${currentBaseFileName}_edited.dxf")
                                     }
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7))
                             ) {
-                                Text("保存", fontSize = 12.sp)
+                                Text("保存", fontSize = 12.sp, maxLines = 1, softWrap = false)
                             }
                             Button(
                                 onClick = {
                                     if (model != null) {
-                                        savePdfLauncher.launch("pattern_1to1.pdf")
+                                        savePdfLauncher.launch("${currentBaseFileName}_1to1.pdf")
                                     }
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7C3AED))
                             ) {
-                                Text("1:1 PDF", fontSize = 12.sp)
+                                Text("1:1 PDF", fontSize = 12.sp, maxLines = 1, softWrap = false)
                             }
                         }
 
@@ -1869,8 +2253,28 @@ class MainActivity : ComponentActivity() {
                                 activeDrawColor = activeColorPreset.color,
                                 measureStart = measureStart,
                                 measureEnd = measureEnd,
+                                measuredSegment = measuredSegment,
+                                unitLabel = currentUnit.label,
+                                onMeasureSegmentClick = { segHit ->
+                                    val cur = measuredSegment
+                                    if (cur != null && cur.entityId == segHit.entityId && cur.segIndex == segHit.segIndex) {
+                                        measuredSegment = null
+                                        statusText = "已取消该线段长度"
+                                    } else {
+                                        measuredSegment = segHit
+                                        measureStart = null
+                                        measureEnd = null
+                                        statusText = String.format(
+                                            Locale.US,
+                                            "线段长度: %.2f %s（再点同一线取消）",
+                                            segHit.length,
+                                            currentUnit.label
+                                        )
+                                    }
+                                },
                                 onMeasurePoint = { pt, hitSnap ->
                                     snappedPoint = if (hitSnap) pt else null
+                                    measuredSegment = null
                                     if (measureStart == null || measureEnd != null) {
                                         measureStart = pt
                                         measureEnd = null
@@ -1894,7 +2298,7 @@ class MainActivity : ComponentActivity() {
                                     if (activeTool == CanvasTool.DRAW_LINE) {
                                         val nextPts = drawPoints + pt
                                         drawPoints = nextPts
-                                        statusText = "直线已点 ${nextPts.size} 点(点完成/切工具生成)"
+                                        statusText = "折线已点 ${nextPts.size} 点(点完成/切工具生成)"
                                     } else if (activeTool == CanvasTool.DRAW_ARC) {
                                         val nextPts = drawPoints + pt
                                         drawPoints = nextPts
@@ -1905,6 +2309,33 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                 },
+                                onEditDragStart = {
+                                    val current = model ?: return@CadCanvasView
+                                    undoStack = undoStack + current
+                                    redoStack = emptyList()
+                                },
+                                onEditControlMove = { ctrlIdx, newWorldPt ->
+                                    val current = model ?: return@CadCanvasView
+                                    val updatedEntities = current.entities.map { ent ->
+                                        if (ent.id == selectedId && ent is DxfEntity.PolylineEntity) {
+                                            val baseCtrl = if (ent.controlPoints.isNotEmpty()) {
+                                                ent.controlPoints.toMutableList()
+                                            } else {
+                                                ent.points.toMutableList()
+                                            }
+                                            if (ctrlIdx in baseCtrl.indices) {
+                                                baseCtrl[ctrlIdx] = newWorldPt
+                                                rebuildEditedPolyline(ent, baseCtrl)
+                                            } else {
+                                                ent
+                                            }
+                                        } else {
+                                            ent
+                                        }
+                                    }
+                                    model = current.copy(entities = updatedEntities)
+                                    statusText = "正在调整控制点 #${ctrlIdx + 1}"
+                                },
                                 snappedPoint = snappedPoint,
                                 fitCounter = fitCounter,
                                 modifier = Modifier.fillMaxSize()
@@ -1913,12 +2344,12 @@ class MainActivity : ComponentActivity() {
                             Column(
                                 modifier = Modifier
                                     .align(Alignment.CenterStart)
-                                    .padding(start = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    .padding(start = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 FloatingToolButton(
-                                    label = "直线",
+                                    label = "折线",
                                     active = activeTool == CanvasTool.DRAW_LINE,
                                     activeColor = Color(0xFFD97706),
                                     onClick = {
@@ -1937,9 +2368,10 @@ class MainActivity : ComponentActivity() {
                                             activeTool = CanvasTool.DRAW_LINE
                                             measureStart = null
                                             measureEnd = null
+                                            measuredSegment = null
                                             drawPoints = emptyList()
                                             snappedPoint = null
-                                            statusText = "多点直线(${activeColorPreset.label})：连续点选"
+                                            statusText = "折线(${activeColorPreset.label})：连续点选"
                                         }
                                     }
                                 )
@@ -1963,9 +2395,41 @@ class MainActivity : ComponentActivity() {
                                             activeTool = CanvasTool.DRAW_ARC
                                             measureStart = null
                                             measureEnd = null
+                                            measuredSegment = null
                                             drawPoints = emptyList()
                                             snappedPoint = null
-                                            statusText = "多点弧线(${activeColorPreset.label})：点3点或更多"
+                                            statusText = "弧线(${activeColorPreset.label})：点3点或更多"
+                                        }
+                                    }
+                                )
+                                FloatingToolButton(
+                                    label = "编辑",
+                                    active = activeTool == CanvasTool.EDIT_SHAPE,
+                                    activeColor = Color(0xFF0284C7),
+                                    onClick = {
+                                        if (drawPoints.isNotEmpty()) finishCurrentDrawing()
+                                        if (activeTool == CanvasTool.EDIT_SHAPE) {
+                                            activeTool = CanvasTool.SELECT
+                                            statusText = "选择模式"
+                                        } else {
+                                            activeTool = CanvasTool.EDIT_SHAPE
+                                            measureStart = null
+                                            measureEnd = null
+                                            measuredSegment = null
+                                            snappedPoint = null
+                                            val curPoly = model?.entities?.firstOrNull {
+                                                it.id == selectedId && it is DxfEntity.PolylineEntity
+                                            }
+                                            if (curPoly == null) {
+                                                val lastDrawn = model?.entities?.lastOrNull {
+                                                    it is DxfEntity.PolylineEntity &&
+                                                        (it.layer == "CUSTOM_LINE" || it.layer == "CUSTOM_ARC")
+                                                }
+                                                if (lastDrawn != null) {
+                                                    selectedId = lastDrawn.id
+                                                }
+                                            }
+                                            statusText = "编辑模式：点选线/弧线并拖曳控制点"
                                         }
                                     }
                                 )
@@ -1975,24 +2439,25 @@ class MainActivity : ComponentActivity() {
                                         statusText = "画线颜色: ${activeColorPreset.label}"
                                     },
                                     shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = Color(0xCC1E293B),
                                         contentColor = Color.White
                                     ),
                                     modifier = Modifier
-                                        .width(56.dp)
-                                        .height(40.dp)
+                                        .width(52.dp)
+                                        .height(36.dp)
                                 ) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .size(10.dp)
+                                                .size(9.dp)
                                                 .background(activeColorPreset.color, CircleShape)
                                         )
-                                        Text(activeColorPreset.label, fontSize = 11.sp)
+                                        Text(activeColorPreset.label, fontSize = 11.sp, maxLines = 1, softWrap = false)
                                     }
                                 }
                             }
@@ -2003,8 +2468,8 @@ class MainActivity : ComponentActivity() {
                                 Column(
                                     modifier = Modifier
                                         .align(Alignment.CenterEnd)
-                                        .padding(end = 8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        .padding(end = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
                                     FloatingToolButton(
@@ -2020,12 +2485,12 @@ class MainActivity : ComponentActivity() {
                             Row(
                                 modifier = Modifier
                                     .align(Alignment.BottomStart)
-                                    .padding(start = 8.dp, bottom = 8.dp),
+                                    .padding(start = 6.dp, bottom = 6.dp),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 FloatingToolButton(
-                                    label = if (showTexts) "文字开" else "文字关",
+                                    label = if (showTexts) "文字开" else "文字",
                                     active = showTexts,
                                     activeColor = Color(0xFF2563EB),
                                     onClick = { showTexts = !showTexts }
@@ -2039,6 +2504,7 @@ class MainActivity : ComponentActivity() {
                                             activeTool = CanvasTool.SELECT
                                             measureStart = null
                                             measureEnd = null
+                                            measuredSegment = null
                                             snappedPoint = null
                                             statusText = "选择模式"
                                         } else {
@@ -2047,8 +2513,9 @@ class MainActivity : ComponentActivity() {
                                             drawPoints = emptyList()
                                             measureStart = null
                                             measureEnd = null
+                                            measuredSegment = null
                                             snappedPoint = null
-                                            statusText = "测量模式"
+                                            statusText = "测量模式：点线测长或点两点测距"
                                         }
                                     }
                                 )
@@ -2057,7 +2524,7 @@ class MainActivity : ComponentActivity() {
                             Row(
                                 modifier = Modifier
                                     .align(Alignment.BottomEnd)
-                                    .padding(end = 8.dp, bottom = 8.dp),
+                                    .padding(end = 6.dp, bottom = 6.dp),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
