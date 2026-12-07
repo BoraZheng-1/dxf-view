@@ -122,6 +122,12 @@ enum class DrawColorPreset(val label: String, val color: Color, val dxfColorInde
     }
 }
 
+enum class ControlPointEditSubMode {
+    NONE,
+    ADD_BY_TAP,
+    REMOVE_BY_TAP
+}
+
 data class ZipSourceEntry(
     val name: String,
     val rawBytes: ByteArray,
@@ -404,7 +410,7 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
     val aMaxY = anchorBounds[3]
     val aW = max(aMaxX - aMinX, 1f)
     val aH = max(aMaxY - aMinY, 1f)
-    val margin = max(min(aW, aH) * 0.035f, 1.0f)
+    val margin = max(min(aW, aH) * 0.03f, 0.8f)
 
     val anchorPoly: List<Pt2D>? = when (anchorEnt) {
         is DxfEntity.PolylineEntity -> if (anchorEnt.points.size >= 3) anchorEnt.points else null
@@ -427,7 +433,7 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
         val cW = max(cMaxX - cMinX, 0f)
         val cH = max(cMaxY - cMinY, 0f)
 
-        if (cW > aW * 1.05f || cH > aH * 1.05f) continue
+        if (cW > aW * 1.02f || cH > aH * 1.02f) continue
 
         val withinBox =
             cMinX >= (aMinX - margin) &&
@@ -597,40 +603,6 @@ private fun resamplePolylineUniformly(
         result[result.lastIndex] = pts.last()
     }
     return result
-}
-
-private fun buildRdpKeepMask(pts: List<Pt2D>, epsilon: Float): BooleanArray {
-    val n = pts.size
-    val keep = BooleanArray(n)
-    if (n <= 2) {
-        for (i in 0 until n) keep[i] = true
-        return keep
-    }
-    keep[0] = true
-    keep[n - 1] = true
-
-    fun markRange(startIdx: Int, endIdx: Int) {
-        if (endIdx <= startIdx + 1) return
-        var maxDist = -1f
-        var maxIdx = -1
-        val a = pts[startIdx]
-        val b = pts[endIdx]
-        for (i in (startIdx + 1) until endIdx) {
-            val d = distToSegment(pts[i], a, b)
-            if (d > maxDist) {
-                maxDist = d
-                maxIdx = i
-            }
-        }
-        if (maxIdx != -1 && maxDist > epsilon) {
-            keep[maxIdx] = true
-            markRange(startIdx, maxIdx)
-            markRange(maxIdx, endIdx)
-        }
-    }
-
-    markRange(0, n - 1)
-    return keep
 }
 
 private fun sampleThreePointArc(
@@ -872,60 +844,70 @@ private fun simplifyControlPointsPreservingShape(
 
     val clampedTarget = targetCount.coerceIn(2, max(2, highResCurve.size))
     val sampledCtrl = resamplePolylineUniformly(highResCurve, entity.closed, clampedTarget)
+    val cleanFlags = List(sampledCtrl.size) { false }
 
-    val b = computeBounds(listOf(entity), includeTexts = false)
-    val diag = max(hypot(b[2] - b[0], b[3] - b[1]), 1f)
-    val cornerMask = buildRdpKeepMask(sampledCtrl, epsilon = diag * 0.03f)
-
-    val newArcFlags = List(sampledCtrl.size) { idx ->
-        if (entity.closed) {
-            !cornerMask[idx]
-        } else {
-            idx > 0 && idx < sampledCtrl.size - 1 && !cornerMask[idx]
-        }
-    }
-
-    val updated = rebuildEditedPolyline(entity, sampledCtrl, newArcFlags)
-    return if (updated.points.size < 2) {
-        updated.copy(points = sampledCtrl)
-    } else {
-        updated
-    }
+    return entity.copy(
+        points = sampledCtrl,
+        controlPoints = sampledCtrl,
+        arcControlFlags = cleanFlags,
+        isSmoothArc = false
+    )
 }
 
-private fun addControlPointToPolyline(
+private fun addControlPointAtTap(
     entity: DxfEntity.PolylineEntity,
-    selectedIdx: Int?
+    tapWorld: Pt2D
 ): Pair<DxfEntity.PolylineEntity, Int> {
     val baseCtrl = (if (entity.controlPoints.isNotEmpty()) entity.controlPoints else entity.points).toMutableList()
     val baseFlags = MutableList(baseCtrl.size) { i -> entity.arcControlFlags.getOrElse(i) { false } }
     if (baseCtrl.size < 2) return entity to 0
 
-    val anchorIdx = selectedIdx?.takeIf { it in baseCtrl.indices } ?: 0
-    val insertAfterIdx = if (anchorIdx < baseCtrl.size - 1) anchorIdx else baseCtrl.size - 2
-    val pA = baseCtrl[insertAfterIdx]
-    val pB = baseCtrl[insertAfterIdx + 1]
-    val midPt = Pt2D((pA.x + pB.x) * 0.5f, (pA.y + pB.y) * 0.5f)
-    val newIdx = insertAfterIdx + 1
+    var bestInsertAfter = 0
+    var bestDist = Float.POSITIVE_INFINITY
+    for (i in 0 until baseCtrl.size - 1) {
+        val d = distToSegment(tapWorld, baseCtrl[i], baseCtrl[i + 1])
+        if (d < bestDist) {
+            bestDist = d
+            bestInsertAfter = i
+        }
+    }
+    if (entity.closed && baseCtrl.size >= 3) {
+        val dClose = distToSegment(tapWorld, baseCtrl.last(), baseCtrl.first())
+        if (dClose < bestDist) {
+            bestInsertAfter = baseCtrl.lastIndex
+        }
+    }
 
-    baseCtrl.add(newIdx, midPt)
+    val newIdx = (bestInsertAfter + 1).coerceIn(0, baseCtrl.size)
+    baseCtrl.add(newIdx, tapWorld)
     baseFlags.add(newIdx, false)
     val rebuilt = rebuildEditedPolyline(entity, baseCtrl, baseFlags)
     return rebuilt to newIdx
 }
 
-private fun removeControlPointFromPolyline(
+private fun removeControlPointAtTap(
     entity: DxfEntity.PolylineEntity,
-    selectedIdx: Int?
+    tapWorld: Pt2D,
+    hitRadiusWorld: Float
 ): Pair<DxfEntity.PolylineEntity, Int>? {
     val baseCtrl = (if (entity.controlPoints.isNotEmpty()) entity.controlPoints else entity.points).toMutableList()
     val baseFlags = MutableList(baseCtrl.size) { i -> entity.arcControlFlags.getOrElse(i) { false } }
     if (baseCtrl.size <= 2) return null
 
-    val removeIdx = selectedIdx?.takeIf { it in baseCtrl.indices } ?: (baseCtrl.size / 2)
-    baseCtrl.removeAt(removeIdx)
-    baseFlags.removeAt(removeIdx)
-    val nextIdx = removeIdx.coerceIn(0, baseCtrl.size - 1)
+    var bestIdx = -1
+    var bestDist = hitRadiusWorld
+    baseCtrl.forEachIndexed { idx, cp ->
+        val d = hypot(tapWorld.x - cp.x, tapWorld.y - cp.y)
+        if (d < bestDist) {
+            bestDist = d
+            bestIdx = idx
+        }
+    }
+    if (bestIdx < 0) return null
+
+    baseCtrl.removeAt(bestIdx)
+    baseFlags.removeAt(bestIdx)
+    val nextIdx = bestIdx.coerceIn(0, baseCtrl.size - 1)
     val rebuilt = rebuildEditedPolyline(entity, baseCtrl, baseFlags)
     return rebuilt to nextIdx
 }
@@ -2175,6 +2157,84 @@ private fun distToSegment(p: Pt2D, a: Pt2D, b: Pt2D): Float {
     return hypot(p.x - projX, p.y - projY)
 }
 
+private fun closestPointOnSegment(p: Pt2D, a: Pt2D, b: Pt2D): Pt2D {
+    val vx = b.x - a.x
+    val vy = b.y - a.y
+    val wx = p.x - a.x
+    val wy = p.y - a.y
+    val lenSq = vx * vx + vy * vy
+    if (lenSq <= 1e-6f) return a
+    val t = ((wx * vx + wy * vy) / lenSq).coerceIn(0f, 1f)
+    return Pt2D(a.x + t * vx, a.y + t * vy)
+}
+
+private fun snapOntoEntityCurves(
+    worldTap: Pt2D,
+    entities: List<DxfEntity>,
+    snapRadiusWorld: Float
+): Pair<Pt2D, Boolean> {
+    var bestPt = worldTap
+    var bestDist = snapRadiusWorld
+
+    fun consider(cand: Pt2D) {
+        val d = hypot(worldTap.x - cand.x, worldTap.y - cand.y)
+        if (d < bestDist) {
+            bestDist = d
+            bestPt = cand
+        }
+    }
+
+    for (ent in entities) {
+        when (ent) {
+            is DxfEntity.LineEntity -> {
+                consider(ent.start)
+                consider(ent.end)
+                consider(closestPointOnSegment(worldTap, ent.start, ent.end))
+            }
+            is DxfEntity.PolylineEntity -> {
+                if (ent.points.size >= 2) {
+                    for (i in 0 until ent.points.size - 1) {
+                        consider(ent.points[i])
+                        consider(closestPointOnSegment(worldTap, ent.points[i], ent.points[i + 1]))
+                    }
+                    consider(ent.points.last())
+                    if (ent.closed) {
+                        consider(closestPointOnSegment(worldTap, ent.points.last(), ent.points.first()))
+                    }
+                }
+                for (cp in ent.controlPoints) consider(cp)
+            }
+            is DxfEntity.CircleEntity -> {
+                consider(ent.center)
+                val ang = atan2((worldTap.y - ent.center.y).toDouble(), (worldTap.x - ent.center.x).toDouble())
+                consider(
+                    Pt2D(
+                        x = (ent.center.x + ent.radius * cos(ang)).toFloat(),
+                        y = (ent.center.y + ent.radius * sin(ang)).toFloat()
+                    )
+                )
+            }
+            is DxfEntity.ArcEntity -> {
+                consider(ent.center)
+                val sRad = ent.startAngleDeg * (PI / 180.0).toFloat()
+                val eRad = ent.endAngleDeg * (PI / 180.0).toFloat()
+                consider(Pt2D(ent.center.x + ent.radius * cos(sRad), ent.center.y + ent.radius * sin(sRad)))
+                consider(Pt2D(ent.center.x + ent.radius * cos(eRad), ent.center.y + ent.radius * sin(eRad)))
+                val ang = atan2((worldTap.y - ent.center.y).toDouble(), (worldTap.x - ent.center.x).toDouble())
+                consider(
+                    Pt2D(
+                        x = (ent.center.x + ent.radius * cos(ang)).toFloat(),
+                        y = (ent.center.y + ent.radius * sin(ang)).toFloat()
+                    )
+                )
+            }
+            is DxfEntity.TextEntity -> Unit
+        }
+    }
+
+    return bestPt to (bestDist < snapRadiusWorld)
+}
+
 private fun polylineLength(pts: List<Pt2D>, closed: Boolean): Float {
     if (pts.size < 2) return 0f
     var total = 0f
@@ -2410,6 +2470,9 @@ fun CadCanvasView(
     onSelectEntity: (Int) -> Unit,
     showTexts: Boolean,
     activeTool: CanvasTool,
+    controlPointEditSubMode: ControlPointEditSubMode,
+    onTapAddControlPoint: (Pt2D) -> Unit,
+    onTapRemoveControlPoint: (Pt2D, Float) -> Unit,
     activeDrawColor: Color,
     measureStart: Pt2D?,
     measureEnd: Pt2D?,
@@ -2450,6 +2513,7 @@ fun CadCanvasView(
     val latestSelectedId by rememberUpdatedState(selectedId)
     val latestLockedPieceGroupIds by rememberUpdatedState(lockedPieceGroupIds)
     val latestActiveTool by rememberUpdatedState(activeTool)
+    val latestControlPointEditSubMode by rememberUpdatedState(controlPointEditSubMode)
     val latestActiveControlIdx by rememberUpdatedState(activeControlIdx)
     val latestTransformPivot by rememberUpdatedState(transformPivot)
     val latestAlignPickMode by rememberUpdatedState(alignPickMode)
@@ -2457,6 +2521,8 @@ fun CadCanvasView(
     val latestOnEditControlSelect by rememberUpdatedState(onEditControlSelect)
     val latestOnEditControlMove by rememberUpdatedState(onEditControlMove)
     val latestOnToggleControlArcPoint by rememberUpdatedState(onToggleControlArcPoint)
+    val latestOnTapAddControlPoint by rememberUpdatedState(onTapAddControlPoint)
+    val latestOnTapRemoveControlPoint by rememberUpdatedState(onTapRemoveControlPoint)
     val latestOnAlignPointPicked by rememberUpdatedState(onAlignPointPicked)
     val latestOnPieceDragStart by rememberUpdatedState(onPieceDragStart)
     val latestOnPieceDragDelta by rememberUpdatedState(onPieceDragDelta)
@@ -2527,7 +2593,7 @@ fun CadCanvasView(
 
                     var handledByMode = false
 
-                    if (curTool == CanvasTool.EDIT_SHAPE && curModel != null) {
+                    if (curTool == CanvasTool.EDIT_SHAPE && curModel != null && latestControlPointEditSubMode == ControlPointEditSubMode.NONE) {
                         val selectedPoly = curModel.entities.firstOrNull {
                             it.id == curSelectedId && it is DxfEntity.PolylineEntity
                         } as? DxfEntity.PolylineEntity
@@ -2680,11 +2746,11 @@ fun CadCanvasView(
                     }
                 }
             }
-            .pointerInput(model, scale, pan, activeTool, showTexts, drawPoints, measureStart, measureEnd, measuredSegments, showMeasuredLabels, alignPickMode, alignPts, lockedPieceGroupIds) {
+            .pointerInput(model, scale, pan, activeTool, controlPointEditSubMode, showTexts, drawPoints, measureStart, measureEnd, measuredSegments, showMeasuredLabels, alignPickMode, alignPts, lockedPieceGroupIds) {
                 detectTapGestures(
                     onDoubleTap = { tapPos ->
                         val currentModel = model ?: return@detectTapGestures
-                        if (activeTool == CanvasTool.EDIT_SHAPE) {
+                        if (activeTool == CanvasTool.EDIT_SHAPE && controlPointEditSubMode == ControlPointEditSubMode.NONE) {
                             val selectedPoly = currentModel.entities.firstOrNull {
                                 it.id == selectedId && it is DxfEntity.PolylineEntity
                             } as? DxfEntity.PolylineEntity ?: return@detectTapGestures
@@ -2716,7 +2782,7 @@ fun CadCanvasView(
                         val hitToleranceWorld = 20f / max(scale, 1e-4f)
 
                         if (activeTool == CanvasTool.TRANSFORM_PIECE && alignPickMode) {
-                            val (snapped, _) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
+                            val (snapped, _) = snapOntoEntityCurves(worldTap, currentModel.entities, snapRadiusWorld)
                             onAlignPointPicked(snapped)
                             return@detectTapGestures
                         }
@@ -2739,28 +2805,41 @@ fun CadCanvasView(
                         }
 
                         if (activeTool == CanvasTool.EDIT_SHAPE) {
-                            val selectedPoly = currentModel.entities.firstOrNull {
-                                it.id == selectedId && it is DxfEntity.PolylineEntity
-                            } as? DxfEntity.PolylineEntity
-                            if (selectedPoly != null) {
-                                val handles = if (selectedPoly.controlPoints.isNotEmpty()) {
-                                    selectedPoly.controlPoints
-                                } else {
-                                    selectedPoly.points
-                                }
-                                val handleRadiusWorld = 54f / max(scale, 1e-4f)
-                                var bestIdx = -1
-                                var bestD = handleRadiusWorld
-                                handles.forEachIndexed { idx, hp ->
-                                    val d = hypot(worldTap.x - hp.x, worldTap.y - hp.y)
-                                    if (d < bestD) {
-                                        bestD = d
-                                        bestIdx = idx
-                                    }
-                                }
-                                if (bestIdx >= 0) {
-                                    onEditControlSelect(bestIdx)
+                            when (controlPointEditSubMode) {
+                                ControlPointEditSubMode.ADD_BY_TAP -> {
+                                    latestOnTapAddControlPoint(worldTap)
                                     return@detectTapGestures
+                                }
+                                ControlPointEditSubMode.REMOVE_BY_TAP -> {
+                                    val removeRadiusWorld = 56f / max(scale, 1e-4f)
+                                    latestOnTapRemoveControlPoint(worldTap, removeRadiusWorld)
+                                    return@detectTapGestures
+                                }
+                                ControlPointEditSubMode.NONE -> {
+                                    val selectedPoly = currentModel.entities.firstOrNull {
+                                        it.id == selectedId && it is DxfEntity.PolylineEntity
+                                    } as? DxfEntity.PolylineEntity
+                                    if (selectedPoly != null) {
+                                        val handles = if (selectedPoly.controlPoints.isNotEmpty()) {
+                                            selectedPoly.controlPoints
+                                        } else {
+                                            selectedPoly.points
+                                        }
+                                        val handleRadiusWorld = 54f / max(scale, 1e-4f)
+                                        var bestIdx = -1
+                                        var bestD = handleRadiusWorld
+                                        handles.forEachIndexed { idx, hp ->
+                                            val d = hypot(worldTap.x - hp.x, worldTap.y - hp.y)
+                                            if (d < bestD) {
+                                                bestD = d
+                                                bestIdx = idx
+                                            }
+                                        }
+                                        if (bestIdx >= 0) {
+                                            onEditControlSelect(bestIdx)
+                                            return@detectTapGestures
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3181,6 +3260,7 @@ class MainActivity : ComponentActivity() {
 
                     var showControlCountDialog by remember { mutableStateOf(false) }
                     var controlCountInput by remember { mutableStateOf("") }
+                    var controlPointEditSubMode by remember { mutableStateOf(ControlPointEditSubMode.NONE) }
 
                     var activeColorPreset by remember { mutableStateOf(DrawColorPreset.RED) }
                     var showTexts by remember { mutableStateOf(false) }
@@ -3298,39 +3378,33 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    fun handleAddControlPoint() {
+                    fun handleTapAddControlPoint(tapWorld: Pt2D) {
                         val current = model ?: return
                         val targetPoly = current.entities.firstOrNull {
                             it.id == selectedId && it is DxfEntity.PolylineEntity
-                        } as? DxfEntity.PolylineEntity ?: run {
-                            statusText = "请先点选一条折线/轮廓线再增点"
-                            return
-                        }
-                        val (updatedPoly, newIdx) = addControlPointToPolyline(targetPoly, selectedControlIdx)
+                        } as? DxfEntity.PolylineEntity ?: return
+                        val (updatedPoly, newIdx) = addControlPointAtTap(targetPoly, tapWorld)
                         selectedControlIdx = newIdx
                         val updatedEntities = current.entities.map { if (it.id == targetPoly.id) updatedPoly else it }
                         commitModelChange(current.copy(entities = updatedEntities))
-                        statusText = "已增加控制点 #${newIdx + 1}（当前共 ${updatedPoly.controlPoints.size} 个控制点）"
+                        statusText = "已在点选位置增加控制点 #${newIdx + 1}（共 ${updatedPoly.controlPoints.size} 个）"
                     }
 
-                    fun handleRemoveControlPoint() {
+                    fun handleTapRemoveControlPoint(tapWorld: Pt2D, hitRadiusWorld: Float) {
                         val current = model ?: return
                         val targetPoly = current.entities.firstOrNull {
                             it.id == selectedId && it is DxfEntity.PolylineEntity
-                        } as? DxfEntity.PolylineEntity ?: run {
-                            statusText = "请先点选一条折线/轮廓线再减点"
-                            return
-                        }
-                        val removedRes = removeControlPointFromPolyline(targetPoly, selectedControlIdx)
+                        } as? DxfEntity.PolylineEntity ?: return
+                        val removedRes = removeControlPointAtTap(targetPoly, tapWorld, hitRadiusWorld)
                         if (removedRes == null) {
-                            statusText = "至少需要保留 2 个控制点"
+                            statusText = "未点中可删除的控制点或已达最少 2 点"
                             return
                         }
                         val (updatedPoly, nextIdx) = removedRes
                         selectedControlIdx = nextIdx
                         val updatedEntities = current.entities.map { if (it.id == targetPoly.id) updatedPoly else it }
                         commitModelChange(current.copy(entities = updatedEntities))
-                        statusText = "已减少控制点（当前共 ${updatedPoly.controlPoints.size} 个控制点）"
+                        statusText = "已删除点选控制点（当前共 ${updatedPoly.controlPoints.size} 个）"
                     }
 
                     fun handleApplyTargetControlCount(targetCount: Int) {
@@ -3342,13 +3416,27 @@ class MainActivity : ComponentActivity() {
                         selectedControlIdx = 0
                         val updatedEntities = current.entities.map { if (it.id == targetPoly.id) simplified else it }
                         commitModelChange(current.copy(entities = updatedEntities))
-                        statusText = "已将控制点重分布为 ${simplified.controlPoints.size} 个（已尽量保持原线形）"
+                        statusText = "已将控制点重分布为 ${simplified.controlPoints.size} 个（无多余连线）"
                     }
 
                     fun applyPieceTransform(dx: Float, dy: Float, deltaAngleDeg: Float, pivotOverride: Pt2D? = null) {
                         val current0 = model ?: return
                         if (selectedId < 0) return
-                        val targetGroupIds = if (lockedPieceGroupIds.isNotEmpty()) lockedPieceGroupIds else setOf(selectedId)
+                        val targetGroupIds = if (lockedPieceGroupIds.isNotEmpty()) {
+                            lockedPieceGroupIds
+                        } else {
+                            val anchor = current0.entities.firstOrNull { it.id == selectedId }
+                            val locked = if (anchor != null) {
+                                collectPieceGroupIds(current0.entities, anchor)
+                            } else {
+                                setOf(selectedId)
+                            }
+                            lockedPieceGroupIds = locked
+                            if (pieceHomeEntities.isEmpty()) {
+                                pieceHomeEntities = current0.entities.filter { it.id in locked }.associateBy { it.id }
+                            }
+                            locked
+                        }
                         val current = ensureShadowSnapshotForGroup(current0, targetGroupIds)
                         val pivot = pivotOverride ?: (transformPivot ?: computeGroupAnchor(current.entities, targetGroupIds))
 
@@ -3374,7 +3462,21 @@ class MainActivity : ComponentActivity() {
                     fun applyPieceFlip(flipHorizontalX: Boolean) {
                         val current0 = model ?: return
                         if (selectedId < 0) return
-                        val targetGroupIds = if (lockedPieceGroupIds.isNotEmpty()) lockedPieceGroupIds else setOf(selectedId)
+                        val targetGroupIds = if (lockedPieceGroupIds.isNotEmpty()) {
+                            lockedPieceGroupIds
+                        } else {
+                            val anchor = current0.entities.firstOrNull { it.id == selectedId }
+                            val locked = if (anchor != null) {
+                                collectPieceGroupIds(current0.entities, anchor)
+                            } else {
+                                setOf(selectedId)
+                            }
+                            lockedPieceGroupIds = locked
+                            if (pieceHomeEntities.isEmpty()) {
+                                pieceHomeEntities = current0.entities.filter { it.id in locked }.associateBy { it.id }
+                            }
+                            locked
+                        }
                         undoStack = undoStack + current0
                         redoStack = emptyList()
                         val current = ensureShadowSnapshotForGroup(current0, targetGroupIds)
@@ -3396,7 +3498,7 @@ class MainActivity : ComponentActivity() {
                             maxX = b[2],
                             maxY = b[3]
                         )
-                        statusText = if (flipHorizontalX) "已水平(X)翻转该裁片及内部线" else "已垂直(Y)翻转该裁片及内部线"
+                        statusText = if (flipHorizontalX) "已左右翻转该裁片及内部线" else "已上下翻转该裁片及内部线"
                     }
 
                     fun resetPieceToHomePosition() {
@@ -3408,6 +3510,7 @@ class MainActivity : ComponentActivity() {
                         undoStack = undoStack + current
                         redoStack = emptyList()
                         val targetGroupIds = pieceHomeEntities.keys
+                        lockedPieceGroupIds = targetGroupIds
                         val updatedEntities = current.entities.map { ent ->
                             val home = pieceHomeEntities[ent.id]
                             if (home != null) {
@@ -3438,7 +3541,21 @@ class MainActivity : ComponentActivity() {
                         if (pts.size < 4) return
                         val current0 = model ?: return
                         if (selectedId < 0) return
-                        val targetGroupIds = if (lockedPieceGroupIds.isNotEmpty()) lockedPieceGroupIds else setOf(selectedId)
+                        val targetGroupIds = if (lockedPieceGroupIds.isNotEmpty()) {
+                            lockedPieceGroupIds
+                        } else {
+                            val anchor = current0.entities.firstOrNull { it.id == selectedId }
+                            val locked = if (anchor != null) {
+                                collectPieceGroupIds(current0.entities, anchor)
+                            } else {
+                                setOf(selectedId)
+                            }
+                            lockedPieceGroupIds = locked
+                            if (pieceHomeEntities.isEmpty()) {
+                                pieceHomeEntities = current0.entities.filter { it.id in locked }.associateBy { it.id }
+                            }
+                            locked
+                        }
 
                         val a1 = pts[0]
                         val a2 = pts[1]
@@ -3513,6 +3630,7 @@ class MainActivity : ComponentActivity() {
                                 lockedPieceGroupIds = emptySet()
                                 pieceHomeEntities = emptyMap()
                                 selectedControlIdx = null
+                                controlPointEditSubMode = ControlPointEditSubMode.NONE
                                 transformPivot = null
                                 alignPickMode = false
                                 alignPts = emptyList()
@@ -3656,7 +3774,7 @@ class MainActivity : ComponentActivity() {
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text(
-                                        text = "当前控制点数：$curCtrlSize（输入 2 ~ $maxAllowed，系统将沿线平均重分布并尽量保持原线形）",
+                                        text = "当前控制点数：$curCtrlSize（输入 2 ~ $maxAllowed，系统将沿线平均重分布且无多余连线）",
                                         fontSize = 12.sp
                                     )
                                     OutlinedTextField(
@@ -3931,6 +4049,9 @@ class MainActivity : ComponentActivity() {
                                 },
                                 showTexts = showTexts,
                                 activeTool = activeTool,
+                                controlPointEditSubMode = controlPointEditSubMode,
+                                onTapAddControlPoint = ::handleTapAddControlPoint,
+                                onTapRemoveControlPoint = ::handleTapRemoveControlPoint,
                                 activeDrawColor = activeColorPreset.color,
                                 measureStart = measureStart,
                                 measureEnd = measureEnd,
@@ -4051,9 +4172,9 @@ class MainActivity : ComponentActivity() {
                                     val nextPts = alignPts + pickedPt
                                     alignPts = nextPts
                                     when (nextPts.size) {
-                                        1 -> statusText = "定位第1点(P1)已定，请点当前裁片第2点(P2)"
-                                        2 -> statusText = "定位第2点(P2)已定，请点目标裁片第1点(P3)"
-                                        3 -> statusText = "定位第3点(P3)已定，请点目标裁片第2点(P4)完成对齐"
+                                        1 -> statusText = "定位第1点(P1)已定[吸附线]，请点当前裁片第2点(P2)"
+                                        2 -> statusText = "定位第2点(P2)已定[吸附线]，请点目标裁片第1点(P3)"
+                                        3 -> statusText = "定位第3点(P3)已定[吸附线]，请点目标裁片第2点(P4)完成对齐"
                                         else -> applyTwoPointPieceAlignment(nextPts)
                                     }
                                 },
@@ -4095,11 +4216,13 @@ class MainActivity : ComponentActivity() {
                                                 finishCurrentDrawing()
                                             }
                                             activeTool = CanvasTool.SELECT
+                                            controlPointEditSubMode = ControlPointEditSubMode.NONE
                                             drawPoints = emptyList()
                                             snappedPoint = null
                                             statusText = "选择模式"
                                         } else {
                                             activeTool = CanvasTool.DRAW_LINE
+                                            controlPointEditSubMode = ControlPointEditSubMode.NONE
                                             lockedPieceGroupIds = emptySet()
                                             pieceHomeEntities = emptyMap()
                                             transformPivot = null
@@ -4122,10 +4245,12 @@ class MainActivity : ComponentActivity() {
                                         if (drawPoints.isNotEmpty()) finishCurrentDrawing()
                                         if (activeTool == CanvasTool.EDIT_SHAPE) {
                                             activeTool = CanvasTool.SELECT
+                                            controlPointEditSubMode = ControlPointEditSubMode.NONE
                                             selectedControlIdx = null
                                             statusText = "选择模式"
                                         } else {
                                             activeTool = CanvasTool.EDIT_SHAPE
+                                            controlPointEditSubMode = ControlPointEditSubMode.NONE
                                             lockedPieceGroupIds = emptySet()
                                             pieceHomeEntities = emptyMap()
                                             transformPivot = null
@@ -4146,7 +4271,7 @@ class MainActivity : ComponentActivity() {
                                                     selectedId = lastDrawn.id
                                                 }
                                             }
-                                            statusText = "编辑模式：双击控制点或点“设弧点”，右侧可增减控制点"
+                                            statusText = "编辑模式：双击控制点或点“设弧点”，右侧可按点增减控制点"
                                         }
                                     }
                                 )
@@ -4158,6 +4283,7 @@ class MainActivity : ComponentActivity() {
                                         if (drawPoints.isNotEmpty()) finishCurrentDrawing()
                                         if (activeTool == CanvasTool.TRANSFORM_PIECE) {
                                             activeTool = CanvasTool.SELECT
+                                            controlPointEditSubMode = ControlPointEditSubMode.NONE
                                             lockedPieceGroupIds = emptySet()
                                             pieceHomeEntities = emptyMap()
                                             transformPivot = null
@@ -4167,6 +4293,7 @@ class MainActivity : ComponentActivity() {
                                             statusText = "选择模式"
                                         } else {
                                             activeTool = CanvasTool.TRANSFORM_PIECE
+                                            controlPointEditSubMode = ControlPointEditSubMode.NONE
                                             selectedControlIdx = null
                                             pieceDragRecorded = false
                                             alignPickMode = false
@@ -4277,24 +4404,43 @@ class MainActivity : ComponentActivity() {
                                     if (activeTool == CanvasTool.EDIT_SHAPE && selectedEntity is DxfEntity.PolylineEntity) {
                                         val poly = selectedEntity as DxfEntity.PolylineEntity
                                         val curCtrlCount = if (poly.controlPoints.isNotEmpty()) poly.controlPoints.size else poly.points.size
+                                        val isAddingByTap = controlPointEditSubMode == ControlPointEditSubMode.ADD_BY_TAP
+                                        val isRemovingByTap = controlPointEditSubMode == ControlPointEditSubMode.REMOVE_BY_TAP
                                         FloatingToolButton(
-                                            label = "增点",
-                                            active = false,
+                                            label = if (isAddingByTap) "点加中" else "增点",
+                                            active = isAddingByTap,
                                             activeColor = Color(0xFF0284C7),
-                                            onClick = { handleAddControlPoint() }
+                                            onClick = {
+                                                if (isAddingByTap) {
+                                                    controlPointEditSubMode = ControlPointEditSubMode.NONE
+                                                    statusText = "已退出点选增点"
+                                                } else {
+                                                    controlPointEditSubMode = ControlPointEditSubMode.ADD_BY_TAP
+                                                    statusText = "请直接点击线条要增加控制点的位置"
+                                                }
+                                            }
                                         )
                                         FloatingToolButton(
-                                            label = "减点",
-                                            active = false,
-                                            activeColor = Color(0xFF0284C7),
+                                            label = if (isRemovingByTap) "点减中" else "减点",
+                                            active = isRemovingByTap,
+                                            activeColor = Color(0xFFDB2777),
                                             enabled = curCtrlCount > 2,
-                                            onClick = { handleRemoveControlPoint() }
+                                            onClick = {
+                                                if (isRemovingByTap) {
+                                                    controlPointEditSubMode = ControlPointEditSubMode.NONE
+                                                    statusText = "已退出点选减点"
+                                                } else {
+                                                    controlPointEditSubMode = ControlPointEditSubMode.REMOVE_BY_TAP
+                                                    statusText = "请直接点击要删除的控制点"
+                                                }
+                                            }
                                         )
                                         FloatingToolButton(
                                             label = "点数:$curCtrlCount",
                                             active = false,
                                             activeColor = Color(0xFF7C3AED),
                                             onClick = {
+                                                controlPointEditSubMode = ControlPointEditSubMode.NONE
                                                 controlCountInput = curCtrlCount.toString()
                                                 showControlCountDialog = true
                                             }
@@ -4315,7 +4461,7 @@ class MainActivity : ComponentActivity() {
                                                 if (!alignPickMode) {
                                                     alignPickMode = true
                                                     alignPts = emptyList()
-                                                    statusText = "定位旋转：先在本裁片点两点(P1,P2)，再到目标裁片点两点(P3,P4)"
+                                                    statusText = "定位旋转[自动吸附线]：先在本裁片点两点(P1,P2)，再到目标裁片点两点(P3,P4)"
                                                 } else {
                                                     alignPickMode = false
                                                     alignPts = emptyList()
@@ -4324,7 +4470,7 @@ class MainActivity : ComponentActivity() {
                                             }
                                         )
                                         FloatingToolButton(
-                                            label = "旋+45°",
+                                            label = "逆45°",
                                             active = false,
                                             activeColor = Color(0xFFEA580C),
                                             onClick = {
@@ -4334,11 +4480,11 @@ class MainActivity : ComponentActivity() {
                                                     redoStack = emptyList()
                                                 }
                                                 applyPieceTransform(0f, 0f, 45f)
-                                                statusText = "该裁片及内部线已顺时针旋转 45°"
+                                                statusText = "该裁片及内部线已逆时针旋转 45°"
                                             }
                                         )
                                         FloatingToolButton(
-                                            label = "旋-45°",
+                                            label = "顺45°",
                                             active = false,
                                             activeColor = Color(0xFFEA580C),
                                             onClick = {
@@ -4348,17 +4494,17 @@ class MainActivity : ComponentActivity() {
                                                     redoStack = emptyList()
                                                 }
                                                 applyPieceTransform(0f, 0f, -45f)
-                                                statusText = "该裁片及内部线已逆时针旋转 45°"
+                                                statusText = "该裁片及内部线已顺时针旋转 45°"
                                             }
                                         )
                                         FloatingToolButton(
-                                            label = "X翻转",
+                                            label = "左右翻转",
                                             active = false,
                                             activeColor = Color(0xFF0D9488),
                                             onClick = { applyPieceFlip(flipHorizontalX = true) }
                                         )
                                         FloatingToolButton(
-                                            label = "Y翻转",
+                                            label = "上下翻转",
                                             active = false,
                                             activeColor = Color(0xFF0D9488),
                                             onClick = { applyPieceFlip(flipHorizontalX = false) }
@@ -4411,6 +4557,7 @@ class MainActivity : ComponentActivity() {
                                     onClick = {
                                         if (activeTool == CanvasTool.MEASURE) {
                                             activeTool = CanvasTool.SELECT
+                                            controlPointEditSubMode = ControlPointEditSubMode.NONE
                                             measureStart = null
                                             measureEnd = null
                                             snappedPoint = null
@@ -4422,6 +4569,7 @@ class MainActivity : ComponentActivity() {
                                         } else {
                                             if (drawPoints.isNotEmpty()) finishCurrentDrawing()
                                             activeTool = CanvasTool.MEASURE
+                                            controlPointEditSubMode = ControlPointEditSubMode.NONE
                                             lockedPieceGroupIds = emptySet()
                                             pieceHomeEntities = emptyMap()
                                             transformPivot = null
@@ -4468,6 +4616,7 @@ class MainActivity : ComponentActivity() {
                                             lockedPieceGroupIds = emptySet()
                                             pieceHomeEntities = emptyMap()
                                             selectedControlIdx = null
+                                            controlPointEditSubMode = ControlPointEditSubMode.NONE
                                             transformPivot = null
                                             pieceDragRecorded = false
                                             statusText = "已撤销"
@@ -4489,6 +4638,7 @@ class MainActivity : ComponentActivity() {
                                             lockedPieceGroupIds = emptySet()
                                             pieceHomeEntities = emptyMap()
                                             selectedControlIdx = null
+                                            controlPointEditSubMode = ControlPointEditSubMode.NONE
                                             transformPivot = null
                                             pieceDragRecorded = false
                                             statusText = "已重做"
