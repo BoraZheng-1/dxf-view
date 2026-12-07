@@ -5,7 +5,6 @@ import android.graphics.Paint as AndroidPaint
 import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.os.Bundle
-import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -14,7 +13,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.horizontalScroll
@@ -29,7 +27,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -42,34 +39,37 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.InputStream
 import java.io.OutputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.util.Locale
 import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
-import kotlin.math.*
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
-// ============================================================================
-// 1. UNITS & CORE DATA MODELS
-// ============================================================================
+// ==========================================
+// 1. DATA STRUCTURES & MODELS
+// ==========================================
 
-enum class CadUnit(val label: String, val shortName: String, val scaleToMm: Float, val ptPerUnit: Float) {
-    MM("毫米 (mm)", "mm", 1.0f, 72f / 25.4f),
-    CM("厘米 (cm)", "cm", 10.0f, 72f / 2.54f),
-    INCH("英寸 (inch)", "in", 25.4f, 72f)
+enum class CadUnit(val label: String, val scaleToMm: Float, val ptPerUnit: Float) {
+    MM("Millimeters (mm)", 1.0f, 72f / 25.4f),
+    CM("Centimeters (cm)", 10.0f, 72f / 2.54f),
+    INCH("Inches (in)", 25.4f, 72f)
 }
 
-enum class ToolMode(val title: String) {
-    PAN_ZOOM("平移缩放"),
-    SELECT("选择图元"),
-    EDIT_POINTS("编辑控制点"),
-    MEASURE_SEGMENT("线段测长"),
-    MEASURE_2P("两点测距"),
-    DRAW_ARC_3P("三点圆弧")
+enum class ToolMode {
+    PAN_ZOOM,
+    SELECT,
+    EDIT_POINTS,
+    MEASURE,
+    DRAW_ARC_3P
 }
 
 sealed class CadEntity(
@@ -96,7 +96,12 @@ sealed class CadEntity(
         )
 
         override fun hitTest(cadPoint: Offset, tolerance: Float): Boolean {
-            return distancePointToSegment(cadPoint, start, end) <= tolerance
+            val length = (end - start).getDistance()
+            if (length == 0f) return (cadPoint - start).getDistance() <= tolerance
+            val t = (((cadPoint.x - start.x) * (end.x - start.x) + (cadPoint.y - start.y) * (end.y - start.y)) / (length * length))
+                .coerceIn(0f, 1f)
+            val projection = Offset(start.x + t * (end.x - start.x), start.y + t * (end.y - start.y))
+            return (cadPoint - projection).getDistance() <= tolerance
         }
 
         override fun getControlPoints(): List<Offset> = listOf(start, end)
@@ -105,47 +110,6 @@ sealed class CadEntity(
             when (index) {
                 0 -> start = newPos
                 1 -> end = newPos
-            }
-        }
-    }
-
-    class Polyline(
-        val points: MutableList<Offset>,
-        var isClosed: Boolean = false,
-        layer: String = "0",
-        color: Color = Color(0xFF22C55E)
-    ) : CadEntity(layer = layer, color = color) {
-        override fun getBoundingBox(): Rect {
-            if (points.isEmpty()) return Rect.Zero
-            var minX = Float.MAX_VALUE
-            var minY = Float.MAX_VALUE
-            var maxX = -Float.MAX_VALUE
-            var maxY = -Float.MAX_VALUE
-            for (p in points) {
-                if (p.x < minX) minX = p.x
-                if (p.y < minY) minY = p.y
-                if (p.x > maxX) maxX = p.x
-                if (p.y > maxY) maxY = p.y
-            }
-            return Rect(minX, minY, maxX, maxY)
-        }
-
-        override fun hitTest(cadPoint: Offset, tolerance: Float): Boolean {
-            if (points.size < 2) return false
-            val segCount = if (isClosed) points.size else points.size - 1
-            for (i in 0 until segCount) {
-                val a = points[i]
-                val b = points[(i + 1) % points.size]
-                if (distancePointToSegment(cadPoint, a, b) <= tolerance) return true
-            }
-            return false
-        }
-
-        override fun getControlPoints(): List<Offset> = points.toList()
-
-        override fun updateControlPoint(index: Int, newPos: Offset) {
-            if (index in points.indices) {
-                points[index] = newPos
             }
         }
     }
@@ -159,21 +123,19 @@ sealed class CadEntity(
         color: Color = Color(0xFF22C55E)
     ) : CadEntity(layer = layer, color = color) {
         override fun getBoundingBox(): Rect = Rect(
-            center.x - radius,
-            center.y - radius,
-            center.x + radius,
-            center.y + radius
+            center.x - radius, center.y - radius,
+            center.x + radius, center.y + radius
         )
 
         override fun hitTest(cadPoint: Offset, tolerance: Float): Boolean {
             val dist = (cadPoint - center).getDistance()
             if (abs(dist - radius) > tolerance) return false
             var angle = Math.toDegrees(atan2((cadPoint.y - center.y).toDouble(), (cadPoint.x - center.x).toDouble())).toFloat()
-            if (angle < 0f) angle += 360f
+            if (angle < 0) angle += 360f
             var s = startAngleDeg % 360f
             var e = endAngleDeg % 360f
-            if (s < 0f) s += 360f
-            if (e < 0f) e += 360f
+            if (s < 0) s += 360f
+            if (e < 0) e += 360f
             return if (s <= e) angle in s..e else (angle >= s || angle <= e)
         }
 
@@ -194,7 +156,7 @@ sealed class CadEntity(
                 1 -> {
                     radius = (newPos - center).getDistance()
                     var deg = Math.toDegrees(atan2((newPos.y - center.y).toDouble(), (newPos.x - center.x).toDouble())).toFloat()
-                    if (deg < 0f) deg += 360f
+                    if (deg < 0) deg += 360f
                     startAngleDeg = deg
                 }
                 2 -> {
@@ -203,7 +165,7 @@ sealed class CadEntity(
                 3 -> {
                     radius = (newPos - center).getDistance()
                     var deg = Math.toDegrees(atan2((newPos.y - center.y).toDouble(), (newPos.x - center.x).toDouble())).toFloat()
-                    if (deg < 0f) deg += 360f
+                    if (deg < 0) deg += 360f
                     endAngleDeg = deg
                 }
             }
@@ -211,107 +173,68 @@ sealed class CadEntity(
     }
 }
 
-data class SegmentMeasureKey(
-    val entityId: String,
-    val segmentIndex: Int
-)
-
 data class ZipEntryRecord(
     val name: String,
-    val rawBytes: ByteArray
-)
+    val rawBytes: ByteArray,
+    val lineSeparator: String
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ZipEntryRecord) return false
+        return name == other.name && rawBytes.contentEquals(other.rawBytes) && lineSeparator == other.lineSeparator
+    }
+    override fun hashCode(): Int {
+        var result = name.hashCode()
+        result = 31 * result + rawBytes.contentHashCode()
+        result = 31 * result + lineSeparator.hashCode()
+        return result
+    }
+}
 
 data class CadDocument(
     val fileName: String,
-    val sourceType: String,
     val originalZipEntries: List<ZipEntryRecord> = emptyList(),
-    val detectedUnitNote: String = "",
+    val rawDxfContent: String = "",
+    val detectedUnits: CadUnit = CadUnit.MM,
     var activeUnits: CadUnit = CadUnit.MM,
     val entities: MutableList<CadEntity> = mutableStateListOf()
 )
 
-fun distancePointToSegment(p: Offset, a: Offset, b: Offset): Float {
-    val dx = b.x - a.x
-    val dy = b.y - a.y
-    val lenSq = dx * dx + dy * dy
-    if (lenSq == 0f) return (p - a).getDistance()
-    val t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq).coerceIn(0f, 1f)
-    val proj = Offset(a.x + t * dx, a.y + t * dy)
-    return (p - proj).getDistance()
-}
-
-// ============================================================================
-// 2. DXF & GERBER ACCUMARK ZIP PARSER
-// ============================================================================
+// ==========================================
+// 2. PARSERS (DXF & GERBER ARCHIVE)
+// ==========================================
 
 object CadParserHelper {
 
-    data class InsUnitsResult(
-        val code: Int?,
-        val unit: CadUnit?,
-        val note: String
-    )
+    fun detectLineSeparator(text: String): String {
+        return when {
+            text.contains("\r\n") -> "\r\n"
+            text.contains("\r") -> "\r"
+            else -> "\n"
+        }
+    }
 
-    fun detectInsUnits(dxfText: String): InsUnitsResult {
-        val lines = dxfText.lineSequence().map { it.trim() }.toList()
-        var inHeader = false
-        var expectingInsUnits = false
-        var sawCode70 = false
-
-        var i = 0
-        while (i < lines.size - 1) {
-            val code = lines[i]
-            val value = lines[i + 1]
-            i += 2
-
-            if (code == "0" && value == "SECTION") {
-                if (i < lines.size - 1 && lines[i] == "2") {
-                    inHeader = (lines[i + 1] == "HEADER")
-                    i += 2
-                }
-                continue
-            }
-            if (code == "0" && value == "ENDSEC") {
-                if (inHeader) break
-                continue
-            }
-            if (inHeader && code == "0" && value == "ENTITIES") {
-                break
-            }
-
-            if (inHeader) {
-                if (code == "9" && value == "\$INSUNITS") {
-                    expectingInsUnits = true
-                    sawCode70 = false
-                    continue
-                }
-                if (expectingInsUnits) {
-                    if (code == "70") {
-                        sawCode70 = true
-                    } else if (sawCode70) {
-                        val rawCode = value.toIntOrNull()
-                        return when (rawCode) {
-                            1 -> InsUnitsResult(1, CadUnit.INCH, "检测到 \$INSUNITS = 1 (英寸)")
-                            4 -> InsUnitsResult(4, CadUnit.MM, "检测到 \$INSUNITS = 4 (毫米)")
-                            5 -> InsUnitsResult(5, CadUnit.CM, "检测到 \$INSUNITS = 5 (厘米)")
-                            0 -> InsUnitsResult(0, null, "检测到 \$INSUNITS = 0 (无单位)")
-                            2 -> InsUnitsResult(2, null, "检测到 \$INSUNITS = 2 (英尺，请确认单位)")
-                            6 -> InsUnitsResult(6, null, "检测到 \$INSUNITS = 6 (米，请确认单位)")
-                            9 -> InsUnitsResult(9, null, "检测到 \$INSUNITS = 9 (密耳，请确认单位)")
-                            else -> InsUnitsResult(rawCode, null, "未知 \$INSUNITS = ${rawCode ?: value}")
-                        }
+    fun parseInsUnits(dxfText: String): CadUnit {
+        val lines = dxfText.lines()
+        for (i in 0 until lines.size - 2) {
+            if (lines[i].trim() == "\$INSUNITS") {
+                if (lines[i + 1].trim() == "70") {
+                    return when (lines[i + 2].trim().toIntOrNull()) {
+                        1 -> CadUnit.INCH
+                        4 -> CadUnit.MM
+                        5 -> CadUnit.CM
+                        else -> CadUnit.MM
                     }
                 }
             }
         }
-        return InsUnitsResult(null, null, "未找到 \$INSUNITS，请手动确认单位")
+        return CadUnit.MM
     }
 
     fun parseDxfEntities(dxfText: String): List<CadEntity> {
         val result = mutableListOf<CadEntity>()
-        val lines = dxfText.lineSequence().map { it.trim() }.toList()
+        val lines = dxfText.lines().map { it.trim() }
         var i = 0
-
         while (i < lines.size - 1) {
             val code = lines[i]
             val value = lines[i + 1]
@@ -331,39 +254,6 @@ object CadParserHelper {
                     i += 2
                 }
                 result.add(CadEntity.Line(Offset(x1, y1), Offset(x2, y2), layer = layer))
-                continue
-            } else if (code == "0" && (value == "LWPOLYLINE" || value == "POLYLINE")) {
-                i += 2
-                val pts = mutableListOf<Offset>()
-                var curX: Float? = null
-                var curY: Float? = null
-                var closed = false
-                var layer = "0"
-                while (i < lines.size - 1 && lines[i] != "0") {
-                    when (lines[i]) {
-                        "8" -> layer = lines[i + 1]
-                        "70" -> {
-                            val flag = lines[i + 1].toIntOrNull() ?: 0
-                            if ((flag and 1) == 1) closed = true
-                        }
-                        "10" -> {
-                            if (curX != null && curY != null) {
-                                pts.add(Offset(curX, curY))
-                            }
-                            curX = lines[i + 1].toFloatOrNull() ?: 0f
-                        }
-                        "20" -> {
-                            curY = lines[i + 1].toFloatOrNull() ?: 0f
-                        }
-                    }
-                    i += 2
-                }
-                if (curX != null && curY != null) {
-                    pts.add(Offset(curX, curY))
-                }
-                if (pts.size >= 2) {
-                    result.add(CadEntity.Polyline(pts, isClosed = closed, layer = layer))
-                }
                 continue
             } else if (code == "0" && value == "ARC") {
                 i += 2
@@ -389,121 +279,34 @@ object CadParserHelper {
         return result
     }
 
-    /**
-     * 解析 Gerber Accumark ZIP 归档包：
-     * 1. 保留所有原始条目（.TMP 裁片数据、成分表、样板属性等）以便无损回写导出。
-     * 2. 兼容包内包含 ASCII DXF/AAMA 文本，或二进制/文本形式的 Gerber .TMP 裁片轮廓提取。
-     */
-    fun parseGerberZipArchive(stream: InputStream): Triple<List<ZipEntryRecord>, List<CadEntity>, String> {
+    fun parseZipArchive(stream: java.io.InputStream): Pair<List<ZipEntryRecord>, String?> {
         val records = mutableListOf<ZipEntryRecord>()
-        val extractedEntities = mutableListOf<CadEntity>()
-        var unitNote = "Gerber CAD 归档包 (默认毫米/可切换单位)"
-
+        var primaryDxfText: String? = null
         val zis = ZipInputStream(stream)
         var entry: ZipEntry? = zis.nextEntry
 
         while (entry != null) {
             if (!entry.isDirectory) {
                 val bytes = zis.readBytes()
-                records.add(ZipEntryRecord(entry.name, bytes))
+                val textSample = String(bytes.take(2048).toByteArray(), Charsets.ISO_8859_1)
+                val lineSep = detectLineSeparator(textSample)
+                val record = ZipEntryRecord(entry.name, bytes, lineSep)
+                records.add(record)
 
-                val lowerName = entry.name.lowercase(Locale.ROOT)
-                val asText = String(bytes, Charsets.ISO_8859_1)
-
-                if (asText.contains("ENTITIES") && (asText.contains("LINE") || asText.contains("LWPOLYLINE") || asText.contains("POLYLINE"))) {
-                    val utf8Text = String(bytes, Charsets.UTF_8)
-                    val ins = detectInsUnits(utf8Text)
-                    if (ins.unit != null) {
-                        unitNote = ins.note
+                val lowerName = entry.name.lowercase()
+                if (lowerName.endsWith(".dxf") || lowerName.endsWith(".tmp") || lowerName.endsWith(".asc") || lowerName.endsWith(".out")) {
+                    if (primaryDxfText == null) {
+                        val fullContent = String(bytes, Charsets.UTF_8)
+                        if (fullContent.contains("HEADER") || fullContent.contains("ENTITIES")) {
+                            primaryDxfText = fullContent
+                        }
                     }
-                    extractedEntities.addAll(parseDxfEntities(utf8Text))
-                } else if (lowerName.endsWith(".tmp") || lowerName.endsWith(".gbr") || lowerName.endsWith(".ger") || lowerName.endsWith(".cut")) {
-                    val pieceEntities = parseGerberTmpEntry(entry.name, bytes)
-                    extractedEntities.addAll(pieceEntities)
                 }
             }
             zis.closeEntry()
             entry = zis.nextEntry
         }
-        return Triple(records, extractedEntities, unitNote)
-    }
-
-    /**
-     * 针对 Gerber AccuMark .TMP 裁片文件（支持文本坐标块及二进制单/双精度浮点坐标轮廓扫描）提取裁片轮廓
-     */
-    private fun parseGerberTmpEntry(entryName: String, bytes: ByteArray): List<CadEntity> {
-        val layerName = entryName.substringAfterLast('/').substringBeforeLast('.')
-        val text = String(bytes, Charsets.ISO_8859_1)
-        val result = mutableListOf<CadEntity>()
-
-        // 1. 尝试文本型坐标行 (如 X...Y...D01/D02 或 成对坐标)
-        val textPts = mutableListOf<Offset>()
-        var scaleDivisor = 1000f
-        text.lineSequence().forEach { rawLine ->
-            val line = rawLine.trim()
-            if (line.contains("%FS")) {
-                if (line.contains("25")) scaleDivisor = 100000f
-                else if (line.contains("24")) scaleDivisor = 10000f
-                else if (line.contains("23")) scaleDivisor = 1000f
-            }
-            if (line.startsWith("X") || line.startsWith("Y")) {
-                val xIdx = line.indexOf('X')
-                val yIdx = line.indexOf('Y')
-                val dIdx = line.indexOf('D')
-                val xVal = if (xIdx != -1) {
-                    val end = listOf(yIdx, dIdx, line.length).filter { it > xIdx }.minOrNull() ?: line.length
-                    line.substring(xIdx + 1, end).trim().toFloatOrNull()?.div(scaleDivisor)
-                } else null
-                val yVal = if (yIdx != -1) {
-                    val end = listOf(dIdx, line.length).filter { it > yIdx }.minOrNull() ?: line.length
-                    line.substring(yIdx + 1, end).trim().toFloatOrNull()?.div(scaleDivisor)
-                } else null
-                val op = if (dIdx != -1) line.substring(dIdx, (dIdx + 3).coerceAtMost(line.length)) else null
-
-                if (xVal != null && yVal != null) {
-                    if ((op == "D02" || op == "D2") && textPts.size >= 2) {
-                        result.add(CadEntity.Polyline(textPts.toMutableList(), isClosed = false, layer = layerName))
-                        textPts.clear()
-                    }
-                    textPts.add(Offset(xVal, yVal))
-                }
-            }
-        }
-        if (textPts.size >= 2) {
-            result.add(CadEntity.Polyline(textPts.toMutableList(), isClosed = false, layer = layerName))
-            return result
-        }
-
-        // 2. 针对二进制 AccuMark .TMP 裁片结构，扫描连续合理的单精度/双精度浮点坐标序列
-        if (bytes.size >= 64) {
-            val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-            val candidatePoints = mutableListOf<Offset>()
-            var pos = 0
-            while (pos <= bytes.size - 8) {
-                val x = buf.getFloat(pos)
-                val y = buf.getFloat(pos + 4)
-                val validCoord = x.isFinite() && y.isFinite() &&
-                    abs(x) in 0.01f..5000f && abs(y) in 0.01f..5000f &&
-                    (abs(x) > 1e-3f && abs(y) > 1e-3f)
-                if (validCoord) {
-                    val prev = candidatePoints.lastOrNull()
-                    if (prev == null || hypot(x - prev.x, y - prev.y) in 0.1f..1500f) {
-                        candidatePoints.add(Offset(x, y))
-                        pos += 8
-                        continue
-                    }
-                }
-                if (candidatePoints.size >= 6) {
-                    result.add(CadEntity.Polyline(candidatePoints.toMutableList(), isClosed = true, layer = layerName))
-                }
-                candidatePoints.clear()
-                pos += 4
-            }
-            if (candidatePoints.size >= 6) {
-                result.add(CadEntity.Polyline(candidatePoints.toMutableList(), isClosed = true, layer = layerName))
-            }
-        }
-        return result
+        return Pair(records, primaryDxfText)
     }
 
     fun calculateThreePointArc(p1: Offset, p2: Offset, p3: Offset): CadEntity.Arc? {
@@ -521,9 +324,9 @@ object CadParserHelper {
         var a1 = Math.toDegrees(atan2((p1.y - cy).toDouble(), (p1.x - cx).toDouble())).toFloat()
         var a2 = Math.toDegrees(atan2((p2.y - cy).toDouble(), (p2.x - cx).toDouble())).toFloat()
         var a3 = Math.toDegrees(atan2((p3.y - cy).toDouble(), (p3.x - cx).toDouble())).toFloat()
-        if (a1 < 0f) a1 += 360f
-        if (a2 < 0f) a2 += 360f
-        if (a3 < 0f) a3 += 360f
+        if (a1 < 0) a1 += 360f
+        if (a2 < 0) a2 += 360f
+        if (a3 < 0) a3 += 360f
 
         val sweep13 = if (a3 >= a1) a3 - a1 else (360f - a1 + a3)
         val sweep12 = if (a2 >= a1) a2 - a1 else (360f - a1 + a2)
@@ -536,16 +339,20 @@ object CadParserHelper {
     }
 }
 
-// ============================================================================
+// ==========================================
 // 3. 1:1 SCALE COLORED PDF EXPORTER
-// ============================================================================
+// ==========================================
 
 object CadPdfExporter {
-    fun exportToPdf(document: CadDocument, outputStream: OutputStream) {
+    fun exportToPdf(
+        context: Context,
+        document: CadDocument,
+        outputStream: OutputStream
+    ) {
         val pdfDocument = PdfDocument()
         val entities = document.entities
         if (entities.isEmpty()) {
-            val pageInfo = PdfDocument.PageInfo.Builder(200, 200, 1).create()
+            val pageInfo = PdfDocument.PageInfo.Builder(100, 100, 1).create()
             val page = pdfDocument.startPage(pageInfo)
             pdfDocument.finishPage(page)
             pdfDocument.writeTo(outputStream)
@@ -573,8 +380,8 @@ object CadPdfExporter {
         maxX += paddingCadUnits
         maxY += paddingCadUnits
 
-        val widthCad = (maxX - minX).coerceAtLeast(1f)
-        val heightCad = (maxY - minY).coerceAtLeast(1f)
+        val widthCad = maxX - minX
+        val heightCad = maxY - minY
 
         val ptPerUnit = document.activeUnits.ptPerUnit
         val pageWidthPt = (widthCad * ptPerUnit).roundToInt().coerceAtLeast(72)
@@ -587,7 +394,7 @@ object CadPdfExporter {
         val paint = AndroidPaint().apply {
             isAntiAlias = true
             style = AndroidPaint.Style.STROKE
-            strokeWidth = 1.2f
+            strokeWidth = 1.0f
         }
 
         for (e in entities) {
@@ -599,18 +406,6 @@ object CadPdfExporter {
                     val x2 = (e.end.x - minX) * ptPerUnit
                     val y2 = pageHeightPt - ((e.end.y - minY) * ptPerUnit)
                     canvas.drawLine(x1, y1, x2, y2, paint)
-                }
-                is CadEntity.Polyline -> {
-                    if (e.points.size >= 2) {
-                        val path = android.graphics.Path()
-                        e.points.forEachIndexed { idx, pt ->
-                            val px = (pt.x - minX) * ptPerUnit
-                            val py = pageHeightPt - ((pt.y - minY) * ptPerUnit)
-                            if (idx == 0) path.moveTo(px, py) else path.lineTo(px, py)
-                        }
-                        if (e.isClosed) path.close()
-                        canvas.drawPath(path, paint)
-                    }
                 }
                 is CadEntity.Arc -> {
                     val cx = (e.center.x - minX) * ptPerUnit
@@ -634,9 +429,9 @@ object CadPdfExporter {
     }
 }
 
-// ============================================================================
+// ==========================================
 // 4. MAIN ACTIVITY & COMPOSE CAD WORKSPACE
-// ============================================================================
+// ==========================================
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -655,21 +450,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-fun queryDisplayName(context: Context, uri: Uri): String {
-    var result: String? = null
-    if (uri.scheme == "content") {
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (index >= 0) {
-                    result = cursor.getString(index)
-                }
-            }
-        }
-    }
-    return result ?: uri.lastPathSegment?.substringAfterLast('/') ?: "pattern.dxf"
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CadScreen() {
@@ -677,8 +457,8 @@ fun CadScreen() {
     val coroutineScope = rememberCoroutineScope()
 
     var activeDoc by remember { mutableStateOf<CadDocument?>(null) }
-    var activeUnitState by remember { mutableStateOf(CadUnit.MM) }
     var showUnitDialog by remember { mutableStateOf(false) }
+    var pendingDetectedUnits by remember { mutableStateOf(CadUnit.MM) }
 
     var toolMode by remember { mutableStateOf(ToolMode.PAN_ZOOM) }
     var selectedColorPreset by remember { mutableStateOf(Color(0xFF22C55E)) }
@@ -686,65 +466,49 @@ fun CadScreen() {
     var selectedEntity by remember { mutableStateOf<CadEntity?>(null) }
     var activeControlPointIndex by remember { mutableStateOf(-1) }
 
-    // 线段测长状态：点击第一次显示，再次点击同一段才关闭，点击其他段保留原显示
-    val measuredSegments = remember { mutableStateListOf<SegmentMeasureKey>() }
-
-    // 两点测距状态
     var measurePt1 by remember { mutableStateOf<Offset?>(null) }
     var measurePt2 by remember { mutableStateOf<Offset?>(null) }
 
-    // 三点画弧状态（严格 3 点循环，第 4 点重新起算，不会产生多余连线）
-    val arcDraftPoints = remember { mutableStateListOf<Offset>() }
+    var arcPt1 by remember { mutableStateOf<Offset?>(null) }
+    var arcPt2 by remember { mutableStateOf<Offset?>(null) }
 
-    // 画布缩放与平移
-    var scale by remember { mutableStateOf(1.5f) }
-    var offset by remember { mutableStateOf(Offset(80f, 120f)) }
+    var scale by remember { mutableStateOf(1.0f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
 
-    // 打开 DXF / Gerber ZIP 文件
     val openCadLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         uri?.let {
             coroutineScope.launch(Dispatchers.IO) {
-                val filename = queryDisplayName(context, uri)
-                val lower = filename.lowercase(Locale.ROOT)
+                val filename = uri.lastPathSegment?.substringAfterLast('/') ?: "imported_pattern.dxf"
+                val lower = filename.lowercase()
+                var rawDxf = ""
                 var zipEntries = emptyList<ZipEntryRecord>()
-                var entities = emptyList<CadEntity>()
-                var unitNote = ""
-                var detectedUnit = CadUnit.MM
-                val sourceType = if (lower.endsWith(".zip")) "Gerber ZIP" else "DXF"
 
                 context.contentResolver.openInputStream(uri)?.use { stream ->
                     if (lower.endsWith(".zip")) {
-                        val parsed = CadParserHelper.parseGerberZipArchive(stream)
+                        val parsed = CadParserHelper.parseZipArchive(stream)
                         zipEntries = parsed.first
-                        entities = parsed.second
-                        unitNote = parsed.third
+                        rawDxf = parsed.second ?: ""
                     } else {
-                        val rawDxf = stream.bufferedReader().use { it.readText() }
-                        val insResult = CadParserHelper.detectInsUnits(rawDxf)
-                        unitNote = insResult.note
-                        detectedUnit = insResult.unit ?: activeUnitState
-                        entities = CadParserHelper.parseDxfEntities(rawDxf)
+                        rawDxf = stream.bufferedReader().use { it.readText() }
                     }
                 }
+
+                val detected = CadParserHelper.parseInsUnits(rawDxf)
+                val entities = CadParserHelper.parseDxfEntities(rawDxf)
 
                 withContext(Dispatchers.Main) {
                     val doc = CadDocument(
                         fileName = filename,
-                        sourceType = sourceType,
                         originalZipEntries = zipEntries,
-                        detectedUnitNote = unitNote,
-                        activeUnits = detectedUnit
+                        rawDxfContent = rawDxf,
+                        detectedUnits = detected,
+                        activeUnits = detected
                     )
                     doc.entities.addAll(entities)
                     activeDoc = doc
-                    activeUnitState = detectedUnit
-                    selectedEntity = null
-                    measuredSegments.clear()
-                    measurePt1 = null
-                    measurePt2 = null
-                    arcDraftPoints.clear()
+                    pendingDetectedUnits = detected
                     showUnitDialog = true
 
                     if (entities.isNotEmpty()) {
@@ -755,36 +519,31 @@ fun CadScreen() {
                             minX = min(minX, bb.left); minY = min(minY, bb.top)
                             maxX = max(maxX, bb.right); maxY = max(maxY, bb.bottom)
                         }
-                        offset = Offset(-minX + 60f, -minY + 80f)
+                        offset = Offset(-minX + 50f, -minY + 50f)
                         scale = 1.5f
-                    } else {
-                        Toast.makeText(context, "已打开文件，但未提取到可绘制图元", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
         }
     }
 
-    // 导出 1:1 彩色 PDF（默认沿用原文件名）
     val exportPdfLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/pdf")
     ) { uri: Uri? ->
         uri?.let {
             activeDoc?.let { doc ->
-                doc.activeUnits = activeUnitState
                 coroutineScope.launch(Dispatchers.IO) {
                     context.contentResolver.openOutputStream(uri)?.use { os ->
-                        CadPdfExporter.exportToPdf(doc, os)
+                        CadPdfExporter.exportToPdf(context, doc, os)
                     }
                     withContext(Dispatchers.Main) {
-                        Toast.makeText(context, "1:1 PDF 导出完成", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "1:1 PDF Export Completed", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
         }
     }
 
-    // 回写导出 Gerber ZIP（不覆盖原文件）
     val saveZipLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/zip")
     ) { uri: Uri? ->
@@ -801,7 +560,7 @@ fun CadScreen() {
                         }
                     }
                     withContext(Dispatchers.Main) {
-                        Toast.makeText(context, "Gerber ZIP 已安全另存", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "Preserved Archive Exported Safely", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -814,41 +573,38 @@ fun CadScreen() {
                 title = {
                     Column {
                         Text(
-                            text = activeDoc?.fileName ?: "DXF / Gerber CAD 看图器",
+                            text = activeDoc?.fileName ?: "Apparel DXF/CAD Studio",
                             fontSize = 15.sp,
                             maxLines = 1
                         )
                         Text(
-                            text = "单位: ${activeUnitState.shortName} | 比例 1:1",
+                            text = "Unit: ${activeDoc?.activeUnits?.name ?: "None"} | Scale 1:1",
                             fontSize = 11.sp,
                             color = Color.LightGray
                         )
                     }
                 },
                 actions = {
-                    TextButton(onClick = { showUnitDialog = true }) {
-                        Text(activeUnitState.shortName.uppercase(Locale.ROOT), color = Color(0xFF38BDF8))
-                    }
                     IconButton(onClick = { openCadLauncher.launch(arrayOf("*/*")) }) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = "打开 DXF/ZIP")
+                        Icon(Icons.Default.Add, contentDescription = "Open DXF/ZIP")
                     }
                     IconButton(
                         onClick = {
                             val baseName = activeDoc?.fileName?.substringBeforeLast('.') ?: "pattern"
-                            exportPdfLauncher.launch("$baseName.pdf")
+                            exportPdfLauncher.launch("${baseName}_1to1_export.pdf")
                         },
                         enabled = activeDoc != null
                     ) {
-                        Icon(Icons.Default.PictureAsPdf, contentDescription = "导出 1:1 PDF")
+                        Icon(Icons.Default.Share, contentDescription = "Export PDF")
                     }
                     IconButton(
                         onClick = {
-                            val baseName = activeDoc?.fileName?.substringBeforeLast('.') ?: "gerber_copy"
-                            saveZipLauncher.launch("${baseName}_export.zip")
+                            val baseName = activeDoc?.fileName?.substringBeforeLast('.') ?: "garment"
+                            saveZipLauncher.launch("${baseName}_roundtrip.zip")
                         },
                         enabled = activeDoc != null && activeDoc!!.originalZipEntries.isNotEmpty()
                     ) {
-                        Icon(Icons.Default.Archive, contentDescription = "另存 ZIP")
+                        Icon(Icons.Default.Done, contentDescription = "Roundtrip ZIP")
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -865,11 +621,11 @@ fun CadScreen() {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text("线条颜色:", fontSize = 12.sp, color = Color.Gray)
+                    Text("Layer Color:", fontSize = 12.sp, color = Color.Gray)
                     listOf(
-                        Color(0xFFEF4444) to "红",
-                        Color(0xFFFACC15) to "黄",
-                        Color(0xFF22C55E) to "绿"
+                        Color(0xFFEF4444) to "Red",
+                        Color(0xFFFACC15) to "Yellow",
+                        Color(0xFF22C55E) to "Green"
                     ).forEach { (color, name) ->
                         Button(
                             onClick = {
@@ -879,7 +635,7 @@ fun CadScreen() {
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = if (selectedColorPreset == color) color else color.copy(alpha = 0.35f)
                             ),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                             modifier = Modifier.height(28.dp)
                         ) {
                             Text(name, fontSize = 11.sp, color = Color.Black)
@@ -894,22 +650,44 @@ fun CadScreen() {
                         .padding(8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    ToolMode.values().forEach { modeItem ->
-                        FilterChip(
-                            selected = toolMode == modeItem,
-                            onClick = {
-                                toolMode = modeItem
-                                if (modeItem != ToolMode.MEASURE_2P) {
-                                    measurePt1 = null
-                                    measurePt2 = null
-                                }
-                                if (modeItem != ToolMode.DRAW_ARC_3P) {
-                                    arcDraftPoints.clear()
-                                }
-                            },
-                            label = { Text(modeItem.title, fontSize = 12.sp) }
-                        )
-                    }
+                    FilterChip(
+                        selected = toolMode == ToolMode.PAN_ZOOM,
+                        onClick = { toolMode = ToolMode.PAN_ZOOM },
+                        label = { Text("Pan & Zoom") },
+                        leadingIcon = { Icon(Icons.Default.Search, null, modifier = Modifier.size(16.dp)) }
+                    )
+                    FilterChip(
+                        selected = toolMode == ToolMode.SELECT,
+                        onClick = { toolMode = ToolMode.SELECT },
+                        label = { Text("Select") },
+                        leadingIcon = { Icon(Icons.Default.Check, null, modifier = Modifier.size(16.dp)) }
+                    )
+                    FilterChip(
+                        selected = toolMode == ToolMode.EDIT_POINTS,
+                        onClick = { toolMode = ToolMode.EDIT_POINTS },
+                        label = { Text("Control Points") },
+                        leadingIcon = { Icon(Icons.Default.Edit, null, modifier = Modifier.size(16.dp)) }
+                    )
+                    FilterChip(
+                        selected = toolMode == ToolMode.MEASURE,
+                        onClick = {
+                            toolMode = ToolMode.MEASURE
+                            measurePt1 = null
+                            measurePt2 = null
+                        },
+                        label = { Text("Measure") },
+                        leadingIcon = { Icon(Icons.Default.Info, null, modifier = Modifier.size(16.dp)) }
+                    )
+                    FilterChip(
+                        selected = toolMode == ToolMode.DRAW_ARC_3P,
+                        onClick = {
+                            toolMode = ToolMode.DRAW_ARC_3P
+                            arcPt1 = null
+                            arcPt2 = null
+                        },
+                        label = { Text("3-Pt Arc") },
+                        leadingIcon = { Icon(Icons.Default.Create, null, modifier = Modifier.size(16.dp)) }
+                    )
                 }
             }
         }
@@ -932,99 +710,51 @@ fun CadScreen() {
                     .fillMaxSize()
                     .transformable(state = transformableState)
                     .pointerInput(toolMode, activeDoc, scale, offset) {
-                        detectTapGestures { screenTouch ->
-                            val cadTouch = (screenTouch - offset) / scale
-                            val doc = activeDoc ?: return@detectTapGestures
-                            val hitTol = 14f / scale
-
-                            when (toolMode) {
-                                ToolMode.SELECT -> {
-                                    selectedEntity = doc.entities.findLast { it.hitTest(cadTouch, hitTol) }
-                                    activeControlPointIndex = -1
-                                }
-                                ToolMode.MEASURE_SEGMENT -> {
-                                    var hitKey: SegmentMeasureKey? = null
-                                    for (ent in doc.entities.asReversed()) {
-                                        when (ent) {
-                                            is CadEntity.Line -> {
-                                                if (distancePointToSegment(cadTouch, ent.start, ent.end) <= hitTol) {
-                                                    hitKey = SegmentMeasureKey(ent.id, 0)
-                                                }
-                                            }
-                                            is CadEntity.Polyline -> {
-                                                val count = if (ent.isClosed) ent.points.size else ent.points.size - 1
-                                                for (s in 0 until count) {
-                                                    val a = ent.points[s]
-                                                    val b = ent.points[(s + 1) % ent.points.size]
-                                                    if (distancePointToSegment(cadTouch, a, b) <= hitTol) {
-                                                        hitKey = SegmentMeasureKey(ent.id, s)
-                                                        break
-                                                    }
-                                                }
-                                            }
-                                            else -> {}
-                                        }
-                                        if (hitKey != null) break
-                                    }
-                                    if (hitKey != null) {
-                                        if (measuredSegments.contains(hitKey)) {
-                                            measuredSegments.remove(hitKey)
-                                        } else {
-                                            measuredSegments.add(hitKey)
-                                        }
-                                    }
-                                }
-                                ToolMode.MEASURE_2P -> {
-                                    if (measurePt1 == null) {
-                                        measurePt1 = cadTouch
-                                    } else if (measurePt2 == null) {
-                                        measurePt2 = cadTouch
-                                    } else {
-                                        measurePt1 = cadTouch
-                                        measurePt2 = null
-                                    }
-                                }
-                                ToolMode.DRAW_ARC_3P -> {
-                                    if (arcDraftPoints.size >= 3) {
-                                        arcDraftPoints.clear()
-                                    }
-                                    arcDraftPoints.add(cadTouch)
-                                    if (arcDraftPoints.size == 3) {
-                                        val createdArc = CadParserHelper.calculateThreePointArc(
-                                            arcDraftPoints[0],
-                                            arcDraftPoints[1],
-                                            arcDraftPoints[2]
-                                        )
-                                        if (createdArc != null) {
-                                            createdArc.color = selectedColorPreset
-                                            doc.entities.add(createdArc)
-                                        }
-                                        arcDraftPoints.clear()
-                                    }
-                                }
-                                else -> {}
-                            }
-                        }
-                    }
-                    .pointerInput(toolMode, activeDoc, scale, offset) {
                         detectDragGestures(
                             onDragStart = { screenTouch ->
                                 val cadTouch = (screenTouch - offset) / scale
-                                if (toolMode == ToolMode.EDIT_POINTS) {
-                                    val ent = selectedEntity ?: activeDoc?.entities?.findLast { it.hitTest(cadTouch, 14f / scale) }?.also {
-                                        selectedEntity = it
+                                when (toolMode) {
+                                    ToolMode.PAN_ZOOM -> { }
+                                    ToolMode.SELECT -> {
+                                        selectedEntity = activeDoc?.entities?.findLast {
+                                            it.hitTest(cadTouch, 12f / scale)
+                                        }
+                                        activeControlPointIndex = -1
                                     }
-                                    ent?.let { target ->
-                                        val pts = target.getControlPoints()
-                                        activeControlPointIndex = pts.indexOfFirst { (it - cadTouch).getDistance() <= (18f / scale) }
+                                    ToolMode.EDIT_POINTS -> {
+                                        selectedEntity?.let { ent ->
+                                            val pts = ent.getControlPoints()
+                                            val hitIdx = pts.indexOfFirst { (it - cadTouch).getDistance() <= (16f / scale) }
+                                            activeControlPointIndex = hitIdx
+                                        }
+                                    }
+                                    ToolMode.MEASURE -> {
+                                        if (measurePt1 == null) {
+                                            measurePt1 = cadTouch
+                                        } else if (measurePt2 == null) {
+                                            measurePt2 = cadTouch
+                                        } else {
+                                            measurePt1 = cadTouch
+                                            measurePt2 = null
+                                        }
+                                    }
+                                    ToolMode.DRAW_ARC_3P -> {
+                                        if (arcPt1 == null) {
+                                            arcPt1 = cadTouch
+                                        } else if (arcPt2 == null) {
+                                            arcPt2 = cadTouch
+                                        } else {
+                                            val p3 = cadTouch
+                                            val createdArc = CadParserHelper.calculateThreePointArc(arcPt1!!, arcPt2!!, p3)
+                                            if (createdArc != null) {
+                                                createdArc.color = selectedColorPreset
+                                                activeDoc?.entities?.add(createdArc)
+                                            }
+                                            arcPt1 = null
+                                            arcPt2 = null
+                                        }
                                     }
                                 }
-                            },
-                            onDragEnd = {
-                                activeControlPointIndex = -1
-                            },
-                            onDragCancel = {
-                                activeControlPointIndex = -1
                             },
                             onDrag = { change, dragAmount ->
                                 change.consume()
@@ -1035,12 +765,10 @@ fun CadScreen() {
                                     ToolMode.EDIT_POINTS -> {
                                         if (activeControlPointIndex != -1 && selectedEntity != null) {
                                             val cadDelta = dragAmount / scale
-                                            val pts = selectedEntity!!.getControlPoints()
-                                            if (activeControlPointIndex in pts.indices) {
-                                                selectedEntity!!.updateControlPoint(
-                                                    activeControlPointIndex,
-                                                    pts[activeControlPointIndex] + cadDelta
-                                                )
+                                            val currentPts = selectedEntity!!.getControlPoints()
+                                            if (activeControlPointIndex < currentPts.size) {
+                                                val newPos = currentPts[activeControlPointIndex] + cadDelta
+                                                selectedEntity!!.updateControlPoint(activeControlPointIndex, newPos)
                                             }
                                         }
                                     }
@@ -1056,10 +784,9 @@ fun CadScreen() {
 
                 drawCadGrid(scale, size.width, size.height, offset)
 
-                // 1. 绘制所有 CAD 图元
                 activeDoc?.entities?.forEach { entity ->
                     val isSelected = (entity == selectedEntity)
-                    val strokeW = if (isSelected) 3.2f / scale else 1.8f / scale
+                    val strokeW = if (isSelected) 3.5f / scale else 1.8f / scale
                     val drawColor = if (isSelected) Color(0xFF38BDF8) else entity.color
 
                     when (entity) {
@@ -1070,22 +797,6 @@ fun CadScreen() {
                                 end = entity.end,
                                 strokeWidth = strokeW
                             )
-                        }
-                        is CadEntity.Polyline -> {
-                            if (entity.points.size >= 2) {
-                                val path = Path().apply {
-                                    moveTo(entity.points[0].x, entity.points[0].y)
-                                    for (idx in 1 until entity.points.size) {
-                                        lineTo(entity.points[idx].x, entity.points[idx].y)
-                                    }
-                                    if (entity.isClosed) close()
-                                }
-                                drawPath(
-                                    path = path,
-                                    color = drawColor,
-                                    style = Stroke(width = strokeW)
-                                )
-                            }
                         }
                         is CadEntity.Arc -> {
                             val sweep = if (entity.endAngleDeg >= entity.startAngleDeg) {
@@ -1106,43 +817,13 @@ fun CadScreen() {
                     }
                 }
 
-                // 2. 绘制持久化的多段线测长标注
-                activeDoc?.let { doc ->
-                    for (key in measuredSegments) {
-                        val ent = doc.entities.find { it.id == key.entityId } ?: continue
-                        val pair: Pair<Offset, Offset>? = when (ent) {
-                            is CadEntity.Line -> Pair(ent.start, ent.end)
-                            is CadEntity.Polyline -> {
-                                val a = ent.points.getOrNull(key.segmentIndex)
-                                val nextIdx = (key.segmentIndex + 1).let { if (ent.isClosed) it % ent.points.size else it }
-                                val b = ent.points.getOrNull(nextIdx)
-                                if (a != null && b != null) Pair(a, b) else null
-                            }
-                            else -> null
-                        }
-                        if (pair != null) {
-                            val (pA, pB) = pair
-                            drawLine(
-                                color = Color(0xFF38BDF8),
-                                start = pA,
-                                end = pB,
-                                strokeWidth = 3.5f / scale
-                            )
-                            val dist = (pB - pA).getDistance()
-                            val label = String.format(Locale.US, "%.2f %s", dist, activeUnitState.shortName)
-                            val mid = (pA + pB) / 2f
-                            drawCadLabel(mid, label, scale)
-                        }
-                    }
-                }
-
-                // 3. 绘制选中图元的控制点
                 if ((toolMode == ToolMode.EDIT_POINTS || toolMode == ToolMode.SELECT) && selectedEntity != null) {
-                    selectedEntity!!.getControlPoints().forEachIndexed { idx, pt ->
-                        val active = (idx == activeControlPointIndex)
+                    val controlPoints = selectedEntity!!.getControlPoints()
+                    controlPoints.forEachIndexed { idx, pt ->
+                        val isHandleActive = (idx == activeControlPointIndex)
                         drawCircle(
-                            color = if (active) Color.White else Color(0xFF38BDF8),
-                            radius = (if (active) 7f else 5f) / scale,
+                            color = if (isHandleActive) Color.White else Color(0xFF38BDF8),
+                            radius = (if (isHandleActive) 7f else 5f) / scale,
                             center = pt
                         )
                         drawCircle(
@@ -1154,25 +835,13 @@ fun CadScreen() {
                     }
                 }
 
-                // 4. 绘制三点画弧临时控制点（最多 2 个草稿点，第 3 点即成弧并清空）
-                arcDraftPoints.forEachIndexed { idx, pt ->
-                    drawCircle(
-                        color = if (idx == 0) Color.Red else Color.Yellow,
-                        radius = 6f / scale,
-                        center = pt
-                    )
+                arcPt1?.let { p1 ->
+                    drawCircle(Color.Red, radius = 6f / scale, center = p1)
                 }
-                if (arcDraftPoints.size == 2) {
-                    drawLine(
-                        color = Color.Yellow.copy(alpha = 0.6f),
-                        start = arcDraftPoints[0],
-                        end = arcDraftPoints[1],
-                        strokeWidth = 1.5f / scale,
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f / scale, 8f / scale))
-                    )
+                arcPt2?.let { p2 ->
+                    drawCircle(Color.Yellow, radius = 6f / scale, center = p2)
                 }
 
-                // 5. 绘制两点自由测距
                 measurePt1?.let { p1 ->
                     drawCircle(Color(0xFF38BDF8), radius = 6f / scale, center = p1)
                     measurePt2?.let { p2 ->
@@ -1184,16 +853,27 @@ fun CadScreen() {
                             strokeWidth = 2f / scale,
                             pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f / scale, 10f / scale))
                         )
-                        val dist = (p2 - p1).getDistance()
-                        val dimText = String.format(Locale.US, "%.2f %s", dist, activeUnitState.shortName)
-                        drawCadLabel((p1 + p2) / 2f, dimText, scale)
+
+                        val distInUnits = (p2 - p1).getDistance()
+                        val unitLabel = activeDoc?.activeUnits?.name?.lowercase() ?: "units"
+                        val dimText = String.format("%.2f %s", distInUnits, unitLabel)
+
+                        val mid = (p1 + p2) / 2f
+                        drawContext.canvas.nativeCanvas.apply {
+                            val textPaint = AndroidPaint().apply {
+                                color = android.graphics.Color.WHITE
+                                textSize = 32f / scale
+                                isAntiAlias = true
+                                setShadowLayer(4f / scale, 0f, 0f, android.graphics.Color.BLACK)
+                            }
+                            drawText(dimText, mid.x + (10f / scale), mid.y - (10f / scale), textPaint)
+                        }
                     }
                 }
 
                 drawContext.canvas.restore()
             }
 
-            // 左上角状态提示卡片
             Surface(
                 modifier = Modifier
                     .align(Alignment.TopStart)
@@ -1202,14 +882,13 @@ fun CadScreen() {
                 color = Color.Black.copy(alpha = 0.75f)
             ) {
                 Column(modifier = Modifier.padding(8.dp)) {
-                    Text("当前模式: ${toolMode.title}", fontSize = 11.sp, color = Color.White)
+                    Text("Tool: ${toolMode.name}", fontSize = 11.sp, color = Color.White)
                     Text(
                         text = when (toolMode) {
-                            ToolMode.MEASURE_SEGMENT -> "点选线段显示长度，再次点选同一段取消"
-                            ToolMode.DRAW_ARC_3P -> "依次点击 3 个点生成圆弧 (${arcDraftPoints.size}/3)"
-                            ToolMode.MEASURE_2P -> if (measurePt1 == null) "点击起点" else if (measurePt2 == null) "点击终点" else "点击重置"
-                            ToolMode.EDIT_POINTS -> if (selectedEntity == null) "请先点选图元再拖动节点" else "拖动蓝色控制点局部修改"
-                            else -> "缩放: ${String.format(Locale.US, "%.1f", scale)}x"
+                            ToolMode.DRAW_ARC_3P -> if (arcPt1 == null) "Click Point 1" else if (arcPt2 == null) "Click Point 2" else "Click Point 3"
+                            ToolMode.MEASURE -> if (measurePt1 == null) "Click Start" else if (measurePt2 == null) "Click End" else "Done"
+                            ToolMode.EDIT_POINTS -> if (selectedEntity == null) "Select Entity First" else "Drag highlighted node"
+                            else -> "Zoom: ${String.format("%.1f", scale)}x"
                         },
                         fontSize = 11.sp,
                         color = Color(0xFF38BDF8)
@@ -1219,19 +898,13 @@ fun CadScreen() {
         }
     }
 
-    // 单位识别与手动切换弹窗
-    if (showUnitDialog) {
+    if (showUnitDialog && activeDoc != null) {
         AlertDialog(
             onDismissRequest = { showUnitDialog = false },
-            title = { Text("图纸单位设置") },
+            title = { Text("Drawing Units Detected") },
             text = {
                 Column {
-                    val note = activeDoc?.detectedUnitNote ?: ""
-                    if (note.isNotEmpty()) {
-                        Text(note, fontSize = 13.sp, color = Color(0xFF38BDF8))
-                        Spacer(Modifier.height(8.dp))
-                    }
-                    Text("请选择当前图纸的 1:1 物理单位：", fontSize = 14.sp)
+                    Text("Header \$INSUNITS: ${pendingDetectedUnits.label}\nSelect target units for 1:1 scaling:")
                     Spacer(Modifier.height(8.dp))
                     CadUnit.values().forEach { u ->
                         Row(
@@ -1239,11 +912,8 @@ fun CadScreen() {
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             RadioButton(
-                                selected = (activeUnitState == u),
-                                onClick = {
-                                    activeUnitState = u
-                                    activeDoc?.activeUnits = u
-                                }
+                                selected = (activeDoc!!.activeUnits == u),
+                                onClick = { activeDoc!!.activeUnits = u }
                             )
                             Text(u.label, fontSize = 14.sp)
                         }
@@ -1252,29 +922,16 @@ fun CadScreen() {
             },
             confirmButton = {
                 TextButton(onClick = { showUnitDialog = false }) {
-                    Text("确定")
+                    Text("Apply")
                 }
             }
         )
     }
 }
 
-// ============================================================================
-// 5. CANVAS GRID & TEXT HELPERS
-// ============================================================================
-
-fun DrawScope.drawCadLabel(pos: Offset, text: String, scale: Float) {
-    drawContext.canvas.nativeCanvas.apply {
-        val textPaint = AndroidPaint().apply {
-            color = android.graphics.Color.WHITE
-            textSize = 30f / scale
-            isAntiAlias = true
-            isFakeBoldText = true
-            setShadowLayer(4f / scale, 0f, 0f, android.graphics.Color.BLACK)
-        }
-        drawText(text, pos.x + (8f / scale), pos.y - (8f / scale), textPaint)
-    }
-}
+// ==========================================
+// 5. DRAW SCOPE UTILITIES
+// ==========================================
 
 fun DrawScope.drawCadGrid(scale: Float, screenW: Float, screenH: Float, pan: Offset) {
     val step = when {
