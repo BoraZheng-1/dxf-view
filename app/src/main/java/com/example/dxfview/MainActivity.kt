@@ -128,7 +128,10 @@ data class ZipSourceEntry(
 
 data class ZipArchiveSession(
     val entries: List<ZipSourceEntry>,
-    val parsedEntryCount: Int
+    val parsedEntryCount: Int,
+    val isProprietaryGerber: Boolean = false,
+    val extractedSizes: List<String> = emptyList(),
+    val diagnosticNote: String = ""
 )
 
 sealed class DxfEntity {
@@ -159,6 +162,7 @@ sealed class DxfEntity {
         override val colorArgb: Int? = null,
         override val dxfColorIndex: Int? = null,
         val controlPoints: List<Pt2D> = emptyList(),
+        val arcControlFlags: List<Boolean> = emptyList(),
         val isSmoothArc: Boolean = false,
         val shadowControlPoints: List<Pt2D> = emptyList(),
         val shadowPoints: List<Pt2D> = emptyList(),
@@ -217,7 +221,6 @@ enum class CanvasTool {
     SELECT,
     MEASURE,
     DRAW_LINE,
-    DRAW_ARC,
     EDIT_SHAPE
 }
 
@@ -378,98 +381,102 @@ private fun sampleThreePointArc(
     return out
 }
 
-private fun buildMultiPointArcPolyline(
+private fun sampleCircularArcBetween(
+    pStart: Pt2D,
+    pArcHandle: Pt2D,
+    pEnd: Pt2D,
+    includeFirst: Boolean,
+    steps: Int = 18
+): List<Pt2D> {
+    val chordLen = hypot((pEnd.x - pStart.x).toDouble(), (pEnd.y - pStart.y).toDouble())
+    if (chordLen < 1e-6) {
+        return if (includeFirst) listOf(pStart, pEnd) else listOf(pEnd)
+    }
+    val midChord = Pt2D((pStart.x + pEnd.x) * 0.5f, (pStart.y + pEnd.y) * 0.5f)
+    val vx = (pEnd.x - pStart.x).toDouble() / chordLen
+    val vy = (pEnd.y - pStart.y).toDouble() / chordLen
+    val nx = -vy
+    val ny = vx
+
+    val hx = (pArcHandle.x - midChord.x).toDouble()
+    val hy = (pArcHandle.y - midChord.y).toDouble()
+    val signedOffset = hx * nx + hy * ny
+    val alongChord = hx * vx + hy * vy
+
+    if (abs(signedOffset) < 1e-5 && abs(alongChord) < 1e-5) {
+        val out = ArrayList<Pt2D>()
+        if (includeFirst) out.add(pStart)
+        out.add(pEnd)
+        return out
+    }
+
+    val pPassing = Pt2D(
+        x = (midChord.x + nx * signedOffset + vx * alongChord * 0.25).toFloat(),
+        y = (midChord.y + ny * signedOffset + vy * alongChord * 0.25).toFloat()
+    )
+    return sampleThreePointArc(pStart, pPassing, pEnd, includeFirst = includeFirst, steps = steps)
+}
+
+private fun buildHybridControlPolyline(
     id: Int,
     layer: String,
-    pts: List<Pt2D>,
+    ctrlPts: List<Pt2D>,
+    arcFlags: List<Boolean>,
     colorArgb: Int?,
     dxfColorIndex: Int?,
+    closed: Boolean = false,
     sourceZipEntry: String? = null
 ): DxfEntity.PolylineEntity? {
-    if (pts.size < 3) return null
+    if (ctrlPts.size < 2) return null
+    val flags = List(ctrlPts.size) { idx -> arcFlags.getOrElse(idx) { false } }
+    val hasAnyArc = flags.any { it }
+
+    if (!hasAnyArc) {
+        return DxfEntity.PolylineEntity(
+            id = id,
+            layer = layer,
+            points = ctrlPts.toList(),
+            closed = closed,
+            isInternal = false,
+            colorArgb = colorArgb,
+            dxfColorIndex = dxfColorIndex,
+            controlPoints = ctrlPts.toList(),
+            arcControlFlags = flags,
+            isSmoothArc = false,
+            sourceZipEntry = sourceZipEntry
+        )
+    }
+
     val sampled = ArrayList<Pt2D>()
-
-    sampled.addAll(sampleThreePointArc(pts[0], pts[1], pts[2], includeFirst = true, steps = 18))
-
-    for (k in 3 until pts.size) {
-        val prevEnd = sampled.last()
-        val prevBefore = if (sampled.size >= 2) sampled[sampled.size - 2] else pts[k - 1]
-        val target = pts[k]
-
-        val tx = (prevEnd.x - prevBefore.x).toDouble()
-        val ty = (prevEnd.y - prevBefore.y).toDouble()
-        val tLen = hypot(tx, ty)
-
-        if (tLen < 1e-6) {
-            val mid = Pt2D((prevEnd.x + target.x) * 0.5f, (prevEnd.y + target.y) * 0.5f)
-            sampled.addAll(sampleThreePointArc(prevEnd, mid, target, includeFirst = false, steps = 16))
+    fun appendPts(chunk: List<Pt2D>) {
+        if (chunk.isEmpty()) return
+        if (sampled.isEmpty()) {
+            sampled.addAll(chunk)
         } else {
-            val ux = tx / tLen
-            val uy = ty / tLen
-            val dx = (target.x - prevEnd.x).toDouble()
-            val dy = (target.y - prevEnd.y).toDouble()
-            val chordLen = hypot(dx, dy)
-            if (chordLen < 1e-6) continue
-
-            val dot = ux * dx + uy * dy
-            val cross = ux * dy - uy * dx
-
-            if (abs(cross) < 1e-5 || dot <= 0.0) {
-                val mid = Pt2D(
-                    x = (prevEnd.x + target.x) * 0.5f + (-uy * chordLen * 0.18).toFloat(),
-                    y = (prevEnd.y + target.y) * 0.5f + (ux * chordLen * 0.18).toFloat()
-                )
-                sampled.addAll(sampleThreePointArc(prevEnd, mid, target, includeFirst = false, steps = 16))
+            val startIdx = if (hypot(chunk.first().x - sampled.last().x, chunk.first().y - sampled.last().y) < 1e-4f) {
+                1
             } else {
-                val nx = -uy
-                val ny = ux
-                val denom = 2.0 * (nx * dx + ny * dy)
-                if (abs(denom) < 1e-7) {
-                    val steps = 16
-                    for (s in 1..steps) {
-                        val t = s.toDouble() / steps.toDouble()
-                        sampled.add(
-                            Pt2D(
-                                x = (prevEnd.x + dx * t).toFloat(),
-                                y = (prevEnd.y + dy * t).toFloat()
-                            )
-                        )
-                    }
-                } else {
-                    val distToCenter = (dx * dx + dy * dy) / denom
-                    val cx = prevEnd.x.toDouble() + nx * distToCenter
-                    val cy = prevEnd.y.toDouble() + ny * distToCenter
-                    val radius = hypot(prevEnd.x.toDouble() - cx, prevEnd.y.toDouble() - cy)
-
-                    val aStart = Math.toDegrees(atan2(prevEnd.y.toDouble() - cy, prevEnd.x.toDouble() - cx))
-                    val aEnd = Math.toDegrees(atan2(target.y.toDouble() - cy, target.x.toDouble() - cx))
-
-                    val isLeftTurn = cross > 0.0
-                    val sweep = if (isLeftTurn) {
-                        var s = (aEnd - aStart) % 360.0
-                        if (s <= 0.0) s += 360.0
-                        s
-                    } else {
-                        var s = (aStart - aEnd) % 360.0
-                        if (s <= 0.0) s += 360.0
-                        -s
-                    }
-
-                    val steps = 16
-                    for (s in 1..steps) {
-                        val frac = s.toDouble() / steps.toDouble()
-                        val curDeg = aStart + sweep * frac
-                        val rad = Math.toRadians(curDeg)
-                        sampled.add(
-                            Pt2D(
-                                x = (cx + radius * cos(rad)).toFloat(),
-                                y = (cy + radius * sin(rad)).toFloat()
-                            )
-                        )
-                    }
-                    sampled[sampled.lastIndex] = target
-                }
+                0
             }
+            for (i in startIdx until chunk.size) {
+                sampled.add(chunk[i])
+            }
+        }
+    }
+
+    var idx = 0
+    while (idx < ctrlPts.size - 1) {
+        if (flags[idx] && idx + 1 < ctrlPts.size) {
+            val segStart = if (idx == 0) ctrlPts[0] else ctrlPts[idx - 1]
+            val segEnd = ctrlPts[idx + 1]
+            val arcHandle = ctrlPts[idx]
+            appendPts(sampleCircularArcBetween(segStart, arcHandle, segEnd, includeFirst = sampled.isEmpty(), steps = 20))
+            idx += 1
+        } else {
+            val pA = ctrlPts[idx]
+            val pB = ctrlPts[idx + 1]
+            appendPts(listOf(pA, pB))
+            idx += 1
         }
     }
 
@@ -478,11 +485,12 @@ private fun buildMultiPointArcPolyline(
         id = id,
         layer = layer,
         points = sampled,
-        closed = false,
+        closed = closed,
         isInternal = false,
         colorArgb = colorArgb,
         dxfColorIndex = dxfColorIndex,
-        controlPoints = pts,
+        controlPoints = ctrlPts.toList(),
+        arcControlFlags = flags,
         isSmoothArc = true,
         sourceZipEntry = sourceZipEntry
     )
@@ -491,117 +499,28 @@ private fun buildMultiPointArcPolyline(
 private fun rebuildEditedPolyline(
     entity: DxfEntity.PolylineEntity,
     newControlPts: List<Pt2D>,
-    movedIdx: Int
+    newArcFlags: List<Boolean>
 ): DxfEntity.PolylineEntity {
     if (newControlPts.size < 2) return entity
-    if (!entity.isSmoothArc || newControlPts.size < 3) {
-        return entity.copy(
-            points = newControlPts,
-            controlPoints = newControlPts,
-            isSmoothArc = false
-        )
-    }
-
-    val n = newControlPts.size
-    val oldCtrl = if (entity.controlPoints.size == n) entity.controlPoints else newControlPts
-    val oldPts = entity.points
-
-    val anchorIndices = IntArray(n) { 0 }
-    if (oldPts.size >= n) {
-        var searchStart = 0
-        for (k in 0 until n) {
-            val refPt = oldCtrl[k]
-            var bestI = searchStart
-            var bestD = Float.POSITIVE_INFINITY
-            val maxSearch = if (k == n - 1) oldPts.size - 1 else max(searchStart, oldPts.size - (n - k))
-            for (i in searchStart..maxSearch) {
-                val d = hypot(oldPts[i].x - refPt.x, oldPts[i].y - refPt.y)
-                if (d <= bestD) {
-                    bestD = d
-                    bestI = i
-                }
-            }
-            anchorIndices[k] = bestI
-            searchStart = bestI
-        }
-        anchorIndices[0] = 0
-        anchorIndices[n - 1] = oldPts.size - 1
-    }
-
-    val affectedStartCtrl = max(0, movedIdx - 2)
-    val affectedEndCtrl = min(n - 1, movedIdx + 2)
-
-    if (oldPts.size < n || affectedEndCtrl - affectedStartCtrl + 1 >= n) {
-        val rebuilt = buildMultiPointArcPolyline(
-            id = entity.id,
-            layer = entity.layer,
-            pts = newControlPts,
-            colorArgb = entity.colorArgb,
-            dxfColorIndex = entity.dxfColorIndex,
-            sourceZipEntry = entity.sourceZipEntry
-        )
-        return rebuilt?.copy(
-            closed = entity.closed,
-            isInternal = entity.isInternal,
-            shadowPoints = entity.shadowPoints,
-            shadowControlPoints = entity.shadowControlPoints,
-            showShadow = entity.showShadow
-        ) ?: entity.copy(points = newControlPts, controlPoints = newControlPts)
-    }
-
-    val localSubPts = newControlPts.subList(affectedStartCtrl, affectedEndCtrl + 1)
-    val localSampled: List<Pt2D> = if (localSubPts.size >= 3) {
-        buildMultiPointArcPolyline(
-            id = entity.id,
-            layer = entity.layer,
-            pts = localSubPts,
-            colorArgb = entity.colorArgb,
-            dxfColorIndex = entity.dxfColorIndex,
-            sourceZipEntry = entity.sourceZipEntry
-        )?.points ?: localSubPts
-    } else {
-        val a = localSubPts.first()
-        val b = localSubPts.last()
-        (0..12).map { s ->
-            val t = s / 12f
-            Pt2D(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
-        }
-    }
-
-    val merged = ArrayList<Pt2D>()
-    val prefixEndIdx = anchorIndices[affectedStartCtrl]
-    if (prefixEndIdx > 0) {
-        for (i in 0..prefixEndIdx) {
-            merged.add(oldPts[i])
-        }
-    }
-
-    if (merged.isEmpty()) {
-        merged.addAll(localSampled)
-    } else {
-        val startLocal = if (localSampled.isNotEmpty() &&
-            hypot(localSampled.first().x - merged.last().x, localSampled.first().y - merged.last().y) < 1e-4f
-        ) {
-            1
-        } else {
-            0
-        }
-        for (i in startLocal until localSampled.size) {
-            merged.add(localSampled[i])
-        }
-    }
-
-    val suffixStartIdx = anchorIndices[affectedEndCtrl] + 1
-    if (suffixStartIdx < oldPts.size) {
-        for (i in suffixStartIdx until oldPts.size) {
-            merged.add(oldPts[i])
-        }
-    }
-
-    return entity.copy(
-        points = if (merged.size >= 2) merged else newControlPts,
+    val rebuilt = buildHybridControlPolyline(
+        id = entity.id,
+        layer = entity.layer,
+        ctrlPts = newControlPts,
+        arcFlags = newArcFlags,
+        colorArgb = entity.colorArgb,
+        dxfColorIndex = entity.dxfColorIndex,
+        closed = entity.closed,
+        sourceZipEntry = entity.sourceZipEntry
+    ) ?: return entity.copy(
+        points = newControlPts,
         controlPoints = newControlPts,
-        isSmoothArc = true
+        arcControlFlags = newArcFlags,
+        isSmoothArc = newArcFlags.any { it }
+    )
+    return rebuilt.copy(
+        shadowPoints = entity.shadowPoints,
+        shadowControlPoints = entity.shadowControlPoints,
+        showShadow = entity.showShadow
     )
 }
 
@@ -711,6 +630,30 @@ private object DxfParser {
             }
         }
         return nonPrintable.toFloat() / sampleLen.toFloat() < 0.03f
+    }
+
+    private fun isXggtBinaryTmp(bytes: ByteArray): Boolean {
+        if (bytes.size < 16) return false
+        val head = String(bytes.copyOfRange(0, min(bytes.size, 64)), Charsets.US_ASCII)
+        return head.contains("XGGT") || head.contains("IXPORT") || head.contains("DB5.")
+    }
+
+    private fun extractGarmentSizesFromBinary(bytes: ByteArray): List<String> {
+        val decoded = try {
+            String(bytes, Charset.forName("GB18030"))
+        } catch (_: Exception) {
+            String(bytes, Charsets.ISO_8859_1)
+        }
+        val knownSizes = listOf("XXS", "XS", "2XS", "3XS", "4XS", "S", "M", "L", "XL", "2XL", "3XL", "4XL", "5XL", "6XL", "7XL", "XXL", "XXXL")
+        val found = LinkedHashSet<String>()
+        val tokenRegex = Regex("""\b(?:[2-7]?X{1,3}S|[2-7]?X{1,4}L|XXL|XXXL|S|M|L)\b""", RegexOption.IGNORE_CASE)
+        tokenRegex.findAll(decoded).forEach { m ->
+            val upper = m.value.uppercase(Locale.ROOT)
+            if (knownSizes.contains(upper)) {
+                found.add(upper)
+            }
+        }
+        return found.toList()
     }
 
     private fun cleanAndFilterText(raw: String): String? {
@@ -1327,7 +1270,7 @@ private object DxfParser {
         }
         flushPts(false)
 
-        if (out.isEmpty() && bytes.size >= 32) {
+        if (out.isEmpty() && !isXggtBinaryTmp(bytes) && bytes.size >= 32) {
             for (endian in listOf(ByteOrder.LITTLE_ENDIAN, ByteOrder.BIG_ENDIAN)) {
                 val buf = ByteBuffer.wrap(bytes).order(endian)
                 val candidatePts = mutableListOf<Pt2D>()
@@ -1388,6 +1331,8 @@ private object DxfParser {
         val sourceEntries = mutableListOf<ZipSourceEntry>()
         var nextId = startId
         var parsedEntryCount = 0
+        var proprietaryTmpCount = 0
+        val extractedSizes = LinkedHashSet<String>()
 
         ZipInputStream(input).use { zis ->
             while (true) {
@@ -1420,6 +1365,12 @@ private object DxfParser {
 
                 if (entryBytes.isEmpty()) continue
 
+                if (isXggtBinaryTmp(entryBytes)) {
+                    proprietaryTmpCount++
+                    extractedSizes.addAll(extractGarmentSizesFromBinary(entryBytes))
+                    continue
+                }
+
                 if (nameLower.endsWith(".dxf")) {
                     val (subModel, updatedId) = parseBytes(
                         bytes = entryBytes,
@@ -1447,6 +1398,15 @@ private object DxfParser {
             }
         }
 
+        val sizeList = extractedSizes.toList()
+        val isProprietary = proprietaryTmpCount > 0 && allEntities.isEmpty()
+        val diagNote = if (proprietaryTmpCount > 0) {
+            val sizeSummary = if (sizeList.isNotEmpty()) "尺码: ${sizeList.joinToString("/")}" else "未检出明文尺码"
+            "XGGT IXPORT DB5.1 专有二进制($proprietaryTmpCount 个条目)，轮廓加密/专有编码无法直接解码；$sizeSummary"
+        } else {
+            ""
+        }
+
         val b = computeBounds(allEntities)
         val model = DxfModel(
             entities = allEntities,
@@ -1456,7 +1416,17 @@ private object DxfParser {
             maxY = b[3],
             isBinaryDxf = false
         )
-        return Triple(model, nextId, ZipArchiveSession(sourceEntries, parsedEntryCount))
+        return Triple(
+            model,
+            nextId,
+            ZipArchiveSession(
+                entries = sourceEntries,
+                parsedEntryCount = parsedEntryCount,
+                isProprietaryGerber = isProprietary,
+                extractedSizes = sizeList,
+                diagnosticNote = diagNote
+            )
+        )
     }
 
     fun exportGerberZip(
@@ -1992,7 +1962,7 @@ fun CadCanvasView(
     activeDrawColor: Color,
     measureStart: Pt2D?,
     measureEnd: Pt2D?,
-    measuredSegment: MeasuredSegmentRef?,
+    measuredSegments: List<MeasuredSegmentRef>,
     unitLabel: String,
     onMeasurePoint: (Pt2D, Boolean) -> Unit,
     onMeasureSegmentClick: (MeasuredSegmentRef) -> Unit,
@@ -2000,6 +1970,8 @@ fun CadCanvasView(
     onDrawPoint: (Pt2D, Boolean) -> Unit,
     onEditDragStart: () -> Unit,
     onEditControlMove: (Int, Pt2D) -> Unit,
+    onToggleControlArcPoint: (Int) -> Unit,
+    selectedControlIdxForArc: Int?,
     snappedPoint: Pt2D?,
     fitCounter: Int,
     modifier: Modifier = Modifier
@@ -2017,6 +1989,7 @@ fun CadCanvasView(
     val latestActiveControlIdx by rememberUpdatedState(activeControlIdx)
     val latestOnEditDragStart by rememberUpdatedState(onEditDragStart)
     val latestOnEditControlMove by rememberUpdatedState(onEditControlMove)
+    val latestOnToggleControlArcPoint by rememberUpdatedState(onToggleControlArcPoint)
 
     val dashedEffect = remember { PathEffect.dashPathEffect(floatArrayOf(16f, 10f), 0f) }
     val shadowEffect = remember { PathEffect.dashPathEffect(floatArrayOf(10f, 6f), 0f) }
@@ -2160,76 +2133,105 @@ fun CadCanvasView(
                     activeControlIdx = null
                 }
             }
-            .pointerInput(model, scale, pan, activeTool, showTexts, drawPoints, measureStart, measureEnd, measuredSegment) {
-                detectTapGestures { tapPos ->
-                    val currentModel = model ?: return@detectTapGestures
-                    val worldTap = screenToWorld(tapPos)
-                    val snapRadiusWorld = 44f / max(scale, 1e-4f)
-                    val hitToleranceWorld = 36f / max(scale, 1e-4f)
-
-                    if (activeTool == CanvasTool.MEASURE) {
-                        val segHit = findNearestSegment(worldTap, currentModel.entities, hitToleranceWorld)
-                        if (segHit != null) {
-                            onMeasureSegmentClick(segHit)
-                            return@detectTapGestures
-                        }
-                        val (snapped, hitSnap) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
-                        onMeasurePoint(snapped, hitSnap)
-                        return@detectTapGestures
-                    }
-
-                    if (activeTool == CanvasTool.DRAW_LINE || activeTool == CanvasTool.DRAW_ARC) {
-                        val (snapped, hitSnap) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
-                        onDrawPoint(snapped, hitSnap)
-                        return@detectTapGestures
-                    }
-
-                    var bestId = -1
-                    var bestDist = hitToleranceWorld
-
-                    for (ent in currentModel.entities) {
-                        if (ent is DxfEntity.TextEntity && !showTexts) continue
-                        val d = when (ent) {
-                            is DxfEntity.LineEntity -> distToSegment(worldTap, ent.start, ent.end)
-                            is DxfEntity.PolylineEntity -> {
-                                if (ent.points.size < 2) {
-                                    Float.POSITIVE_INFINITY
-                                } else {
-                                    var minSegDist = Float.POSITIVE_INFINITY
-                                    for (i in 0 until ent.points.size - 1) {
-                                        minSegDist = min(
-                                            minSegDist,
-                                            distToSegment(worldTap, ent.points[i], ent.points[i + 1])
-                                        )
-                                    }
-                                    if (ent.closed) {
-                                        minSegDist = min(
-                                            minSegDist,
-                                            distToSegment(worldTap, ent.points.last(), ent.points.first())
-                                        )
-                                    }
-                                    minSegDist
+            .pointerInput(model, scale, pan, activeTool, showTexts, drawPoints, measureStart, measureEnd, measuredSegments) {
+                detectTapGestures(
+                    onDoubleTap = { tapPos ->
+                        val currentModel = model ?: return@detectTapGestures
+                        if (activeTool == CanvasTool.EDIT_SHAPE) {
+                            val selectedPoly = currentModel.entities.firstOrNull {
+                                it.id == selectedId && it is DxfEntity.PolylineEntity
+                            } as? DxfEntity.PolylineEntity ?: return@detectTapGestures
+                            val handles = if (selectedPoly.controlPoints.isNotEmpty()) {
+                                selectedPoly.controlPoints
+                            } else {
+                                selectedPoly.points
+                            }
+                            val worldTap = screenToWorld(tapPos)
+                            val handleRadiusWorld = 54f / max(scale, 1e-4f)
+                            var bestIdx = -1
+                            var bestD = handleRadiusWorld
+                            handles.forEachIndexed { idx, hp ->
+                                val d = hypot(worldTap.x - hp.x, worldTap.y - hp.y)
+                                if (d < bestD) {
+                                    bestD = d
+                                    bestIdx = idx
                                 }
                             }
-                            is DxfEntity.CircleEntity -> {
-                                abs(hypot(worldTap.x - ent.center.x, worldTap.y - ent.center.y) - ent.radius)
+                            if (bestIdx >= 0) {
+                                onToggleControlArcPoint(bestIdx)
                             }
-                            is DxfEntity.ArcEntity -> {
-                                abs(hypot(worldTap.x - ent.center.x, worldTap.y - ent.center.y) - ent.radius)
+                        }
+                    },
+                    onTap = { tapPos ->
+                        val currentModel = model ?: return@detectTapGestures
+                        val worldTap = screenToWorld(tapPos)
+                        val snapRadiusWorld = 44f / max(scale, 1e-4f)
+                        val hitToleranceWorld = 36f / max(scale, 1e-4f)
+
+                        if (activeTool == CanvasTool.MEASURE) {
+                            val segHit = findNearestSegment(worldTap, currentModel.entities, hitToleranceWorld)
+                            if (segHit != null) {
+                                onMeasureSegmentClick(segHit)
+                                return@detectTapGestures
                             }
-                            is DxfEntity.TextEntity -> {
-                                hypot(worldTap.x - ent.position.x, worldTap.y - ent.position.y)
+                            val (snapped, hitSnap) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
+                            onMeasurePoint(snapped, hitSnap)
+                            return@detectTapGestures
+                        }
+
+                        if (activeTool == CanvasTool.DRAW_LINE) {
+                            val (snapped, hitSnap) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
+                            onDrawPoint(snapped, hitSnap)
+                            return@detectTapGestures
+                        }
+
+                        var bestId = -1
+                        var bestDist = hitToleranceWorld
+
+                        for (ent in currentModel.entities) {
+                            if (ent is DxfEntity.TextEntity && !showTexts) continue
+                            val d = when (ent) {
+                                is DxfEntity.LineEntity -> distToSegment(worldTap, ent.start, ent.end)
+                                is DxfEntity.PolylineEntity -> {
+                                    if (ent.points.size < 2) {
+                                        Float.POSITIVE_INFINITY
+                                    } else {
+                                        var minSegDist = Float.POSITIVE_INFINITY
+                                        for (i in 0 until ent.points.size - 1) {
+                                            minSegDist = min(
+                                                minSegDist,
+                                                distToSegment(worldTap, ent.points[i], ent.points[i + 1])
+                                            )
+                                        }
+                                        if (ent.closed) {
+                                            minSegDist = min(
+                                                minSegDist,
+                                                distToSegment(worldTap, ent.points.last(), ent.points.first())
+                                            )
+                                        }
+                                        minSegDist
+                                    }
+                                }
+                                is DxfEntity.CircleEntity -> {
+                                    abs(hypot(worldTap.x - ent.center.x, worldTap.y - ent.center.y) - ent.radius)
+                                }
+                                is DxfEntity.ArcEntity -> {
+                                    abs(hypot(worldTap.x - ent.center.x, worldTap.y - ent.center.y) - ent.radius)
+                                }
+                                is DxfEntity.TextEntity -> {
+                                    hypot(worldTap.x - ent.position.x, worldTap.y - ent.position.y)
+                                }
+                            }
+
+                            if (d < bestDist) {
+                                bestDist = d
+                                bestId = ent.id
                             }
                         }
 
-                        if (d < bestDist) {
-                            bestDist = d
-                            bestId = ent.id
-                        }
+                        onSelectEntity(bestId)
                     }
-
-                    onSelectEntity(bestId)
-                }
+                )
             }
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
@@ -2331,12 +2333,26 @@ fun CadCanvasView(
                         val handles = if (ent.controlPoints.isNotEmpty()) ent.controlPoints else ent.points
                         handles.forEachIndexed { idx, hp ->
                             val sp = worldToScreen(hp)
-                            val isAct = idx == activeControlIdx
+                            val isAct = idx == activeControlIdx || idx == selectedControlIdxForArc
+                            val isArcPt = ent.arcControlFlags.getOrElse(idx) { false }
+                            val ringColor = when {
+                                isArcPt -> Color(0xFFF472B6)
+                                isAct -> Color(0xFF38BDF8)
+                                else -> Color(0xFFFACC15)
+                            }
                             drawCircle(
-                                color = if (isAct) Color(0xFF38BDF8) else Color(0xFFFACC15),
-                                radius = if (isAct) 15f else 12f,
+                                color = ringColor,
+                                radius = if (isAct) 16f else 13f,
                                 center = sp
                             )
+                            if (isArcPt) {
+                                drawCircle(
+                                    color = Color.White,
+                                    radius = if (isAct) 16f else 13f,
+                                    center = sp,
+                                    style = Stroke(width = 2.5f)
+                                )
+                            }
                             drawCircle(
                                 color = Color(0xFF0F172A),
                                 radius = if (isAct) 6.5f else 5f,
@@ -2386,9 +2402,9 @@ fun CadCanvasView(
                 }
             }
 
-            if (measuredSegment != null) {
-                val sa = worldToScreen(measuredSegment.a)
-                val sb = worldToScreen(measuredSegment.b)
+            measuredSegments.forEach { seg ->
+                val sa = worldToScreen(seg.a)
+                val sb = worldToScreen(seg.b)
                 drawLine(
                     color = Color(0xFF34D399),
                     start = sa,
@@ -2401,7 +2417,7 @@ fun CadCanvasView(
                 val midX = (sa.x + sb.x) * 0.5f + 12f
                 val midY = (sa.y + sb.y) * 0.5f - 12f
                 nativeCanvas.drawText(
-                    String.format(Locale.US, "%s%.2f %s", measuredSegment.labelPrefix, measuredSegment.length, unitLabel),
+                    String.format(Locale.US, "%s%.2f %s", seg.labelPrefix, seg.length, unitLabel),
                     midX,
                     midY,
                     measureLabelPaint
@@ -2447,28 +2463,6 @@ fun CadCanvasView(
                         color = activeDrawColor,
                         style = Stroke(width = 3f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                     )
-                } else if (activeTool == CanvasTool.DRAW_ARC && drawPoints.size >= 3) {
-                    val previewArc = buildMultiPointArcPolyline(
-                        id = -999,
-                        layer = "PREVIEW",
-                        pts = drawPoints,
-                        colorArgb = activeDrawColor.toArgb(),
-                        dxfColorIndex = null
-                    )
-                    if (previewArc != null && previewArc.points.size >= 2) {
-                        val path = Path()
-                        val f = worldToScreen(previewArc.points.first())
-                        path.moveTo(f.x, f.y)
-                        for (i in 1 until previewArc.points.size) {
-                            val sp = worldToScreen(previewArc.points[i])
-                            path.lineTo(sp.x, sp.y)
-                        }
-                        drawPath(
-                            path = path,
-                            color = activeDrawColor,
-                            style = Stroke(width = 3f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-                        )
-                    }
                 }
                 for (pt in drawPoints) {
                     drawCircle(color = activeDrawColor, radius = 8f, center = worldToScreen(pt))
@@ -2508,7 +2502,7 @@ private fun FloatingToolButton(
             disabledContentColor = Color(0xFF64748B)
         ),
         modifier = Modifier
-            .width(52.dp)
+            .width(56.dp)
             .height(36.dp)
     ) {
         Text(
@@ -2552,9 +2546,10 @@ class MainActivity : ComponentActivity() {
                     var activeTool by remember { mutableStateOf(CanvasTool.SELECT) }
                     var measureStart by remember { mutableStateOf<Pt2D?>(null) }
                     var measureEnd by remember { mutableStateOf<Pt2D?>(null) }
-                    var measuredSegment by remember { mutableStateOf<MeasuredSegmentRef?>(null) }
+                    var measuredSegments by remember { mutableStateOf<List<MeasuredSegmentRef>>(emptyList()) }
                     var drawPoints by remember { mutableStateOf<List<Pt2D>>(emptyList()) }
                     var snappedPoint by remember { mutableStateOf<Pt2D?>(null) }
+                    var selectedControlIdx by remember { mutableStateOf<Int?>(null) }
 
                     var shadowToggleEnabled by remember { mutableStateOf(true) }
 
@@ -2578,31 +2573,46 @@ class MainActivity : ComponentActivity() {
                                 colorArgb = activeColorPreset.color.toArgb(),
                                 dxfColorIndex = activeColorPreset.dxfColorIndex,
                                 controlPoints = drawPoints,
+                                arcControlFlags = List(drawPoints.size) { false },
                                 isSmoothArc = false,
                                 sourceZipEntry = defaultZipEntry
                             )
                             commitModelChange(current.copy(entities = current.entities + newPoly))
                             selectedId = newPoly.id
-                            statusText = "已添加折线(${drawPoints.size}点)"
-                        } else if (activeTool == CanvasTool.DRAW_ARC && drawPoints.size >= 3) {
-                            val arcPoly = buildMultiPointArcPolyline(
-                                id = nextEntityId++,
-                                layer = "CUSTOM_ARC",
-                                pts = drawPoints,
-                                colorArgb = activeColorPreset.color.toArgb(),
-                                dxfColorIndex = activeColorPreset.dxfColorIndex,
-                                sourceZipEntry = defaultZipEntry
-                            )
-                            if (arcPoly != null) {
-                                commitModelChange(current.copy(entities = current.entities + arcPoly))
-                                selectedId = arcPoly.id
-                                statusText = "已添加弧线(${drawPoints.size}点)"
-                            } else {
-                                statusText = "无法生成弧线"
-                            }
+                            statusText = "已添加折线(${drawPoints.size}点)，编辑中可将控制点设为弧点"
                         }
                         drawPoints = emptyList()
                         snappedPoint = null
+                    }
+
+                    fun toggleControlArcAtIndex(targetIdx: Int) {
+                        val current = model ?: return
+                        val targetPoly = current.entities.firstOrNull {
+                            it.id == selectedId && it is DxfEntity.PolylineEntity
+                        } as? DxfEntity.PolylineEntity ?: return
+
+                        val baseCtrl = if (targetPoly.controlPoints.isNotEmpty()) {
+                            targetPoly.controlPoints
+                        } else {
+                            targetPoly.points
+                        }
+                        if (targetIdx !in baseCtrl.indices) return
+
+                        val baseFlags = MutableList(baseCtrl.size) { i ->
+                            targetPoly.arcControlFlags.getOrElse(i) { false }
+                        }
+                        val nextFlag = !baseFlags[targetIdx]
+                        baseFlags[targetIdx] = nextFlag
+                        selectedControlIdx = targetIdx
+
+                        val rebuilt = rebuildEditedPolyline(targetPoly, baseCtrl, baseFlags)
+                        val updatedEntities = current.entities.map { if (it.id == targetPoly.id) rebuilt else it }
+                        commitModelChange(current.copy(entities = updatedEntities))
+                        statusText = if (nextFlag) {
+                            "控制点 #${targetIdx + 1} 已设为弧点（拖动可调弧度，再设可恢复折点）"
+                        } else {
+                            "控制点 #${targetIdx + 1} 已恢复为折点"
+                        }
                     }
 
                     fun loadDxfUri(uri: Uri, sourceUnit: LengthUnit) {
@@ -2629,20 +2639,26 @@ class MainActivity : ComponentActivity() {
                                 undoStack = emptyList()
                                 redoStack = emptyList()
                                 selectedId = -1
+                                selectedControlIdx = null
                                 measureStart = null
                                 measureEnd = null
-                                measuredSegment = null
+                                measuredSegments = emptyList()
                                 drawPoints = emptyList()
                                 snappedPoint = null
                                 fitCounter++
                                 val textCount = parsed.entities.count { it is DxfEntity.TextEntity }
                                 statusText = when {
                                     parsed.isBinaryDxf -> "二进制 DXF 暂不支持"
+                                    parsed.entities.isEmpty() && zipSession?.isProprietaryGerber == true ->
+                                        zipSession?.diagnosticNote ?: "专有二进制 Gerber 包，轮廓无法直接读取"
                                     parsed.entities.isEmpty() -> "未解析出图元 (0 个)"
                                     isZip -> {
                                         val activeEntries = zipSession?.parsedEntryCount ?: 0
                                         val totalEntries = zipSession?.entries?.size ?: 0
-                                        "ZIP($activeEntries/$totalEntries 条目) | 图元: ${parsed.entities.size}"
+                                        val sizeSuffix = zipSession?.extractedSizes?.takeIf { it.isNotEmpty() }?.let {
+                                            " | 尺码: ${it.joinToString("/")}"
+                                        } ?: ""
+                                        "ZIP($activeEntries/$totalEntries 条目) | 图元: ${parsed.entities.size}$sizeSuffix"
                                     }
                                     else -> "按 ${sourceUnit.label} 读入 -> ${currentUnit.label} | 图元: ${parsed.entities.size} (文字: $textCount)"
                                 }
@@ -2951,6 +2967,7 @@ class MainActivity : ComponentActivity() {
                                 selectedId = selectedId,
                                 onSelectEntity = { id ->
                                     selectedId = id
+                                    selectedControlIdx = null
                                     val hit = model?.entities?.firstOrNull { it.id == id }
                                     if (hit != null) {
                                         statusText = "选中 #${hit.id} (${hit.layer})"
@@ -2961,29 +2978,36 @@ class MainActivity : ComponentActivity() {
                                 activeDrawColor = activeColorPreset.color,
                                 measureStart = measureStart,
                                 measureEnd = measureEnd,
-                                measuredSegment = measuredSegment,
+                                measuredSegments = measuredSegments,
                                 unitLabel = currentUnit.label,
                                 onMeasureSegmentClick = { segHit ->
-                                    val cur = measuredSegment
-                                    if (cur != null && cur.entityId == segHit.entityId && cur.segIndex == segHit.segIndex) {
-                                        measuredSegment = null
-                                        statusText = "已取消该线段长度"
+                                    val exists = measuredSegments.any {
+                                        it.entityId == segHit.entityId && it.segIndex == segHit.segIndex
+                                    }
+                                    measuredSegments = if (exists) {
+                                        measuredSegments.filterNot {
+                                            it.entityId == segHit.entityId && it.segIndex == segHit.segIndex
+                                        }
                                     } else {
-                                        measuredSegment = segHit
-                                        measureStart = null
-                                        measureEnd = null
-                                        statusText = String.format(
+                                        measuredSegments + segHit
+                                    }
+                                    measureStart = null
+                                    measureEnd = null
+                                    statusText = if (exists) {
+                                        "已取消该线长度，当前保留 ${measuredSegments.size} 条标注"
+                                    } else {
+                                        String.format(
                                             Locale.US,
-                                            "%s长度: %.2f %s（再点同一线取消）",
+                                            "%s长度: %.2f %s（已保留%d条标注，再点同一线取消）",
                                             segHit.labelPrefix,
                                             segHit.length,
-                                            currentUnit.label
+                                            currentUnit.label,
+                                            measuredSegments.size
                                         )
                                     }
                                 },
                                 onMeasurePoint = { pt, hitSnap ->
                                     snappedPoint = if (hitSnap) pt else null
-                                    measuredSegment = null
                                     if (measureStart == null || measureEnd != null) {
                                         measureStart = pt
                                         measureEnd = null
@@ -3008,14 +3032,6 @@ class MainActivity : ComponentActivity() {
                                         val nextPts = drawPoints + pt
                                         drawPoints = nextPts
                                         statusText = "折线已点 ${nextPts.size} 点(点完成/切工具生成)"
-                                    } else if (activeTool == CanvasTool.DRAW_ARC) {
-                                        val nextPts = drawPoints + pt
-                                        drawPoints = nextPts
-                                        statusText = if (nextPts.size < 3) {
-                                            "弧线第 ${nextPts.size} 点(至少3点)"
-                                        } else {
-                                            "弧线已点 ${nextPts.size} 点(点完成/切工具生成)"
-                                        }
                                     }
                                 },
                                 onEditDragStart = {
@@ -3041,6 +3057,7 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onEditControlMove = { ctrlIdx, newWorldPt ->
                                     val current = model ?: return@CadCanvasView
+                                    selectedControlIdx = ctrlIdx
                                     val updatedEntities = current.entities.map { ent ->
                                         if (ent.id == selectedId && ent is DxfEntity.PolylineEntity) {
                                             val baseCtrl = if (ent.controlPoints.isNotEmpty()) {
@@ -3048,9 +3065,12 @@ class MainActivity : ComponentActivity() {
                                             } else {
                                                 ent.points.toMutableList()
                                             }
+                                            val baseFlags = MutableList(baseCtrl.size) { i ->
+                                                ent.arcControlFlags.getOrElse(i) { false }
+                                            }
                                             if (ctrlIdx in baseCtrl.indices) {
                                                 baseCtrl[ctrlIdx] = newWorldPt
-                                                rebuildEditedPolyline(ent, baseCtrl, ctrlIdx)
+                                                rebuildEditedPolyline(ent, baseCtrl, baseFlags)
                                             } else {
                                                 ent
                                             }
@@ -3061,6 +3081,10 @@ class MainActivity : ComponentActivity() {
                                     model = current.copy(entities = updatedEntities)
                                     statusText = "拖动控制点 #${ctrlIdx + 1}"
                                 },
+                                onToggleControlArcPoint = { ctrlIdx ->
+                                    toggleControlArcAtIndex(ctrlIdx)
+                                },
+                                selectedControlIdxForArc = selectedControlIdx,
                                 snappedPoint = snappedPoint,
                                 fitCounter = fitCounter,
                                 modifier = Modifier.fillMaxSize()
@@ -3087,43 +3111,12 @@ class MainActivity : ComponentActivity() {
                                             snappedPoint = null
                                             statusText = "选择模式"
                                         } else {
-                                            if (activeTool == CanvasTool.DRAW_ARC && drawPoints.size >= 3) {
-                                                finishCurrentDrawing()
-                                            }
                                             activeTool = CanvasTool.DRAW_LINE
                                             measureStart = null
                                             measureEnd = null
-                                            measuredSegment = null
                                             drawPoints = emptyList()
                                             snappedPoint = null
-                                            statusText = "折线(${activeColorPreset.label})：连续点选"
-                                        }
-                                    }
-                                )
-                                FloatingToolButton(
-                                    label = "弧线",
-                                    active = activeTool == CanvasTool.DRAW_ARC,
-                                    activeColor = Color(0xFFDB2777),
-                                    onClick = {
-                                        if (activeTool == CanvasTool.DRAW_ARC) {
-                                            if (drawPoints.size >= 3) {
-                                                finishCurrentDrawing()
-                                            }
-                                            activeTool = CanvasTool.SELECT
-                                            drawPoints = emptyList()
-                                            snappedPoint = null
-                                            statusText = "选择模式"
-                                        } else {
-                                            if (activeTool == CanvasTool.DRAW_LINE && drawPoints.size >= 2) {
-                                                finishCurrentDrawing()
-                                            }
-                                            activeTool = CanvasTool.DRAW_ARC
-                                            measureStart = null
-                                            measureEnd = null
-                                            measuredSegment = null
-                                            drawPoints = emptyList()
-                                            snappedPoint = null
-                                            statusText = "弧线(${activeColorPreset.label})：点3点或更多"
+                                            statusText = "折线(${activeColorPreset.label})：连续点选，编辑时可设弧点"
                                         }
                                     }
                                 )
@@ -3135,29 +3128,46 @@ class MainActivity : ComponentActivity() {
                                         if (drawPoints.isNotEmpty()) finishCurrentDrawing()
                                         if (activeTool == CanvasTool.EDIT_SHAPE) {
                                             activeTool = CanvasTool.SELECT
+                                            selectedControlIdx = null
                                             statusText = "选择模式"
                                         } else {
                                             activeTool = CanvasTool.EDIT_SHAPE
                                             measureStart = null
                                             measureEnd = null
-                                            measuredSegment = null
                                             snappedPoint = null
                                             val curPoly = model?.entities?.firstOrNull {
                                                 it.id == selectedId && it is DxfEntity.PolylineEntity
                                             }
                                             if (curPoly == null) {
                                                 val lastDrawn = model?.entities?.lastOrNull {
-                                                    it is DxfEntity.PolylineEntity &&
-                                                        (it.layer == "CUSTOM_LINE" || it.layer == "CUSTOM_ARC")
+                                                    it is DxfEntity.PolylineEntity
                                                 }
                                                 if (lastDrawn != null) {
                                                     selectedId = lastDrawn.id
                                                 }
                                             }
-                                            statusText = "编辑模式：点选线/弧线并拖曳控制点"
+                                            statusText = "编辑模式：双击控制点或点“设弧点”切换弧点并拖动"
                                         }
                                     }
                                 )
+                                if (activeTool == CanvasTool.EDIT_SHAPE && selectedEntity is DxfEntity.PolylineEntity) {
+                                    val poly = selectedEntity as DxfEntity.PolylineEntity
+                                    val ctrlCount = if (poly.controlPoints.isNotEmpty()) poly.controlPoints.size else poly.points.size
+                                    val activeIdx = selectedControlIdx?.takeIf { it in 0 until ctrlCount }
+                                        ?: if (ctrlCount > 0) 0 else null
+                                    val isCurrentArc = activeIdx?.let { poly.arcControlFlags.getOrElse(it) { false } } ?: false
+                                    FloatingToolButton(
+                                        label = if (isCurrentArc) "转折点" else "设弧点",
+                                        active = isCurrentArc,
+                                        activeColor = Color(0xFFDB2777),
+                                        enabled = activeIdx != null,
+                                        onClick = {
+                                            if (activeIdx != null) {
+                                                toggleControlArcAtIndex(activeIdx)
+                                            }
+                                        }
+                                    )
+                                }
                                 Button(
                                     onClick = {
                                         activeColorPreset = activeColorPreset.next()
@@ -3170,7 +3180,7 @@ class MainActivity : ComponentActivity() {
                                         contentColor = Color.White
                                     ),
                                     modifier = Modifier
-                                        .width(52.dp)
+                                        .width(56.dp)
                                         .height(36.dp)
                                 ) {
                                     Row(
@@ -3209,8 +3219,7 @@ class MainActivity : ComponentActivity() {
                             }
 
                             if (drawPoints.isNotEmpty()) {
-                                val canFinish = (activeTool == CanvasTool.DRAW_LINE && drawPoints.size >= 2) ||
-                                    (activeTool == CanvasTool.DRAW_ARC && drawPoints.size >= 3)
+                                val canFinish = activeTool == CanvasTool.DRAW_LINE && drawPoints.size >= 2
                                 Column(
                                     modifier = Modifier
                                         .align(Alignment.CenterEnd)
@@ -3250,7 +3259,7 @@ class MainActivity : ComponentActivity() {
                                             activeTool = CanvasTool.SELECT
                                             measureStart = null
                                             measureEnd = null
-                                            measuredSegment = null
+                                            measuredSegments = emptyList()
                                             snappedPoint = null
                                             statusText = "选择模式"
                                         } else {
@@ -3259,9 +3268,9 @@ class MainActivity : ComponentActivity() {
                                             drawPoints = emptyList()
                                             measureStart = null
                                             measureEnd = null
-                                            measuredSegment = null
+                                            measuredSegments = emptyList()
                                             snappedPoint = null
-                                            statusText = "测量模式：点线显示长度，再点取消"
+                                            statusText = "测量模式：点线显示长度（多线保留，再点同一线取消）"
                                         }
                                     }
                                 )
@@ -3290,6 +3299,7 @@ class MainActivity : ComponentActivity() {
                                             redoStack = redoStack + model!!
                                             model = prev
                                             selectedId = -1
+                                            selectedControlIdx = null
                                             statusText = "已撤销"
                                         }
                                     }
@@ -3306,6 +3316,7 @@ class MainActivity : ComponentActivity() {
                                             undoStack = undoStack + model!!
                                             model = next
                                             selectedId = -1
+                                            selectedControlIdx = null
                                             statusText = "已重做"
                                         }
                                     }
