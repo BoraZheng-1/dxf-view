@@ -393,6 +393,17 @@ private fun isPointNearPolygonBoundary(pt: Pt2D, poly: List<Pt2D>, tol: Float): 
     return false
 }
 
+private fun polygonAreaAbs(poly: List<Pt2D>): Float {
+    if (poly.size < 3) return 0f
+    var sum = 0.0
+    for (i in poly.indices) {
+        val a = poly[i]
+        val b = poly[(i + 1) % poly.size]
+        sum += (a.x.toDouble() * b.y.toDouble()) - (b.x.toDouble() * a.y.toDouble())
+    }
+    return (abs(sum) * 0.5).toFloat()
+}
+
 private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity): Set<Int> {
     if (anchorEnt.layer == "CUSTOM_LINE" || anchorEnt.layer == "CUSTOM_ARC") {
         return setOf(anchorEnt.id)
@@ -410,11 +421,20 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
     val aMaxY = anchorBounds[3]
     val aW = max(aMaxX - aMinX, 1f)
     val aH = max(aMaxY - aMinY, 1f)
-    val margin = max(min(aW, aH) * 0.03f, 0.8f)
+    val margin = max(min(aW, aH) * 0.025f, 0.5f)
 
     val anchorPoly: List<Pt2D>? = when (anchorEnt) {
         is DxfEntity.PolylineEntity -> if (anchorEnt.points.size >= 3) anchorEnt.points else null
         else -> null
+    }
+    val anchorArea = anchorPoly?.let(::polygonAreaAbs) ?: (aW * aH)
+
+    // Collect other outer contours so internal lines belonging to another piece (especially smaller pieces) are excluded
+    val otherOuterPolys: List<List<Pt2D>> = pool.mapNotNull { other ->
+        if (other.id == anchorEnt.id) return@mapNotNull null
+        if (!isOuterSolidEntity(other) || other !is DxfEntity.PolylineEntity || other.points.size < 3) return@mapNotNull null
+        val oArea = polygonAreaAbs(other.points)
+        if (oArea < anchorArea * 0.98f) other.points else null
     }
 
     val group = LinkedHashSet<Int>()
@@ -424,6 +444,7 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
         if (cand.id == anchorEnt.id) continue
         if (cand is DxfEntity.TextEntity) continue
         if (!cand.isInternal) continue
+        if (isOuterSolidEntity(cand)) continue
 
         val cBounds = entityBounds(cand)
         val cMinX = cBounds[0]
@@ -433,7 +454,7 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
         val cW = max(cMaxX - cMinX, 0f)
         val cH = max(cMaxY - cMinY, 0f)
 
-        if (cW > aW * 1.02f || cH > aH * 1.02f) continue
+        if (cW > aW * 0.98f || cH > aH * 0.98f) continue
 
         val withinBox =
             cMinX >= (aMinX - margin) &&
@@ -443,18 +464,25 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
         if (!withinBox) continue
 
         val samples = entitySamplePoints(cand)
-        val insideOrOnEdge = if (anchorPoly != null && samples.isNotEmpty()) {
+        if (samples.isEmpty()) continue
+
+        val insideOrOnEdge = if (anchorPoly != null) {
             val matchCount = samples.count { p ->
                 isPointInsidePolygon(p, anchorPoly) || isPointNearPolygonBoundary(p, anchorPoly, margin)
             }
-            matchCount * 2 >= samples.size
+            matchCount == samples.size
         } else {
             true
         }
+        if (!insideOrOnEdge) continue
 
-        if (insideOrOnEdge) {
-            group.add(cand.id)
+        val belongsToSmallerOtherPiece = otherOuterPolys.any { subPoly ->
+            val insideSub = samples.count { p -> isPointInsidePolygon(p, subPoly) }
+            insideSub * 2 >= samples.size
         }
+        if (belongsToSmallerOtherPiece) continue
+
+        group.add(cand.id)
     }
 
     return group
@@ -3313,9 +3341,11 @@ class MainActivity : ComponentActivity() {
                     fun lockPieceSelection(current: DxfModel, anchor: DxfEntity) {
                         val groupIds = collectPieceGroupIds(current.entities, anchor)
                         lockedPieceGroupIds = groupIds
-                        pieceHomeEntities = current.entities
-                            .filter { it.id in groupIds }
-                            .associateBy { it.id }
+                        if (pieceHomeEntities.isEmpty()) {
+                            pieceHomeEntities = current.entities
+                                .filter { it.id in groupIds }
+                                .associateBy { it.id }
+                        }
                         transformPivot = computeGroupAnchor(current.entities, groupIds)
                     }
 
@@ -3501,10 +3531,11 @@ class MainActivity : ComponentActivity() {
                         statusText = if (flipHorizontalX) "已左右翻转该裁片及内部线" else "已上下翻转该裁片及内部线"
                     }
 
-                    fun resetPieceToHomePosition() {
+                    // Return the active piece and its internal lines back to the shadow/original position while keeping shadow anchored at the original spot
+                    fun resetPieceToShadowPosition() {
                         val current = model ?: return
                         if (pieceHomeEntities.isEmpty()) {
-                            statusText = "当前裁片已在原位"
+                            statusText = "当前裁片已在影子原位"
                             return
                         }
                         undoStack = undoStack + current
@@ -3514,8 +3545,15 @@ class MainActivity : ComponentActivity() {
                         val updatedEntities = current.entities.map { ent ->
                             val home = pieceHomeEntities[ent.id]
                             if (home != null) {
+                                val curPoly = ent as? DxfEntity.PolylineEntity
                                 if (home is DxfEntity.PolylineEntity) {
-                                    home.copy(showShadow = false, shadowPoints = emptyList(), shadowControlPoints = emptyList())
+                                    val preservedShadowPts = curPoly?.shadowPoints?.takeIf { it.isNotEmpty() } ?: home.points.toList()
+                                    val preservedShadowCtrl = curPoly?.shadowControlPoints?.takeIf { it.isNotEmpty() } ?: home.controlPoints.toList()
+                                    home.copy(
+                                        showShadow = shadowToggleEnabled,
+                                        shadowPoints = preservedShadowPts,
+                                        shadowControlPoints = preservedShadowCtrl
+                                    )
                                 } else {
                                     home
                                 }
@@ -3534,7 +3572,7 @@ class MainActivity : ComponentActivity() {
                             maxX = b[2],
                             maxY = b[3]
                         )
-                        statusText = "该裁片及内部线已归位到原先位置"
+                        statusText = "裁片及内部线已归位到影子原位"
                     }
 
                     fun applyTwoPointPieceAlignment(pts: List<Pt2D>) {
@@ -4022,29 +4060,41 @@ class MainActivity : ComponentActivity() {
                                 selectedId = selectedId,
                                 lockedPieceGroupIds = lockedPieceGroupIds,
                                 onSelectEntity = { id ->
-                                    selectedId = id
                                     selectedControlIdx = null
                                     val curModel = model
-                                    val hit = curModel?.entities?.firstOrNull { it.id == id }
-                                    if (hit != null && curModel != null) {
-                                        if (activeTool == CanvasTool.TRANSFORM_PIECE) {
+                                    if (curModel != null && activeTool == CanvasTool.TRANSFORM_PIECE) {
+                                        if (id in lockedPieceGroupIds && lockedPieceGroupIds.isNotEmpty()) {
+                                            transformPivot = computeGroupAnchor(curModel.entities, lockedPieceGroupIds)
+                                            statusText = "保持已锁定裁片及内部线(${lockedPieceGroupIds.size}项)：拖裁片移动，拖中心圆环旋转"
+                                            return@CadCanvasView
+                                        }
+                                        val hit = curModel.entities.firstOrNull { it.id == id }
+                                        if (hit != null) {
+                                            selectedId = hit.id
+                                            pieceHomeEntities = emptyMap()
                                             lockPieceSelection(curModel, hit)
                                             statusText = "已锁定裁片及内部线(${lockedPieceGroupIds.size}项)：拖裁片移动，拖中心圆环旋转"
                                         } else {
+                                            selectedId = -1
                                             lockedPieceGroupIds = emptySet()
                                             pieceHomeEntities = emptyMap()
                                             transformPivot = null
-                                            if (hit is DxfEntity.PolylineEntity) {
-                                                val cc = if (hit.controlPoints.isNotEmpty()) hit.controlPoints.size else hit.points.size
-                                                statusText = "选中 #${hit.id} (${hit.layer}) | 控制点: $cc"
-                                            } else {
-                                                statusText = "选中 #${hit.id} (${hit.layer})"
-                                            }
                                         }
-                                    } else {
-                                        lockedPieceGroupIds = emptySet()
-                                        pieceHomeEntities = emptyMap()
-                                        transformPivot = null
+                                        return@CadCanvasView
+                                    }
+
+                                    selectedId = id
+                                    lockedPieceGroupIds = emptySet()
+                                    pieceHomeEntities = emptyMap()
+                                    transformPivot = null
+                                    val hit = curModel?.entities?.firstOrNull { it.id == id }
+                                    if (hit != null) {
+                                        if (hit is DxfEntity.PolylineEntity) {
+                                            val cc = if (hit.controlPoints.isNotEmpty()) hit.controlPoints.size else hit.points.size
+                                            statusText = "选中 #${hit.id} (${hit.layer}) | 控制点: $cc"
+                                        } else {
+                                            statusText = "选中 #${hit.id} (${hit.layer})"
+                                        }
                                     }
                                 },
                                 showTexts = showTexts,
@@ -4307,6 +4357,7 @@ class MainActivity : ComponentActivity() {
                                                     ?: current.entities.firstOrNull { it.id == selectedId }
                                                 if (anchor != null) {
                                                     selectedId = anchor.id
+                                                    pieceHomeEntities = emptyMap()
                                                     lockPieceSelection(current, anchor)
                                                     statusText = "已锁定裁片及内部线(${lockedPieceGroupIds.size}项)：拖裁片移动，拖中心圆环旋转"
                                                 } else {
@@ -4451,7 +4502,7 @@ class MainActivity : ComponentActivity() {
                                             label = "归位",
                                             active = false,
                                             activeColor = Color(0xFF0284C7),
-                                            onClick = { resetPieceToHomePosition() }
+                                            onClick = { resetPieceToShadowPosition() }
                                         )
                                         FloatingToolButton(
                                             label = if (alignPickMode) "取消定位" else "定位旋转",
