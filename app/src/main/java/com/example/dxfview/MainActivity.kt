@@ -488,9 +488,50 @@ private fun buildMultiPointArcPolyline(
     )
 }
 
-private fun rebuildEditedPolyline(entity: DxfEntity.PolylineEntity, newControlPts: List<Pt2D>): DxfEntity.PolylineEntity {
+private fun rebuildEditedPolyline(
+    entity: DxfEntity.PolylineEntity,
+    newControlPts: List<Pt2D>,
+    movedIdx: Int
+): DxfEntity.PolylineEntity {
     if (newControlPts.size < 2) return entity
-    return if (entity.isSmoothArc && newControlPts.size >= 3) {
+    if (!entity.isSmoothArc || newControlPts.size < 3) {
+        return entity.copy(
+            points = newControlPts,
+            controlPoints = newControlPts,
+            isSmoothArc = false
+        )
+    }
+
+    val n = newControlPts.size
+    val oldCtrl = if (entity.controlPoints.size == n) entity.controlPoints else newControlPts
+    val oldPts = entity.points
+
+    val anchorIndices = IntArray(n) { 0 }
+    if (oldPts.size >= n) {
+        var searchStart = 0
+        for (k in 0 until n) {
+            val refPt = oldCtrl[k]
+            var bestI = searchStart
+            var bestD = Float.POSITIVE_INFINITY
+            val maxSearch = if (k == n - 1) oldPts.size - 1 else max(searchStart, oldPts.size - (n - k))
+            for (i in searchStart..maxSearch) {
+                val d = hypot(oldPts[i].x - refPt.x, oldPts[i].y - refPt.y)
+                if (d <= bestD) {
+                    bestD = d
+                    bestI = i
+                }
+            }
+            anchorIndices[k] = bestI
+            searchStart = bestI
+        }
+        anchorIndices[0] = 0
+        anchorIndices[n - 1] = oldPts.size - 1
+    }
+
+    val affectedStartCtrl = max(0, movedIdx - 2)
+    val affectedEndCtrl = min(n - 1, movedIdx + 2)
+
+    if (oldPts.size < n || affectedEndCtrl - affectedStartCtrl + 1 >= n) {
         val rebuilt = buildMultiPointArcPolyline(
             id = entity.id,
             layer = entity.layer,
@@ -499,23 +540,69 @@ private fun rebuildEditedPolyline(entity: DxfEntity.PolylineEntity, newControlPt
             dxfColorIndex = entity.dxfColorIndex,
             sourceZipEntry = entity.sourceZipEntry
         )
-        rebuilt?.copy(
+        return rebuilt?.copy(
             closed = entity.closed,
             isInternal = entity.isInternal,
             shadowPoints = entity.shadowPoints,
             shadowControlPoints = entity.shadowControlPoints,
             showShadow = entity.showShadow
-        ) ?: entity.copy(
-            points = newControlPts,
-            controlPoints = newControlPts
-        )
-    } else {
-        entity.copy(
-            points = newControlPts,
-            controlPoints = newControlPts,
-            isSmoothArc = false
-        )
+        ) ?: entity.copy(points = newControlPts, controlPoints = newControlPts)
     }
+
+    val localSubPts = newControlPts.subList(affectedStartCtrl, affectedEndCtrl + 1)
+    val localSampled: List<Pt2D> = if (localSubPts.size >= 3) {
+        buildMultiPointArcPolyline(
+            id = entity.id,
+            layer = entity.layer,
+            pts = localSubPts,
+            colorArgb = entity.colorArgb,
+            dxfColorIndex = entity.dxfColorIndex,
+            sourceZipEntry = entity.sourceZipEntry
+        )?.points ?: localSubPts
+    } else {
+        val a = localSubPts.first()
+        val b = localSubPts.last()
+        (0..12).map { s ->
+            val t = s / 12f
+            Pt2D(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+        }
+    }
+
+    val merged = ArrayList<Pt2D>()
+    val prefixEndIdx = anchorIndices[affectedStartCtrl]
+    if (prefixEndIdx > 0) {
+        for (i in 0..prefixEndIdx) {
+            merged.add(oldPts[i])
+        }
+    }
+
+    if (merged.isEmpty()) {
+        merged.addAll(localSampled)
+    } else {
+        val startLocal = if (localSampled.isNotEmpty() &&
+            hypot(localSampled.first().x - merged.last().x, localSampled.first().y - merged.last().y) < 1e-4f
+        ) {
+            1
+        } else {
+            0
+        }
+        for (i in startLocal until localSampled.size) {
+            merged.add(localSampled[i])
+        }
+    }
+
+    val suffixStartIdx = anchorIndices[affectedEndCtrl] + 1
+    if (suffixStartIdx < oldPts.size) {
+        for (i in suffixStartIdx until oldPts.size) {
+            merged.add(oldPts[i])
+        }
+    }
+
+    return entity.copy(
+        points = if (merged.size >= 2) merged else newControlPts,
+        controlPoints = newControlPts,
+        isSmoothArc = true
+    )
 }
 
 private object DxfParser {
@@ -2081,19 +2168,12 @@ fun CadCanvasView(
                     val hitToleranceWorld = 36f / max(scale, 1e-4f)
 
                     if (activeTool == CanvasTool.MEASURE) {
-                        val (snapped, hitSnap) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
-                        val waitingSecondPoint = measureStart != null && measureEnd == null
-                        if (waitingSecondPoint) {
-                            onMeasurePoint(snapped, hitSnap)
+                        val segHit = findNearestSegment(worldTap, currentModel.entities, hitToleranceWorld)
+                        if (segHit != null) {
+                            onMeasureSegmentClick(segHit)
                             return@detectTapGestures
                         }
-                        if (!hitSnap) {
-                            val segHit = findNearestSegment(worldTap, currentModel.entities, hitToleranceWorld)
-                            if (segHit != null) {
-                                onMeasureSegmentClick(segHit)
-                                return@detectTapGestures
-                            }
-                        }
+                        val (snapped, hitSnap) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
                         onMeasurePoint(snapped, hitSnap)
                         return@detectTapGestures
                     }
@@ -2582,20 +2662,24 @@ class MainActivity : ComponentActivity() {
                             )
                         } catch (_: SecurityException) {
                         }
+                        var isZip = false
                         var detectedUnit: LengthUnit? = null
                         var note = ""
                         try {
                             contentResolver.openInputStream(uri)?.use { stream ->
                                 val rawBytes = DxfParser.readAllBytes(stream)
-                                if (!isZipBytesOrUri(this@MainActivity, uri, rawBytes)) {
+                                isZip = isZipBytesOrUri(this@MainActivity, uri, rawBytes)
+                                if (!isZip) {
                                     val det = DxfParser.detectInsUnitsFromBytes(rawBytes)
                                     detectedUnit = det.first
                                     note = det.second
-                                } else {
-                                    note = "Gerber ZIP 归档文件"
                                 }
                             }
                         } catch (_: Exception) {
+                        }
+                        if (isZip) {
+                            loadDxfUri(uri, currentUnit)
+                            return
                         }
                         pendingUri = uri
                         pendingOpenUnit = detectedUnit ?: currentUnit
@@ -2683,7 +2767,7 @@ class MainActivity : ComponentActivity() {
                                         )
                                     }
                                     Text(
-                                        "请选择 DXF 或 Gerber ZIP 文件导出时使用的单位（如 inch）：",
+                                        "请选择 DXF 文件导出时使用的单位（如 inch）：",
                                         fontSize = 13.sp
                                     )
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2754,10 +2838,7 @@ class MainActivity : ComponentActivity() {
                         ) {
                             Button(
                                 onClick = {
-                                    pendingUri = null
-                                    detectedUnitNote = ""
-                                    pendingOpenUnit = currentUnit
-                                    showUnitPickerDialog = true
+                                    picker.launch(arrayOf("*/*"))
                                 }
                             ) {
                                 Text("打开", fontSize = 12.sp, maxLines = 1, softWrap = false)
@@ -2969,7 +3050,7 @@ class MainActivity : ComponentActivity() {
                                             }
                                             if (ctrlIdx in baseCtrl.indices) {
                                                 baseCtrl[ctrlIdx] = newWorldPt
-                                                rebuildEditedPolyline(ent, baseCtrl)
+                                                rebuildEditedPolyline(ent, baseCtrl, ctrlIdx)
                                             } else {
                                                 ent
                                             }
@@ -3180,7 +3261,7 @@ class MainActivity : ComponentActivity() {
                                             measureEnd = null
                                             measuredSegment = null
                                             snappedPoint = null
-                                            statusText = "测量模式：点线测长或依次点两点测距"
+                                            statusText = "测量模式：点线显示长度，再点取消"
                                         }
                                     }
                                 )
