@@ -321,7 +321,7 @@ private fun sampleThreePointArc(
     pMid: Pt2D,
     pEnd: Pt2D,
     includeFirst: Boolean,
-    steps: Int = 18
+    steps: Int = 20
 ): List<Pt2D> {
     val x1 = pStart.x.toDouble()
     val y1 = pStart.y.toDouble()
@@ -386,7 +386,7 @@ private fun sampleCircularArcBetween(
     pArcHandle: Pt2D,
     pEnd: Pt2D,
     includeFirst: Boolean,
-    steps: Int = 18
+    steps: Int = 20
 ): List<Pt2D> {
     val chordLen = hypot((pEnd.x - pStart.x).toDouble(), (pEnd.y - pStart.y).toDouble())
     if (chordLen < 1e-6) {
@@ -403,7 +403,7 @@ private fun sampleCircularArcBetween(
     val signedOffset = hx * nx + hy * ny
     val alongChord = hx * vx + hy * vy
 
-    if (abs(signedOffset) < 1e-5 && abs(alongChord) < 1e-5) {
+    if (abs(signedOffset) < 1e-4 && abs(alongChord) < 1e-4) {
         val out = ArrayList<Pt2D>()
         if (includeFirst) out.add(pStart)
         out.add(pEnd)
@@ -465,18 +465,33 @@ private fun buildHybridControlPolyline(
     }
 
     var idx = 0
-    while (idx < ctrlPts.size - 1) {
-        if (flags[idx] && idx + 1 < ctrlPts.size) {
-            val segStart = if (idx == 0) ctrlPts[0] else ctrlPts[idx - 1]
-            val segEnd = ctrlPts[idx + 1]
-            val arcHandle = ctrlPts[idx]
-            appendPts(sampleCircularArcBetween(segStart, arcHandle, segEnd, includeFirst = sampled.isEmpty(), steps = 20))
+    while (idx < ctrlPts.size) {
+        if (flags[idx] && idx - 1 >= 0 && idx + 1 < ctrlPts.size) {
+            val pPrev = ctrlPts[idx - 1]
+            val pHandle = ctrlPts[idx]
+            val pNext = ctrlPts[idx + 1]
+            appendPts(sampleCircularArcBetween(pPrev, pHandle, pNext, includeFirst = sampled.isEmpty(), steps = 22))
             idx += 1
         } else {
-            val pA = ctrlPts[idx]
-            val pB = ctrlPts[idx + 1]
-            appendPts(listOf(pA, pB))
-            idx += 1
+            val nextArcWithNeighbors = (idx + 1 until ctrlPts.size).firstOrNull { j ->
+                flags[j] && j - 1 >= 0 && j + 1 < ctrlPts.size
+            }
+            val stopIdx = if (nextArcWithNeighbors != null) nextArcWithNeighbors - 1 else ctrlPts.size - 1
+            if (stopIdx > idx) {
+                val segChunk = ArrayList<Pt2D>(stopIdx - idx + 1)
+                for (k in idx..stopIdx) {
+                    segChunk.add(ctrlPts[k])
+                }
+                appendPts(segChunk)
+                idx = stopIdx
+            } else {
+                if (sampled.isEmpty()) {
+                    sampled.add(ctrlPts[idx])
+                } else if (hypot(ctrlPts[idx].x - sampled.last().x, ctrlPts[idx].y - sampled.last().y) > 1e-4f) {
+                    sampled.add(ctrlPts[idx])
+                }
+                idx += 1
+            }
         }
     }
 
@@ -654,6 +669,87 @@ private object DxfParser {
             }
         }
         return found.toList()
+    }
+
+    private fun inspectAndProbeXggtEntry(
+        bytes: ByteArray,
+        entryName: String,
+        startId: Int
+    ): Pair<List<DxfEntity>, Int> {
+        val id = startId
+        val pieceLabel = entryName.substringAfterLast('/').substringBeforeLast('.').ifBlank { "GERBER_TMP" }
+        val asciiScan = try {
+            String(bytes, Charset.forName("ISO-8859-1"))
+        } catch (_: Exception) {
+            ""
+        }
+        val hasPlainCoordMarker = asciiScan.contains("X") && asciiScan.contains("Y") &&
+            Regex("""X[+-]?\d+(?:\.\d+)?\s*Y[+-]?\d+(?:\.\d+)?""").containsMatchIn(asciiScan)
+        if (hasPlainCoordMarker) {
+            return parseGerberAsciiEntry(bytes, entryName, id)
+        }
+
+        if (bytes.size >= 64) {
+            val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            val runs = mutableListOf<List<Pt2D>>()
+            val cur = mutableListOf<Pt2D>()
+            var pos = 0
+            while (pos <= bytes.size - 8) {
+                val x = buf.getFloat(pos)
+                val y = buf.getFloat(pos + 4)
+                val finiteRange = x.isFinite() && y.isFinite() &&
+                    abs(x) in 1f..5000f && abs(y) in 1f..5000f
+                if (finiteRange) {
+                    val prev = cur.lastOrNull()
+                    if (prev == null || hypot(x - prev.x, y - prev.y) in 0.2f..600f) {
+                        cur.add(Pt2D(x, y))
+                        pos += 8
+                        continue
+                    }
+                }
+                if (cur.size >= 8) {
+                    val minX = cur.minOf { it.x }
+                    val maxX = cur.maxOf { it.x }
+                    val minY = cur.minOf { it.y }
+                    val maxY = cur.maxOf { it.y }
+                    if ((maxX - minX) > 15f && (maxY - minY) > 15f) {
+                        runs.add(cur.toList())
+                    }
+                }
+                cur.clear()
+                pos += 4
+            }
+            if (cur.size >= 8) {
+                val minX = cur.minOf { it.x }
+                val maxX = cur.maxOf { it.x }
+                val minY = cur.minOf { it.y }
+                val maxY = cur.maxOf { it.y }
+                if ((maxX - minX) > 15f && (maxY - minY) > 15f) {
+                    runs.add(cur.toList())
+                }
+            }
+            if (runs.isNotEmpty() && runs.size <= 30) {
+                var nextLocalId = id
+                val out = mutableListOf<DxfEntity>()
+                runs.forEachIndexed { idx, pts ->
+                    out.add(
+                        DxfEntity.PolylineEntity(
+                            id = nextLocalId++,
+                            layer = "TMP:$pieceLabel#$idx",
+                            points = pts,
+                            closed = false,
+                            isInternal = false,
+                            colorArgb = null,
+                            dxfColorIndex = null,
+                            sourceZipEntry = entryName
+                        )
+                    )
+                }
+                return out to nextLocalId
+            }
+        }
+
+        return emptyList<DxfEntity>() to id
     }
 
     private fun cleanAndFilterText(raw: String): String? {
@@ -1270,59 +1366,6 @@ private object DxfParser {
         }
         flushPts(false)
 
-        if (out.isEmpty() && !isXggtBinaryTmp(bytes) && bytes.size >= 32) {
-            for (endian in listOf(ByteOrder.LITTLE_ENDIAN, ByteOrder.BIG_ENDIAN)) {
-                val buf = ByteBuffer.wrap(bytes).order(endian)
-                val candidatePts = mutableListOf<Pt2D>()
-                var pos = 0
-                while (pos <= bytes.size - 8) {
-                    val x = buf.getFloat(pos)
-                    val y = buf.getFloat(pos + 4)
-                    val ok = x.isFinite() && y.isFinite() &&
-                        abs(x) in 0.05f..10000f && abs(y) in 0.05f..10000f
-                    if (ok) {
-                        val prev = candidatePts.lastOrNull()
-                        if (prev == null || hypot(x - prev.x, y - prev.y) in 0.05f..2500f) {
-                            candidatePts.add(Pt2D(x, y))
-                            pos += 8
-                            continue
-                        }
-                    }
-                    if (candidatePts.size >= 5) {
-                        out.add(
-                            DxfEntity.PolylineEntity(
-                                id = id++,
-                                layer = "GBR:$currentPiece",
-                                points = candidatePts.toList(),
-                                closed = false,
-                                isInternal = false,
-                                colorArgb = null,
-                                dxfColorIndex = null,
-                                sourceZipEntry = entryName
-                            )
-                        )
-                    }
-                    candidatePts.clear()
-                    pos += 4
-                }
-                if (candidatePts.size >= 5) {
-                    out.add(
-                        DxfEntity.PolylineEntity(
-                            id = id++,
-                            layer = "GBR:$currentPiece",
-                            points = candidatePts.toList(),
-                            closed = false,
-                            isInternal = false,
-                            colorArgb = null,
-                            dxfColorIndex = null,
-                            sourceZipEntry = entryName
-                        )
-                    )
-                }
-                if (out.isNotEmpty()) break
-            }
-        }
-
         return out to id
     }
 
@@ -1368,6 +1411,12 @@ private object DxfParser {
                 if (isXggtBinaryTmp(entryBytes)) {
                     proprietaryTmpCount++
                     extractedSizes.addAll(extractGarmentSizesFromBinary(entryBytes))
+                    val (probedEntities, updatedId) = inspectAndProbeXggtEntry(entryBytes, entry.name, nextId)
+                    nextId = updatedId
+                    if (probedEntities.isNotEmpty()) {
+                        allEntities.addAll(probedEntities)
+                        parsedEntryCount++
+                    }
                     continue
                 }
 
@@ -1402,7 +1451,7 @@ private object DxfParser {
         val isProprietary = proprietaryTmpCount > 0 && allEntities.isEmpty()
         val diagNote = if (proprietaryTmpCount > 0) {
             val sizeSummary = if (sizeList.isNotEmpty()) "尺码: ${sizeList.joinToString("/")}" else "未检出明文尺码"
-            "XGGT IXPORT DB5.1 专有二进制($proprietaryTmpCount 个条目)，轮廓加密/专有编码无法直接解码；$sizeSummary"
+            "XGGT IXPORT DB5.1 专有二进制($proprietaryTmpCount 个条目)，裁片轮廓为未公开专有编码；$sizeSummary"
         } else {
             ""
         }
@@ -1963,6 +2012,7 @@ fun CadCanvasView(
     measureStart: Pt2D?,
     measureEnd: Pt2D?,
     measuredSegments: List<MeasuredSegmentRef>,
+    showMeasuredLabels: Boolean,
     unitLabel: String,
     onMeasurePoint: (Pt2D, Boolean) -> Unit,
     onMeasureSegmentClick: (MeasuredSegmentRef) -> Unit,
@@ -2133,7 +2183,7 @@ fun CadCanvasView(
                     activeControlIdx = null
                 }
             }
-            .pointerInput(model, scale, pan, activeTool, showTexts, drawPoints, measureStart, measureEnd, measuredSegments) {
+            .pointerInput(model, scale, pan, activeTool, showTexts, drawPoints, measureStart, measureEnd, measuredSegments, showMeasuredLabels) {
                 detectTapGestures(
                     onDoubleTap = { tapPos ->
                         val currentModel = model ?: return@detectTapGestures
@@ -2166,7 +2216,7 @@ fun CadCanvasView(
                         val currentModel = model ?: return@detectTapGestures
                         val worldTap = screenToWorld(tapPos)
                         val snapRadiusWorld = 44f / max(scale, 1e-4f)
-                        val hitToleranceWorld = 36f / max(scale, 1e-4f)
+                        val hitToleranceWorld = 20f / max(scale, 1e-4f)
 
                         if (activeTool == CanvasTool.MEASURE) {
                             val segHit = findNearestSegment(worldTap, currentModel.entities, hitToleranceWorld)
@@ -2402,26 +2452,28 @@ fun CadCanvasView(
                 }
             }
 
-            measuredSegments.forEach { seg ->
-                val sa = worldToScreen(seg.a)
-                val sb = worldToScreen(seg.b)
-                drawLine(
-                    color = Color(0xFF34D399),
-                    start = sa,
-                    end = sb,
-                    strokeWidth = 5f,
-                    cap = StrokeCap.Round
-                )
-                drawCircle(color = Color(0xFF34D399), radius = 8f, center = sa)
-                drawCircle(color = Color(0xFF34D399), radius = 8f, center = sb)
-                val midX = (sa.x + sb.x) * 0.5f + 12f
-                val midY = (sa.y + sb.y) * 0.5f - 12f
-                nativeCanvas.drawText(
-                    String.format(Locale.US, "%s%.2f %s", seg.labelPrefix, seg.length, unitLabel),
-                    midX,
-                    midY,
-                    measureLabelPaint
-                )
+            if (showMeasuredLabels) {
+                measuredSegments.forEach { seg ->
+                    val sa = worldToScreen(seg.a)
+                    val sb = worldToScreen(seg.b)
+                    drawLine(
+                        color = Color(0xFF34D399),
+                        start = sa,
+                        end = sb,
+                        strokeWidth = 5f,
+                        cap = StrokeCap.Round
+                    )
+                    drawCircle(color = Color(0xFF34D399), radius = 8f, center = sa)
+                    drawCircle(color = Color(0xFF34D399), radius = 8f, center = sb)
+                    val midX = (sa.x + sb.x) * 0.5f + 12f
+                    val midY = (sa.y + sb.y) * 0.5f - 12f
+                    nativeCanvas.drawText(
+                        String.format(Locale.US, "%s%.2f %s", seg.labelPrefix, seg.length, unitLabel),
+                        midX,
+                        midY,
+                        measureLabelPaint
+                    )
+                }
             }
 
             if (measureStart != null) {
@@ -2547,6 +2599,7 @@ class MainActivity : ComponentActivity() {
                     var measureStart by remember { mutableStateOf<Pt2D?>(null) }
                     var measureEnd by remember { mutableStateOf<Pt2D?>(null) }
                     var measuredSegments by remember { mutableStateOf<List<MeasuredSegmentRef>>(emptyList()) }
+                    var showMeasuredLabels by remember { mutableStateOf(true) }
                     var drawPoints by remember { mutableStateOf<List<Pt2D>>(emptyList()) }
                     var snappedPoint by remember { mutableStateOf<Pt2D?>(null) }
                     var selectedControlIdx by remember { mutableStateOf<Int?>(null) }
@@ -2605,11 +2658,15 @@ class MainActivity : ComponentActivity() {
                         baseFlags[targetIdx] = nextFlag
                         selectedControlIdx = targetIdx
 
-                        val rebuilt = rebuildEditedPolyline(targetPoly, baseCtrl, baseFlags)
-                        val updatedEntities = current.entities.map { if (it.id == targetPoly.id) rebuilt else it }
+                        val updatedPoly = targetPoly.copy(
+                            controlPoints = baseCtrl,
+                            arcControlFlags = baseFlags,
+                            isSmoothArc = baseFlags.any { it }
+                        )
+                        val updatedEntities = current.entities.map { if (it.id == targetPoly.id) updatedPoly else it }
                         commitModelChange(current.copy(entities = updatedEntities))
                         statusText = if (nextFlag) {
-                            "控制点 #${targetIdx + 1} 已设为弧点（拖动可调弧度，再设可恢复折点）"
+                            "控制点 #${targetIdx + 1} 已设为弧点（拖动调节弧度，线条未变形）"
                         } else {
                             "控制点 #${targetIdx + 1} 已恢复为折点"
                         }
@@ -2643,6 +2700,7 @@ class MainActivity : ComponentActivity() {
                                 measureStart = null
                                 measureEnd = null
                                 measuredSegments = emptyList()
+                                showMeasuredLabels = true
                                 drawPoints = emptyList()
                                 snappedPoint = null
                                 fitCounter++
@@ -2979,8 +3037,10 @@ class MainActivity : ComponentActivity() {
                                 measureStart = measureStart,
                                 measureEnd = measureEnd,
                                 measuredSegments = measuredSegments,
+                                showMeasuredLabels = showMeasuredLabels,
                                 unitLabel = currentUnit.label,
                                 onMeasureSegmentClick = { segHit ->
+                                    showMeasuredLabels = true
                                     val exists = measuredSegments.any {
                                         it.entityId == segHit.entityId && it.segIndex == segHit.segIndex
                                     }
@@ -3007,6 +3067,7 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 onMeasurePoint = { pt, hitSnap ->
+                                    showMeasuredLabels = true
                                     snappedPoint = if (hitSnap) pt else null
                                     if (measureStart == null || measureEnd != null) {
                                         measureStart = pt
@@ -3218,8 +3279,7 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
 
-                            if (drawPoints.isNotEmpty()) {
-                                val canFinish = activeTool == CanvasTool.DRAW_LINE && drawPoints.size >= 2
+                            if (drawPoints.isNotEmpty() || measuredSegments.isNotEmpty()) {
                                 Column(
                                     modifier = Modifier
                                         .align(Alignment.CenterEnd)
@@ -3227,13 +3287,30 @@ class MainActivity : ComponentActivity() {
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
-                                    FloatingToolButton(
-                                        label = "完成",
-                                        active = canFinish,
-                                        activeColor = Color(0xFF0284C7),
-                                        enabled = canFinish,
-                                        onClick = { finishCurrentDrawing() }
-                                    )
+                                    if (drawPoints.isNotEmpty()) {
+                                        val canFinish = activeTool == CanvasTool.DRAW_LINE && drawPoints.size >= 2
+                                        FloatingToolButton(
+                                            label = "完成",
+                                            active = canFinish,
+                                            activeColor = Color(0xFF0284C7),
+                                            enabled = canFinish,
+                                            onClick = { finishCurrentDrawing() }
+                                        )
+                                    }
+                                    if (measuredSegments.isNotEmpty()) {
+                                        FloatingToolButton(
+                                            label = "清测量",
+                                            active = false,
+                                            activeColor = Color(0xFF059669),
+                                            onClick = {
+                                                measuredSegments = emptyList()
+                                                measureStart = null
+                                                measureEnd = null
+                                                snappedPoint = null
+                                                statusText = "已清除所有测量线标注"
+                                            }
+                                        )
+                                    }
                                 }
                             }
 
@@ -3259,18 +3336,21 @@ class MainActivity : ComponentActivity() {
                                             activeTool = CanvasTool.SELECT
                                             measureStart = null
                                             measureEnd = null
-                                            measuredSegments = emptyList()
                                             snappedPoint = null
-                                            statusText = "选择模式"
+                                            statusText = if (measuredSegments.isNotEmpty()) {
+                                                "已退出测量模式（保留 ${measuredSegments.size} 条线长显示，点“清测量”可清除）"
+                                            } else {
+                                                "选择模式"
+                                            }
                                         } else {
                                             if (drawPoints.isNotEmpty()) finishCurrentDrawing()
                                             activeTool = CanvasTool.MEASURE
+                                            showMeasuredLabels = true
                                             drawPoints = emptyList()
                                             measureStart = null
                                             measureEnd = null
-                                            measuredSegments = emptyList()
                                             snappedPoint = null
-                                            statusText = "测量模式：点线显示长度（多线保留，再点同一线取消）"
+                                            statusText = "测量模式：点线显示长度（再点同一线取消，点“清测量”清除全部）"
                                         }
                                     }
                                 )
