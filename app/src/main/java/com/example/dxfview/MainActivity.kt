@@ -221,16 +221,17 @@ enum class CanvasTool {
     SELECT,
     MEASURE,
     DRAW_LINE,
-    EDIT_SHAPE
+    EDIT_SHAPE,
+    TRANSFORM_PIECE
 }
 
 data class MeasuredSegmentRef(
     val entityId: Int,
     val segIndex: Int,
-    val a: Pt2D,
-    val b: Pt2D,
+    val pathPoints: List<Pt2D>,
     val length: Float,
-    val labelPrefix: String = ""
+    val labelPrefix: String = "",
+    val isWholeCurve: Boolean = false
 )
 
 private fun computeBounds(entities: List<DxfEntity>, includeTexts: Boolean = true): FloatArray {
@@ -314,6 +315,70 @@ private fun scaleModel(model: DxfModel, ratio: Float): DxfModel {
         maxX = b[2],
         maxY = b[3]
     )
+}
+
+private fun pieceKeyForEntity(ent: DxfEntity): String {
+    val zipPart = ent.sourceZipEntry?.trim().orEmpty()
+    val layerPart = ent.layer.trim()
+    return if (zipPart.isNotEmpty()) "$zipPart::$layerPart" else layerPart
+}
+
+private fun computePieceAnchor(entities: List<DxfEntity>, anchorEnt: DxfEntity): Pt2D {
+    val key = pieceKeyForEntity(anchorEnt)
+    val samePiece = entities.filter { pieceKeyForEntity(it) == key }
+    val targetList = if (samePiece.isNotEmpty()) samePiece else listOf(anchorEnt)
+    val b = computeBounds(targetList, includeTexts = false)
+    return Pt2D((b[0] + b[2]) * 0.5f, (b[1] + b[3]) * 0.5f)
+}
+
+private fun rotatePointAround(pt: Pt2D, pivot: Pt2D, angleDeg: Float): Pt2D {
+    val rad = Math.toRadians(angleDeg.toDouble())
+    val c = cos(rad)
+    val s = sin(rad)
+    val dx = (pt.x - pivot.x).toDouble()
+    val dy = (pt.y - pivot.y).toDouble()
+    return Pt2D(
+        x = (pivot.x + dx * c - dy * s).toFloat(),
+        y = (pivot.y + dx * s + dy * c).toFloat()
+    )
+}
+
+private fun transformEntity(
+    ent: DxfEntity,
+    dx: Float,
+    dy: Float,
+    pivot: Pt2D,
+    angleDeg: Float
+): DxfEntity {
+    fun xform(pt: Pt2D): Pt2D {
+        val rot = if (abs(angleDeg) > 1e-6f) rotatePointAround(pt, pivot, angleDeg) else pt
+        return Pt2D(rot.x + dx, rot.y + dy)
+    }
+
+    return when (ent) {
+        is DxfEntity.LineEntity -> ent.copy(
+            start = xform(ent.start),
+            end = xform(ent.end)
+        )
+        is DxfEntity.PolylineEntity -> ent.copy(
+            points = ent.points.map(::xform),
+            controlPoints = ent.controlPoints.map(::xform),
+            shadowPoints = ent.shadowPoints.map(::xform),
+            shadowControlPoints = ent.shadowControlPoints.map(::xform)
+        )
+        is DxfEntity.CircleEntity -> ent.copy(
+            center = xform(ent.center)
+        )
+        is DxfEntity.ArcEntity -> ent.copy(
+            center = xform(ent.center),
+            startAngleDeg = ent.startAngleDeg + angleDeg,
+            endAngleDeg = ent.endAngleDeg + angleDeg
+        )
+        is DxfEntity.TextEntity -> ent.copy(
+            position = xform(ent.position),
+            rotationDeg = ent.rotationDeg + angleDeg
+        )
+    }
 }
 
 private fun sampleThreePointArc(
@@ -1784,6 +1849,23 @@ private fun distToSegment(p: Pt2D, a: Pt2D, b: Pt2D): Float {
     return hypot(p.x - projX, p.y - projY)
 }
 
+private fun polylineLength(pts: List<Pt2D>, closed: Boolean): Float {
+    if (pts.size < 2) return 0f
+    var total = 0f
+    for (i in 0 until pts.size - 1) {
+        total += hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
+    }
+    if (closed) {
+        total += hypot(pts.first().x - pts.last().x, pts.first().y - pts.last().y)
+    }
+    return total
+}
+
+private fun buildWholePolylinePath(pts: List<Pt2D>, closed: Boolean): List<Pt2D> {
+    if (pts.size < 2) return emptyList()
+    return if (closed) pts + pts.first() else pts.toList()
+}
+
 private fun findNearestSegment(
     worldPt: Pt2D,
     entities: List<DxfEntity>,
@@ -1800,44 +1882,33 @@ private fun findNearestSegment(
                     bestDist = d
                     bestRef = MeasuredSegmentRef(
                         entityId = ent.id,
-                        segIndex = 0,
-                        a = ent.start,
-                        b = ent.end,
-                        length = hypot(ent.end.x - ent.start.x, ent.end.y - ent.start.y)
+                        segIndex = -1,
+                        pathPoints = listOf(ent.start, ent.end),
+                        length = hypot(ent.end.x - ent.start.x, ent.end.y - ent.start.y),
+                        isWholeCurve = true
                     )
                 }
             }
             is DxfEntity.PolylineEntity -> {
                 if (ent.points.size >= 2) {
+                    var minSegDist = Float.POSITIVE_INFINITY
                     for (i in 0 until ent.points.size - 1) {
-                        val a = ent.points[i]
-                        val b = ent.points[i + 1]
-                        val d = distToSegment(worldPt, a, b)
-                        if (d < bestDist) {
-                            bestDist = d
-                            bestRef = MeasuredSegmentRef(
-                                entityId = ent.id,
-                                segIndex = i,
-                                a = a,
-                                b = b,
-                                length = hypot(b.x - a.x, b.y - a.y)
-                            )
-                        }
+                        minSegDist = min(minSegDist, distToSegment(worldPt, ent.points[i], ent.points[i + 1]))
                     }
                     if (ent.closed) {
-                        val a = ent.points.last()
-                        val b = ent.points.first()
-                        val d = distToSegment(worldPt, a, b)
-                        if (d < bestDist) {
-                            bestDist = d
-                            bestRef = MeasuredSegmentRef(
-                                entityId = ent.id,
-                                segIndex = ent.points.size - 1,
-                                a = a,
-                                b = b,
-                                length = hypot(b.x - a.x, b.y - a.y)
-                            )
-                        }
+                        minSegDist = min(minSegDist, distToSegment(worldPt, ent.points.last(), ent.points.first()))
+                    }
+                    if (minSegDist < bestDist) {
+                        bestDist = minSegDist
+                        val wholePts = buildWholePolylinePath(ent.points, ent.closed)
+                        bestRef = MeasuredSegmentRef(
+                            entityId = ent.id,
+                            segIndex = -1,
+                            pathPoints = wholePts,
+                            length = polylineLength(ent.points, ent.closed),
+                            labelPrefix = if (ent.closed) "周长 " else "线长 ",
+                            isWholeCurve = true
+                        )
                     }
                 }
             }
@@ -1845,29 +1916,26 @@ private fun findNearestSegment(
                 val radialDist = abs(hypot(worldPt.x - ent.center.x, worldPt.y - ent.center.y) - ent.radius)
                 if (radialDist < bestDist) {
                     bestDist = radialDist
-                    val sweepRad = Math.toRadians(
-                        (ent.endAngleDeg - ent.startAngleDeg).let { diff ->
-                            val norm = diff % 360f
-                            if (norm <= 0f) norm + 360f else norm
-                        }.toDouble()
-                    )
-                    val sRad = Math.toRadians(ent.startAngleDeg.toDouble())
-                    val eRad = Math.toRadians(ent.endAngleDeg.toDouble())
-                    val pStart = Pt2D(
-                        (ent.center.x + ent.radius * cos(sRad)).toFloat(),
-                        (ent.center.y + ent.radius * sin(sRad)).toFloat()
-                    )
-                    val pEnd = Pt2D(
-                        (ent.center.x + ent.radius * cos(eRad)).toFloat(),
-                        (ent.center.y + ent.radius * sin(eRad)).toFloat()
-                    )
+                    val sweepDeg = (ent.endAngleDeg - ent.startAngleDeg).let { diff ->
+                        val norm = diff % 360f
+                        if (norm <= 0f) norm + 360f else norm
+                    }
+                    val steps = 28
+                    val arcPts = (0..steps).map { i ->
+                        val deg = ent.startAngleDeg + sweepDeg * (i.toFloat() / steps.toFloat())
+                        val rad = Math.toRadians(deg.toDouble())
+                        Pt2D(
+                            (ent.center.x + ent.radius * cos(rad)).toFloat(),
+                            (ent.center.y + ent.radius * sin(rad)).toFloat()
+                        )
+                    }
                     bestRef = MeasuredSegmentRef(
                         entityId = ent.id,
-                        segIndex = 0,
-                        a = pStart,
-                        b = pEnd,
-                        length = (ent.radius * sweepRad).toFloat(),
-                        labelPrefix = "弧长 "
+                        segIndex = -1,
+                        pathPoints = arcPts,
+                        length = (ent.radius * Math.toRadians(sweepDeg.toDouble())).toFloat(),
+                        labelPrefix = "弧长 ",
+                        isWholeCurve = true
                     )
                 }
             }
@@ -1875,15 +1943,21 @@ private fun findNearestSegment(
                 val radialDist = abs(hypot(worldPt.x - ent.center.x, worldPt.y - ent.center.y) - ent.radius)
                 if (radialDist < bestDist) {
                     bestDist = radialDist
-                    val pLeft = Pt2D(ent.center.x - ent.radius, ent.center.y)
-                    val pRight = Pt2D(ent.center.x + ent.radius, ent.center.y)
+                    val steps = 36
+                    val circlePts = (0..steps).map { i ->
+                        val rad = (2.0 * PI) * (i.toDouble() / steps.toDouble())
+                        Pt2D(
+                            (ent.center.x + ent.radius * cos(rad)).toFloat(),
+                            (ent.center.y + ent.radius * sin(rad)).toFloat()
+                        )
+                    }
                     bestRef = MeasuredSegmentRef(
                         entityId = ent.id,
-                        segIndex = 0,
-                        a = pLeft,
-                        b = pRight,
+                        segIndex = -1,
+                        pathPoints = circlePts,
                         length = (2.0 * PI * ent.radius).toFloat(),
-                        labelPrefix = "周长 "
+                        labelPrefix = "周长 ",
+                        isWholeCurve = true
                     )
                 }
             }
@@ -2022,6 +2096,10 @@ fun CadCanvasView(
     onEditControlMove: (Int, Pt2D) -> Unit,
     onToggleControlArcPoint: (Int) -> Unit,
     selectedControlIdxForArc: Int?,
+    transformPivot: Pt2D?,
+    onPieceDragStart: () -> Unit,
+    onPieceDragDelta: (Float, Float) -> Unit,
+    onPieceRotateDelta: (Float) -> Unit,
     snappedPoint: Pt2D?,
     fitCounter: Int,
     modifier: Modifier = Modifier
@@ -2030,6 +2108,9 @@ fun CadCanvasView(
     var pan by remember { mutableStateOf(Offset.Zero) }
     var canvasSize by remember { mutableStateOf(Size.Zero) }
     var activeControlIdx by remember { mutableStateOf<Int?>(null) }
+    var draggingPiece by remember { mutableStateOf(false) }
+    var rotatingPiece by remember { mutableStateOf(false) }
+    var lastRotateAngleDeg by remember { mutableFloatStateOf(0f) }
 
     val latestModel by rememberUpdatedState(model)
     val latestScale by rememberUpdatedState(scale)
@@ -2037,9 +2118,13 @@ fun CadCanvasView(
     val latestSelectedId by rememberUpdatedState(selectedId)
     val latestActiveTool by rememberUpdatedState(activeTool)
     val latestActiveControlIdx by rememberUpdatedState(activeControlIdx)
+    val latestTransformPivot by rememberUpdatedState(transformPivot)
     val latestOnEditDragStart by rememberUpdatedState(onEditDragStart)
     val latestOnEditControlMove by rememberUpdatedState(onEditControlMove)
     val latestOnToggleControlArcPoint by rememberUpdatedState(onToggleControlArcPoint)
+    val latestOnPieceDragStart by rememberUpdatedState(onPieceDragStart)
+    val latestOnPieceDragDelta by rememberUpdatedState(onPieceDragDelta)
+    val latestOnPieceRotateDelta by rememberUpdatedState(onPieceRotateDelta)
 
     val dashedEffect = remember { PathEffect.dashPathEffect(floatArrayOf(16f, 10f), 0f) }
     val shadowEffect = remember { PathEffect.dashPathEffect(floatArrayOf(10f, 6f), 0f) }
@@ -2082,9 +2167,9 @@ fun CadCanvasView(
         }
     }
 
-    fun worldToScreen(pt: Pt2D): Offset = Offset(
-        x = pt.x * scale + pan.x,
-        y = -pt.y * scale + pan.y
+    fun worldToScreen(pt: Pt2D, curScale: Float = scale, curPan: Offset = pan): Offset = Offset(
+        x = pt.x * curScale + curPan.x,
+        y = -pt.y * curScale + curPan.y
     )
 
     fun screenToWorld(pos: Offset, curScale: Float = scale, curPan: Offset = pan): Pt2D = Pt2D(
@@ -2103,7 +2188,8 @@ fun CadCanvasView(
                     val curModel = latestModel
                     val curSelectedId = latestSelectedId
 
-                    var draggingHandle = false
+                    var handledByMode = false
+
                     if (curTool == CanvasTool.EDIT_SHAPE && curModel != null) {
                         val selectedPoly = curModel.entities.firstOrNull {
                             it.id == curSelectedId && it is DxfEntity.PolylineEntity
@@ -2127,15 +2213,103 @@ fun CadCanvasView(
                                 }
                             }
                             if (bestIdx >= 0) {
-                                draggingHandle = true
+                                handledByMode = true
                                 activeControlIdx = bestIdx
                                 latestOnEditDragStart()
                                 down.consume()
+
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val ch = event.changes.firstOrNull()
+                                    if (ch != null && ch.pressed) {
+                                        val idx = latestActiveControlIdx
+                                        if (idx != null) {
+                                            val worldPt = screenToWorld(ch.position, latestScale, latestPan)
+                                            latestOnEditControlMove(idx, worldPt)
+                                        }
+                                        ch.consume()
+                                    }
+                                } while (event.changes.any { it.pressed })
+                                activeControlIdx = null
+                            }
+                        }
+                    } else if (curTool == CanvasTool.TRANSFORM_PIECE && curModel != null && curSelectedId >= 0) {
+                        val anchorEnt = curModel.entities.firstOrNull { it.id == curSelectedId }
+                        if (anchorEnt != null) {
+                            val pivotWorld = latestTransformPivot ?: computePieceAnchor(curModel.entities, anchorEnt)
+                            val pivotScreen = worldToScreen(pivotWorld, latestScale, latestPan)
+                            val distToPivotPx = hypot(
+                                (down.position.x - pivotScreen.x).toDouble(),
+                                (down.position.y - pivotScreen.y).toDouble()
+                            )
+                            if (distToPivotPx <= 64.0) {
+                                handledByMode = true
+                                rotatingPiece = true
+                                lastRotateAngleDeg = Math.toDegrees(
+                                    atan2(
+                                        (down.position.y - pivotScreen.y).toDouble(),
+                                        (down.position.x - pivotScreen.x).toDouble()
+                                    )
+                                ).toFloat()
+                                latestOnPieceDragStart()
+                                down.consume()
+
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val ch = event.changes.firstOrNull()
+                                    if (ch != null && ch.pressed) {
+                                        val pScreen = worldToScreen(
+                                            latestTransformPivot ?: computePieceAnchor(latestModel?.entities ?: emptyList(), anchorEnt),
+                                            latestScale,
+                                            latestPan
+                                        )
+                                        val curAngle = Math.toDegrees(
+                                            atan2(
+                                                (ch.position.y - pScreen.y).toDouble(),
+                                                (ch.position.x - pScreen.x).toDouble()
+                                            )
+                                        ).toFloat()
+                                        var deltaDeg = curAngle - lastRotateAngleDeg
+                                        while (deltaDeg > 180f) deltaDeg -= 360f
+                                        while (deltaDeg < -180f) deltaDeg += 360f
+                                        lastRotateAngleDeg = curAngle
+                                        latestOnPieceRotateDelta(deltaDeg)
+                                        ch.consume()
+                                    }
+                                } while (event.changes.any { it.pressed })
+                                rotatingPiece = false
+                            } else {
+                                val downWorld = screenToWorld(down.position, latestScale, latestPan)
+                                val hitToleranceWorld = 32f / max(latestScale, 1e-4f)
+                                val hitNearest = findNearestSegment(downWorld, listOf(anchorEnt), hitToleranceWorld)
+                                if (hitNearest != null) {
+                                    handledByMode = true
+                                    draggingPiece = true
+                                    latestOnPieceDragStart()
+                                    down.consume()
+
+                                    var prevWorld = downWorld
+                                    do {
+                                        val event = awaitPointerEvent()
+                                        val ch = event.changes.firstOrNull()
+                                        if (ch != null && ch.pressed) {
+                                            val curWorld = screenToWorld(ch.position, latestScale, latestPan)
+                                            val wdx = curWorld.x - prevWorld.x
+                                            val wdy = curWorld.y - prevWorld.y
+                                            if (abs(wdx) > 1e-5f || abs(wdy) > 1e-5f) {
+                                                latestOnPieceDragDelta(wdx, wdy)
+                                                prevWorld = curWorld
+                                            }
+                                            ch.consume()
+                                        }
+                                    } while (event.changes.any { it.pressed })
+                                    draggingPiece = false
+                                }
                             }
                         }
                     }
 
-                    if (!draggingHandle) {
+                    if (!handledByMode) {
                         var pastTouchSlop = false
                         val touchSlop = viewConfiguration.touchSlop
                         do {
@@ -2165,22 +2339,7 @@ fun CadCanvasView(
                                 }
                             }
                         } while (event.changes.any { it.pressed })
-                        return@awaitEachGesture
                     }
-
-                    do {
-                        val event = awaitPointerEvent()
-                        val ch = event.changes.firstOrNull()
-                        if (ch != null && ch.pressed) {
-                            val idx = latestActiveControlIdx
-                            if (idx != null) {
-                                val worldPt = screenToWorld(ch.position, latestScale, latestPan)
-                                latestOnEditControlMove(idx, worldPt)
-                            }
-                            ch.consume()
-                        }
-                    } while (event.changes.any { it.pressed })
-                    activeControlIdx = null
                 }
             }
             .pointerInput(model, scale, pan, activeTool, showTexts, drawPoints, measureStart, measureEnd, measuredSegments, showMeasuredLabels) {
@@ -2309,9 +2468,14 @@ fun CadCanvasView(
 
             val currentModel = model ?: return@Canvas
             val nativeCanvas = drawContext.canvas.nativeCanvas
+            val activePieceKey = if (activeTool == CanvasTool.TRANSFORM_PIECE && selectedId >= 0) {
+                currentModel.entities.firstOrNull { it.id == selectedId }?.let(::pieceKeyForEntity)
+            } else {
+                null
+            }
 
             for (ent in currentModel.entities) {
-                val isSelected = ent.id == selectedId
+                val isSelected = ent.id == selectedId || (activePieceKey != null && pieceKeyForEntity(ent) == activePieceKey)
                 val customColor = ent.colorArgb?.let { Color(it) }
 
                 val strokeColor = when {
@@ -2354,7 +2518,7 @@ fun CadCanvasView(
                         cap = StrokeCap.Round,
                         pathEffect = effect
                     )
-                    if (isSelected) {
+                    if (isSelected && activeTool != CanvasTool.TRANSFORM_PIECE) {
                         drawCircle(color = Color(0xFFFB923C), radius = 7f, center = p1)
                         drawCircle(color = Color(0xFFFB923C), radius = 7f, center = p2)
                     }
@@ -2379,7 +2543,7 @@ fun CadCanvasView(
                             )
                         )
                     }
-                    if (isSelected && activeTool == CanvasTool.EDIT_SHAPE) {
+                    if (ent.id == selectedId && activeTool == CanvasTool.EDIT_SHAPE) {
                         val handles = if (ent.controlPoints.isNotEmpty()) ent.controlPoints else ent.points
                         handles.forEachIndexed { idx, hp ->
                             val sp = worldToScreen(hp)
@@ -2452,27 +2616,61 @@ fun CadCanvasView(
                 }
             }
 
+            if (activeTool == CanvasTool.TRANSFORM_PIECE && selectedId >= 0) {
+                val anchorEnt = currentModel.entities.firstOrNull { it.id == selectedId }
+                if (anchorEnt != null) {
+                    val pivotWorld = transformPivot ?: computePieceAnchor(currentModel.entities, anchorEnt)
+                    val ps = worldToScreen(pivotWorld)
+                    drawCircle(
+                        color = Color(0xFFFB923C),
+                        radius = 28f,
+                        center = ps,
+                        style = Stroke(width = 3f, pathEffect = shadowEffect)
+                    )
+                    drawCircle(
+                        color = if (rotatingPiece) Color(0xFFFACC15) else Color(0xFFFB923C),
+                        radius = 10f,
+                        center = ps
+                    )
+                    drawLine(
+                        color = Color(0xFFFB923C),
+                        start = Offset(ps.x - 18f, ps.y),
+                        end = Offset(ps.x + 18f, ps.y),
+                        strokeWidth = 2.5f
+                    )
+                    drawLine(
+                        color = Color(0xFFFB923C),
+                        start = Offset(ps.x, ps.y - 18f),
+                        end = Offset(ps.x, ps.y + 18f),
+                        strokeWidth = 2.5f
+                    )
+                }
+            }
+
             if (showMeasuredLabels) {
                 measuredSegments.forEach { seg ->
-                    val sa = worldToScreen(seg.a)
-                    val sb = worldToScreen(seg.b)
-                    drawLine(
-                        color = Color(0xFF34D399),
-                        start = sa,
-                        end = sb,
-                        strokeWidth = 5f,
-                        cap = StrokeCap.Round
-                    )
-                    drawCircle(color = Color(0xFF34D399), radius = 8f, center = sa)
-                    drawCircle(color = Color(0xFF34D399), radius = 8f, center = sb)
-                    val midX = (sa.x + sb.x) * 0.5f + 12f
-                    val midY = (sa.y + sb.y) * 0.5f - 12f
-                    nativeCanvas.drawText(
-                        String.format(Locale.US, "%s%.2f %s", seg.labelPrefix, seg.length, unitLabel),
-                        midX,
-                        midY,
-                        measureLabelPaint
-                    )
+                    if (seg.pathPoints.size >= 2) {
+                        val path = Path()
+                        val firstScr = worldToScreen(seg.pathPoints.first())
+                        path.moveTo(firstScr.x, firstScr.y)
+                        for (i in 1 until seg.pathPoints.size) {
+                            val sp = worldToScreen(seg.pathPoints[i])
+                            path.lineTo(sp.x, sp.y)
+                        }
+                        drawPath(
+                            path = path,
+                            color = Color(0xFF34D399),
+                            style = Stroke(width = 5f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                        )
+                        val midIdx = seg.pathPoints.size / 2
+                        val labelAnchor = worldToScreen(seg.pathPoints[midIdx])
+                        nativeCanvas.drawText(
+                            String.format(Locale.US, "%s%.2f %s", seg.labelPrefix, seg.length, unitLabel),
+                            labelAnchor.x + 12f,
+                            labelAnchor.y - 12f,
+                            measureLabelPaint
+                        )
+                    }
                 }
             }
 
@@ -2603,6 +2801,8 @@ class MainActivity : ComponentActivity() {
                     var drawPoints by remember { mutableStateOf<List<Pt2D>>(emptyList()) }
                     var snappedPoint by remember { mutableStateOf<Pt2D?>(null) }
                     var selectedControlIdx by remember { mutableStateOf<Int?>(null) }
+                    var transformPivot by remember { mutableStateOf<Pt2D?>(null) }
+                    var pieceDragRecorded by remember { mutableStateOf(false) }
 
                     var shadowToggleEnabled by remember { mutableStateOf(true) }
 
@@ -2672,6 +2872,31 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    fun applyPieceTransform(dx: Float, dy: Float, deltaAngleDeg: Float) {
+                        val current = model ?: return
+                        val anchorEnt = current.entities.firstOrNull { it.id == selectedId } ?: return
+                        val targetPieceKey = pieceKeyForEntity(anchorEnt)
+                        val pivot = transformPivot ?: computePieceAnchor(current.entities, anchorEnt)
+
+                        val updatedEntities = current.entities.map { ent ->
+                            if (pieceKeyForEntity(ent) == targetPieceKey) {
+                                transformEntity(ent, dx, dy, pivot, deltaAngleDeg)
+                            } else {
+                                ent
+                            }
+                        }
+                        val nextPivot = Pt2D(pivot.x + dx, pivot.y + dy)
+                        transformPivot = nextPivot
+                        val b = computeBounds(updatedEntities)
+                        model = current.copy(
+                            entities = updatedEntities,
+                            minX = b[0],
+                            minY = b[1],
+                            maxX = b[2],
+                            maxY = b[3]
+                        )
+                    }
+
                     fun loadDxfUri(uri: Uri, sourceUnit: LengthUnit) {
                         try {
                             currentBaseFileName = resolveDisplayName(this@MainActivity, uri)
@@ -2697,6 +2922,7 @@ class MainActivity : ComponentActivity() {
                                 redoStack = emptyList()
                                 selectedId = -1
                                 selectedControlIdx = null
+                                transformPivot = null
                                 measureStart = null
                                 measureEnd = null
                                 measuredSegments = emptyList()
@@ -3028,7 +3254,14 @@ class MainActivity : ComponentActivity() {
                                     selectedControlIdx = null
                                     val hit = model?.entities?.firstOrNull { it.id == id }
                                     if (hit != null) {
-                                        statusText = "选中 #${hit.id} (${hit.layer})"
+                                        if (activeTool == CanvasTool.TRANSFORM_PIECE) {
+                                            transformPivot = computePieceAnchor(model?.entities ?: emptyList(), hit)
+                                            statusText = "已锁定裁片 (${hit.layer})：拖裁片移动，拖中心圆环旋转"
+                                        } else {
+                                            statusText = "选中 #${hit.id} (${hit.layer})"
+                                        }
+                                    } else {
+                                        transformPivot = null
                                     }
                                 },
                                 showTexts = showTexts,
@@ -3041,24 +3274,20 @@ class MainActivity : ComponentActivity() {
                                 unitLabel = currentUnit.label,
                                 onMeasureSegmentClick = { segHit ->
                                     showMeasuredLabels = true
-                                    val exists = measuredSegments.any {
-                                        it.entityId == segHit.entityId && it.segIndex == segHit.segIndex
-                                    }
+                                    val exists = measuredSegments.any { it.entityId == segHit.entityId }
                                     measuredSegments = if (exists) {
-                                        measuredSegments.filterNot {
-                                            it.entityId == segHit.entityId && it.segIndex == segHit.segIndex
-                                        }
+                                        measuredSegments.filterNot { it.entityId == segHit.entityId }
                                     } else {
                                         measuredSegments + segHit
                                     }
                                     measureStart = null
                                     measureEnd = null
                                     statusText = if (exists) {
-                                        "已取消该线长度，当前保留 ${measuredSegments.size} 条标注"
+                                        "已取消该线总长，当前保留 ${measuredSegments.size} 条标注"
                                     } else {
                                         String.format(
                                             Locale.US,
-                                            "%s长度: %.2f %s（已保留%d条标注，再点同一线取消）",
+                                            "%s%.2f %s（已保留%d条整线标注，再点同一线取消）",
                                             segHit.labelPrefix,
                                             segHit.length,
                                             currentUnit.label,
@@ -3146,6 +3375,23 @@ class MainActivity : ComponentActivity() {
                                     toggleControlArcAtIndex(ctrlIdx)
                                 },
                                 selectedControlIdxForArc = selectedControlIdx,
+                                transformPivot = transformPivot,
+                                onPieceDragStart = {
+                                    val current = model ?: return@CadCanvasView
+                                    if (!pieceDragRecorded) {
+                                        undoStack = undoStack + current
+                                        redoStack = emptyList()
+                                        pieceDragRecorded = true
+                                    }
+                                },
+                                onPieceDragDelta = { dx, dy ->
+                                    applyPieceTransform(dx, dy, 0f)
+                                    statusText = "移动裁片中（拖中心圆环可旋转）"
+                                },
+                                onPieceRotateDelta = { deltaDeg ->
+                                    applyPieceTransform(0f, 0f, deltaDeg)
+                                    statusText = String.format(Locale.US, "旋转裁片 %+.1f°", deltaDeg)
+                                },
                                 snappedPoint = snappedPoint,
                                 fitCounter = fitCounter,
                                 modifier = Modifier.fillMaxSize()
@@ -3173,6 +3419,8 @@ class MainActivity : ComponentActivity() {
                                             statusText = "选择模式"
                                         } else {
                                             activeTool = CanvasTool.DRAW_LINE
+                                            transformPivot = null
+                                            pieceDragRecorded = false
                                             measureStart = null
                                             measureEnd = null
                                             drawPoints = emptyList()
@@ -3193,6 +3441,8 @@ class MainActivity : ComponentActivity() {
                                             statusText = "选择模式"
                                         } else {
                                             activeTool = CanvasTool.EDIT_SHAPE
+                                            transformPivot = null
+                                            pieceDragRecorded = false
                                             measureStart = null
                                             measureEnd = null
                                             snappedPoint = null
@@ -3208,6 +3458,38 @@ class MainActivity : ComponentActivity() {
                                                 }
                                             }
                                             statusText = "编辑模式：双击控制点或点“设弧点”切换弧点并拖动"
+                                        }
+                                    }
+                                )
+                                FloatingToolButton(
+                                    label = "移旋",
+                                    active = activeTool == CanvasTool.TRANSFORM_PIECE,
+                                    activeColor = Color(0xFFEA580C),
+                                    onClick = {
+                                        if (drawPoints.isNotEmpty()) finishCurrentDrawing()
+                                        if (activeTool == CanvasTool.TRANSFORM_PIECE) {
+                                            activeTool = CanvasTool.SELECT
+                                            transformPivot = null
+                                            pieceDragRecorded = false
+                                            statusText = "选择模式"
+                                        } else {
+                                            activeTool = CanvasTool.TRANSFORM_PIECE
+                                            selectedControlIdx = null
+                                            pieceDragRecorded = false
+                                            measureStart = null
+                                            measureEnd = null
+                                            snappedPoint = null
+                                            val current = model
+                                            if (current != null) {
+                                                var anchor = current.entities.firstOrNull { it.id == selectedId }
+                                                if (anchor == null) {
+                                                    anchor = current.entities.firstOrNull { !it.isInternal && it !is DxfEntity.TextEntity }
+                                                        ?: current.entities.firstOrNull()
+                                                    if (anchor != null) selectedId = anchor.id
+                                                }
+                                                transformPivot = anchor?.let { computePieceAnchor(current.entities, it) }
+                                            }
+                                            statusText = "移旋模式：先点选裁片，拖裁片移动，拖中心圆环旋转对齐"
                                         }
                                     }
                                 )
@@ -3279,7 +3561,7 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
 
-                            if (drawPoints.isNotEmpty() || measuredSegments.isNotEmpty()) {
+                            if (drawPoints.isNotEmpty() || measuredSegments.isNotEmpty() || activeTool == CanvasTool.TRANSFORM_PIECE) {
                                 Column(
                                     modifier = Modifier
                                         .align(Alignment.CenterEnd)
@@ -3287,6 +3569,26 @@ class MainActivity : ComponentActivity() {
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
+                                    if (activeTool == CanvasTool.TRANSFORM_PIECE && selectedId >= 0) {
+                                        FloatingToolButton(
+                                            label = "旋+15°",
+                                            active = false,
+                                            activeColor = Color(0xFFEA580C),
+                                            onClick = {
+                                                applyPieceTransform(0f, 0f, 15f)
+                                                statusText = "裁片已顺时针旋转 15°"
+                                            }
+                                        )
+                                        FloatingToolButton(
+                                            label = "旋-15°",
+                                            active = false,
+                                            activeColor = Color(0xFFEA580C),
+                                            onClick = {
+                                                applyPieceTransform(0f, 0f, -15f)
+                                                statusText = "裁片已逆时针旋转 15°"
+                                            }
+                                        )
+                                    }
                                     if (drawPoints.isNotEmpty()) {
                                         val canFinish = activeTool == CanvasTool.DRAW_LINE && drawPoints.size >= 2
                                         FloatingToolButton(
@@ -3345,12 +3647,14 @@ class MainActivity : ComponentActivity() {
                                         } else {
                                             if (drawPoints.isNotEmpty()) finishCurrentDrawing()
                                             activeTool = CanvasTool.MEASURE
+                                            transformPivot = null
+                                            pieceDragRecorded = false
                                             showMeasuredLabels = true
                                             drawPoints = emptyList()
                                             measureStart = null
                                             measureEnd = null
                                             snappedPoint = null
-                                            statusText = "测量模式：点线显示长度（再点同一线取消，点“清测量”清除全部）"
+                                            statusText = "测量模式：点线显示整条线/周边线长度（再点同一线取消，点“清测量”清除全部）"
                                         }
                                     }
                                 )
@@ -3380,6 +3684,8 @@ class MainActivity : ComponentActivity() {
                                             model = prev
                                             selectedId = -1
                                             selectedControlIdx = null
+                                            transformPivot = null
+                                            pieceDragRecorded = false
                                             statusText = "已撤销"
                                         }
                                     }
@@ -3397,6 +3703,8 @@ class MainActivity : ComponentActivity() {
                                             model = next
                                             selectedId = -1
                                             selectedControlIdx = null
+                                            transformPivot = null
+                                            pieceDragRecorded = false
                                             statusText = "已重做"
                                         }
                                     }
