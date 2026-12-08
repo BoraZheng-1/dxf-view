@@ -69,6 +69,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
@@ -76,6 +77,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -122,6 +124,20 @@ enum class DrawColorPreset(val label: String, val color: Color, val dxfColorInde
     }
 }
 
+enum class PolylineLineStyle(val label: String, val code: String) {
+    DASHED("虚线", "DASH"),
+    SOLID("实线", "SOLID"),
+    WAVE("波浪线", "WAVE"),
+    ARROW("箭头线", "ARROW");
+
+    fun next(): PolylineLineStyle = when (this) {
+        DASHED -> SOLID
+        SOLID -> WAVE
+        WAVE -> ARROW
+        ARROW -> DASHED
+    }
+}
+
 enum class ControlPointEditSubMode {
     NONE,
     ADD_BY_TAP,
@@ -150,6 +166,7 @@ sealed class DxfEntity {
     abstract val colorArgb: Int?
     abstract val dxfColorIndex: Int?
     abstract val sourceZipEntry: String?
+    open val lineStyle: PolylineLineStyle = PolylineLineStyle.SOLID
 
     data class LineEntity(
         override val id: Int,
@@ -159,7 +176,8 @@ sealed class DxfEntity {
         override val isInternal: Boolean = false,
         override val colorArgb: Int? = null,
         override val dxfColorIndex: Int? = null,
-        override val sourceZipEntry: String? = null
+        override val sourceZipEntry: String? = null,
+        override val lineStyle: PolylineLineStyle = PolylineLineStyle.SOLID
     ) : DxfEntity()
 
     data class PolylineEntity(
@@ -176,7 +194,8 @@ sealed class DxfEntity {
         val shadowControlPoints: List<Pt2D> = emptyList(),
         val shadowPoints: List<Pt2D> = emptyList(),
         val showShadow: Boolean = false,
-        override val sourceZipEntry: String? = null
+        override val sourceZipEntry: String? = null,
+        override val lineStyle: PolylineLineStyle = PolylineLineStyle.SOLID
     ) : DxfEntity()
 
     data class CircleEntity(
@@ -200,7 +219,8 @@ sealed class DxfEntity {
         override val isInternal: Boolean = false,
         override val colorArgb: Int? = null,
         override val dxfColorIndex: Int? = null,
-        override val sourceZipEntry: String? = null
+        override val sourceZipEntry: String? = null,
+        override val lineStyle: PolylineLineStyle = PolylineLineStyle.SOLID
     ) : DxfEntity()
 
     data class TextEntity(
@@ -242,6 +262,20 @@ data class MeasuredSegmentRef(
     val labelPrefix: String = "",
     val isWholeCurve: Boolean = false
 )
+
+private fun parseLineStyleFromLayer(layer: String, isInternal: Boolean): PolylineLineStyle {
+    val upper = layer.uppercase(Locale.ROOT)
+    return when {
+        upper.contains("ARROW") || layer.contains("箭头") -> PolylineLineStyle.ARROW
+        upper.contains("WAVE") || layer.contains("波浪") -> PolylineLineStyle.WAVE
+        upper.contains("SOLID") || layer.contains("实线") -> PolylineLineStyle.SOLID
+        upper.contains("DASH") || layer.contains("虚线") || isInternal -> PolylineLineStyle.DASHED
+        else -> PolylineLineStyle.SOLID
+    }
+}
+
+private fun buildStyleLayerName(basePrefix: String, style: PolylineLineStyle): String =
+    "${basePrefix}_${style.code}"
 
 private fun computeBounds(entities: List<DxfEntity>, includeTexts: Boolean = true): FloatArray {
     var minX = Float.POSITIVE_INFINITY
@@ -405,7 +439,7 @@ private fun polygonAreaAbs(poly: List<Pt2D>): Float {
 }
 
 private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity): Set<Int> {
-    if (anchorEnt.layer == "CUSTOM_LINE" || anchorEnt.layer == "CUSTOM_ARC") {
+    if (anchorEnt.layer.startsWith("CUSTOM_LINE") || anchorEnt.layer.startsWith("CUSTOM_ARC")) {
         return setOf(anchorEnt.id)
     }
 
@@ -421,7 +455,7 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
     val aMaxY = anchorBounds[3]
     val aW = max(aMaxX - aMinX, 1f)
     val aH = max(aMaxY - aMinY, 1f)
-    val margin = max(min(aW, aH) * 0.025f, 0.5f)
+    val margin = max(min(aW, aH) * 0.06f, 2.5f)
 
     val anchorPoly: List<Pt2D>? = when (anchorEnt) {
         is DxfEntity.PolylineEntity -> if (anchorEnt.points.size >= 3) anchorEnt.points else null
@@ -429,12 +463,11 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
     }
     val anchorArea = anchorPoly?.let(::polygonAreaAbs) ?: (aW * aH)
 
-    // Collect other outer contours so internal lines belonging to another piece (especially smaller pieces) are excluded
-    val otherOuterPolys: List<List<Pt2D>> = pool.mapNotNull { other ->
+    // Exclude other pieces' outer contours (both smaller pockets and sibling/larger pieces)
+    val otherPolys: List<List<Pt2D>> = pool.mapNotNull { other ->
         if (other.id == anchorEnt.id) return@mapNotNull null
         if (!isOuterSolidEntity(other) || other !is DxfEntity.PolylineEntity || other.points.size < 3) return@mapNotNull null
-        val oArea = polygonAreaAbs(other.points)
-        if (oArea < anchorArea * 0.98f) other.points else null
+        other.points
     }
 
     val group = LinkedHashSet<Int>()
@@ -443,8 +476,10 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
     for (cand in pool) {
         if (cand.id == anchorEnt.id) continue
         if (cand is DxfEntity.TextEntity) continue
-        if (!cand.isInternal) continue
-        if (isOuterSolidEntity(cand)) continue
+        if (isOuterSolidEntity(cand) && cand is DxfEntity.PolylineEntity && cand.points.size >= 3) {
+            val cArea = polygonAreaAbs(cand.points)
+            if (cArea >= anchorArea * 0.85f) continue
+        }
 
         val cBounds = entityBounds(cand)
         val cMinX = cBounds[0]
@@ -454,7 +489,7 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
         val cW = max(cMaxX - cMinX, 0f)
         val cH = max(cMaxY - cMinY, 0f)
 
-        if (cW > aW * 0.98f || cH > aH * 0.98f) continue
+        if (cW > aW * 1.05f || cH > aH * 1.05f) continue
 
         val withinBox =
             cMinX >= (aMinX - margin) &&
@@ -466,21 +501,24 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
         val samples = entitySamplePoints(cand)
         if (samples.isEmpty()) continue
 
-        val insideOrOnEdge = if (anchorPoly != null) {
+        val insideOrNearEdge = if (anchorPoly != null) {
             val matchCount = samples.count { p ->
-                isPointInsidePolygon(p, anchorPoly) || isPointNearPolygonBoundary(p, anchorPoly, margin)
+                isPointInsidePolygon(p, anchorPoly) || isPointNearPolygonBoundary(p, anchorPoly, margin * 1.8f)
             }
-            matchCount == samples.size
+            matchCount >= max(1, (samples.size * 0.5f).toInt()) || (samples.size == 1 && matchCount == 1)
         } else {
             true
         }
-        if (!insideOrOnEdge) continue
+        if (!insideOrNearEdge) continue
 
-        val belongsToSmallerOtherPiece = otherOuterPolys.any { subPoly ->
-            val insideSub = samples.count { p -> isPointInsidePolygon(p, subPoly) }
-            insideSub * 2 >= samples.size
+        // Do not capture entities that clearly sit inside another piece's outer contour
+        val belongsToOtherPiece = otherPolys.any { oPoly ->
+            val oArea = polygonAreaAbs(oPoly)
+            if (oArea >= anchorArea * 0.85f) return@any false
+            val insideOther = samples.count { p -> isPointInsidePolygon(p, oPoly) }
+            insideOther * 2 >= samples.size
         }
-        if (belongsToSmallerOtherPiece) continue
+        if (belongsToOtherPiece) continue
 
         group.add(cand.id)
     }
@@ -743,7 +781,8 @@ private fun buildHybridControlPolyline(
     dxfColorIndex: Int?,
     closed: Boolean = false,
     isInternal: Boolean = false,
-    sourceZipEntry: String? = null
+    sourceZipEntry: String? = null,
+    lineStyle: PolylineLineStyle = PolylineLineStyle.SOLID
 ): DxfEntity.PolylineEntity? {
     if (ctrlPts.size < 2) return null
     val flags = List(ctrlPts.size) { idx -> arcFlags.getOrElse(idx) { false } }
@@ -761,7 +800,8 @@ private fun buildHybridControlPolyline(
             controlPoints = ctrlPts.toList(),
             arcControlFlags = flags,
             isSmoothArc = false,
-            sourceZipEntry = sourceZipEntry
+            sourceZipEntry = sourceZipEntry,
+            lineStyle = lineStyle
         )
     }
 
@@ -825,7 +865,8 @@ private fun buildHybridControlPolyline(
         controlPoints = ctrlPts.toList(),
         arcControlFlags = flags,
         isSmoothArc = true,
-        sourceZipEntry = sourceZipEntry
+        sourceZipEntry = sourceZipEntry,
+        lineStyle = lineStyle
     )
 }
 
@@ -844,7 +885,8 @@ private fun rebuildEditedPolyline(
         dxfColorIndex = entity.dxfColorIndex,
         closed = entity.closed,
         isInternal = entity.isInternal,
-        sourceZipEntry = entity.sourceZipEntry
+        sourceZipEntry = entity.sourceZipEntry,
+        lineStyle = entity.lineStyle
     ) ?: return entity.copy(
         points = newControlPts,
         controlPoints = newControlPts,
@@ -1142,7 +1184,8 @@ private object DxfParser {
                             isInternal = false,
                             colorArgb = null,
                             dxfColorIndex = null,
-                            sourceZipEntry = entryName
+                            sourceZipEntry = entryName,
+                            lineStyle = PolylineLineStyle.SOLID
                         )
                     )
                 }
@@ -1293,16 +1336,18 @@ private object DxfParser {
                 "LINE" -> {
                     val p1 = Pt2D(floatVal(10), floatVal(20))
                     val p2 = Pt2D(floatVal(11), floatVal(21))
+                    val isInt = isInternalLayer(layer, isClosed = false)
                     targetList.add(
                         DxfEntity.LineEntity(
                             id = nextId++,
                             layer = layer,
                             start = p1,
                             end = p2,
-                            isInternal = isInternalLayer(layer, isClosed = false),
+                            isInternal = isInt,
                             colorArgb = mappedColor,
                             dxfColorIndex = rawColor,
-                            sourceZipEntry = sourceZipEntry
+                            sourceZipEntry = sourceZipEntry,
+                            lineStyle = parseLineStyleFromLayer(layer, isInt)
                         )
                     )
                 }
@@ -1322,32 +1367,36 @@ private object DxfParser {
                     }
                     val closed = (intVal(70, 0) and 1) == 1
                     if (pts.size >= 2) {
+                        val isInt = isInternalLayer(layer, isClosed = closed)
                         targetList.add(
                             DxfEntity.PolylineEntity(
                                 id = nextId++,
                                 layer = layer,
                                 points = pts,
                                 closed = closed,
-                                isInternal = isInternalLayer(layer, isClosed = closed),
+                                isInternal = isInt,
                                 colorArgb = mappedColor,
                                 dxfColorIndex = rawColor,
-                                sourceZipEntry = sourceZipEntry
+                                sourceZipEntry = sourceZipEntry,
+                                lineStyle = parseLineStyleFromLayer(layer, isInt)
                             )
                         )
                     }
                 }
                 "POLYLINE" -> {
                     val closed = (intVal(70, 0) and 1) == 1
+                    val isInt = isInternalLayer(layer, isClosed = closed)
                     targetList.add(
                         DxfEntity.PolylineEntity(
                             id = nextId++,
                             layer = layer,
                             points = mutableListOf(),
                             closed = closed,
-                            isInternal = isInternalLayer(layer, isClosed = closed),
+                            isInternal = isInt,
                             colorArgb = mappedColor,
                             dxfColorIndex = rawColor,
-                            sourceZipEntry = sourceZipEntry
+                            sourceZipEntry = sourceZipEntry,
+                            lineStyle = parseLineStyleFromLayer(layer, isInt)
                         )
                     )
                 }
@@ -1378,6 +1427,7 @@ private object DxfParser {
                 "ARC" -> {
                     val r = floatVal(40)
                     if (r > 0f) {
+                        val isInt = isInternalLayer(layer, isClosed = false)
                         targetList.add(
                             DxfEntity.ArcEntity(
                                 id = nextId++,
@@ -1386,10 +1436,11 @@ private object DxfParser {
                                 radius = r,
                                 startAngleDeg = floatVal(50),
                                 endAngleDeg = floatVal(51),
-                                isInternal = isInternalLayer(layer, isClosed = false),
+                                isInternal = isInt,
                                 colorArgb = mappedColor,
                                 dxfColorIndex = rawColor,
-                                sourceZipEntry = sourceZipEntry
+                                sourceZipEntry = sourceZipEntry,
+                                lineStyle = parseLineStyleFromLayer(layer, isInt)
                             )
                         )
                     }
@@ -1465,16 +1516,18 @@ private object DxfParser {
                     if (pts.size >= 2) {
                         val isFull = abs((floatVal(42) - floatVal(41)) - (PI * 2.0).toFloat()) < 1e-3f ||
                             abs(floatVal(42) - floatVal(41)) < 1e-5f
+                        val isInt = isInternalLayer(layer, isClosed = isFull)
                         targetList.add(
                             DxfEntity.PolylineEntity(
                                 id = nextId++,
                                 layer = layer,
                                 points = pts,
                                 closed = isFull,
-                                isInternal = isInternalLayer(layer, isClosed = isFull),
+                                isInternal = isInt,
                                 colorArgb = mappedColor,
                                 dxfColorIndex = rawColor,
-                                sourceZipEntry = sourceZipEntry
+                                sourceZipEntry = sourceZipEntry,
+                                lineStyle = parseLineStyleFromLayer(layer, isInt)
                             )
                         )
                     }
@@ -1495,16 +1548,18 @@ private object DxfParser {
                     }
                     if (ctrlPts.size >= 2) {
                         val closed = (intVal(70, 0) and 1) == 1
+                        val isInt = isInternalLayer(layer, isClosed = closed)
                         targetList.add(
                             DxfEntity.PolylineEntity(
                                 id = nextId++,
                                 layer = layer,
                                 points = ctrlPts,
                                 closed = closed,
-                                isInternal = isInternalLayer(layer, isClosed = closed),
+                                isInternal = isInt,
                                 colorArgb = mappedColor,
                                 dxfColorIndex = rawColor,
-                                sourceZipEntry = sourceZipEntry
+                                sourceZipEntry = sourceZipEntry,
+                                lineStyle = parseLineStyleFromLayer(layer, isInt)
                             )
                         )
                     }
@@ -1535,30 +1590,34 @@ private object DxfParser {
                         val effIdx = bEnt.dxfColorIndex ?: rawColor
                         when (bEnt) {
                             is DxfEntity.LineEntity -> {
+                                val isInt = isInternalLayer(mappedLayer, isClosed = false)
                                 targetList.add(
                                     DxfEntity.LineEntity(
                                         id = nextId++,
                                         layer = mappedLayer,
                                         start = xform(bEnt.start),
                                         end = xform(bEnt.end),
-                                        isInternal = isInternalLayer(mappedLayer, isClosed = false),
+                                        isInternal = isInt,
                                         colorArgb = effArgb,
                                         dxfColorIndex = effIdx,
-                                        sourceZipEntry = sourceZipEntry
+                                        sourceZipEntry = sourceZipEntry,
+                                        lineStyle = parseLineStyleFromLayer(mappedLayer, isInt)
                                     )
                                 )
                             }
                             is DxfEntity.PolylineEntity -> {
+                                val isInt = isInternalLayer(mappedLayer, isClosed = bEnt.closed)
                                 targetList.add(
                                     DxfEntity.PolylineEntity(
                                         id = nextId++,
                                         layer = mappedLayer,
                                         points = bEnt.points.map(::xform),
                                         closed = bEnt.closed,
-                                        isInternal = isInternalLayer(mappedLayer, isClosed = bEnt.closed),
+                                        isInternal = isInt,
                                         colorArgb = effArgb,
                                         dxfColorIndex = effIdx,
-                                        sourceZipEntry = sourceZipEntry
+                                        sourceZipEntry = sourceZipEntry,
+                                        lineStyle = parseLineStyleFromLayer(mappedLayer, isInt)
                                     )
                                 )
                             }
@@ -1577,6 +1636,7 @@ private object DxfParser {
                                 )
                             }
                             is DxfEntity.ArcEntity -> {
+                                val isInt = isInternalLayer(mappedLayer, isClosed = false)
                                 targetList.add(
                                     DxfEntity.ArcEntity(
                                         id = nextId++,
@@ -1585,10 +1645,11 @@ private object DxfParser {
                                         radius = bEnt.radius * abs(sx),
                                         startAngleDeg = bEnt.startAngleDeg + rotDeg,
                                         endAngleDeg = bEnt.endAngleDeg + rotDeg,
-                                        isInternal = isInternalLayer(mappedLayer, isClosed = false),
+                                        isInternal = isInt,
                                         colorArgb = effArgb,
                                         dxfColorIndex = effIdx,
-                                        sourceZipEntry = sourceZipEntry
+                                        sourceZipEntry = sourceZipEntry,
+                                        lineStyle = parseLineStyleFromLayer(mappedLayer, isInt)
                                     )
                                 )
                             }
@@ -1718,7 +1779,8 @@ private object DxfParser {
                         isInternal = false,
                         colorArgb = null,
                         dxfColorIndex = null,
-                        sourceZipEntry = entryName
+                        sourceZipEntry = entryName,
+                        lineStyle = PolylineLineStyle.SOLID
                     )
                 )
             }
@@ -1971,16 +2033,25 @@ private object DxfParser {
         out.flush()
     }
 
-    fun exportDxf(model: DxfModel, out: OutputStream) {
+    // Export DXF in millimeters (mm) by default regardless of current display unit
+    fun exportDxf(model: DxfModel, currentUnit: LengthUnit, out: OutputStream) {
+        val mmRatio = currentUnit.mmFactor
+        val mmModel = scaleModel(model, mmRatio)
         val sb = StringBuilder()
         fun pair(code: Int, value: Any) {
             sb.append(code).append("\n").append(value).append("\n")
         }
 
         pair(0, "SECTION")
+        pair(2, "HEADER")
+        pair(9, "\$INSUNITS")
+        pair(70, 4)
+        pair(0, "ENDSEC")
+
+        pair(0, "SECTION")
         pair(2, "ENTITIES")
 
-        for (ent in model.entities) {
+        for (ent in mmModel.entities) {
             when (ent) {
                 is DxfEntity.LineEntity -> {
                     pair(0, "LINE")
@@ -2424,6 +2495,112 @@ private fun snapToNearestPoint(
     return bestPt to (bestDist < snapRadiusWorld)
 }
 
+private fun buildStyledPolylinePath(
+    screenPts: List<Offset>,
+    closed: Boolean,
+    style: PolylineLineStyle
+): Pair<Path, Path?> {
+    val mainPath = Path()
+    var arrowPath: Path? = null
+    if (screenPts.size < 2) return mainPath to null
+
+    if (style != PolylineLineStyle.WAVE) {
+        mainPath.moveTo(screenPts.first().x, screenPts.first().y)
+        for (i in 1 until screenPts.size) {
+            mainPath.lineTo(screenPts[i].x, screenPts[i].y)
+        }
+        if (closed) mainPath.close()
+    } else {
+        val ampPx = 7f
+        val waveLenPx = 22f
+        val segs = if (closed) {
+            (0 until screenPts.size).map { i -> screenPts[i] to screenPts[(i + 1) % screenPts.size] }
+        } else {
+            (0 until screenPts.size - 1).map { i -> screenPts[i] to screenPts[i + 1] }
+        }
+        var started = false
+        for ((pA, pB) in segs) {
+            val dx = pB.x - pA.x
+            val dy = pB.y - pA.y
+            val len = hypot(dx, dy)
+            if (len < 1e-3f) continue
+            val ux = dx / len
+            val uy = dy / len
+            val nx = -uy
+            val ny = ux
+            val steps = max(4, (len / 4f).toInt())
+            for (s in 0..steps) {
+                val t = s.toFloat() / steps.toFloat()
+                val distAlong = t * len
+                val waveOffset = sin(distAlong / waveLenPx * 2.0 * PI).toFloat() * ampPx
+                val px = pA.x + ux * distAlong + nx * waveOffset
+                val py = pA.y + uy * distAlong + ny * waveOffset
+                if (!started) {
+                    mainPath.moveTo(px, py)
+                    started = true
+                } else {
+                    mainPath.lineTo(px, py)
+                }
+            }
+        }
+    }
+
+    if (style == PolylineLineStyle.ARROW) {
+        val tail = screenPts[screenPts.size - 2]
+        val tip = screenPts.last()
+        val ang = atan2((tip.y - tail.y).toDouble(), (tip.x - tail.x).toDouble())
+        val headLen = 18.0
+        val spread = Math.toRadians(28.0)
+        val a1 = ang + PI - spread
+        val a2 = ang + PI + spread
+        arrowPath = Path().apply {
+            moveTo(tip.x, tip.y)
+            lineTo((tip.x + cos(a1) * headLen).toFloat(), (tip.y + sin(a1) * headLen).toFloat())
+            moveTo(tip.x, tip.y)
+            lineTo((tip.x + cos(a2) * headLen).toFloat(), (tip.y + sin(a2) * headLen).toFloat())
+        }
+    }
+
+    return mainPath to arrowPath
+}
+
+private fun DrawScope.drawStyledEntityPath(
+    screenPts: List<Offset>,
+    closed: Boolean,
+    style: PolylineLineStyle,
+    strokeColor: Color,
+    strokeWidth: Float,
+    dashedEffect: PathEffect
+) {
+    if (screenPts.size < 2) return
+    val (mainPath, arrowPath) = buildStyledPolylinePath(screenPts, closed, style)
+    val effect: PathEffect? = when (style) {
+        PolylineLineStyle.DASHED -> dashedEffect
+        PolylineLineStyle.SOLID, PolylineLineStyle.WAVE, PolylineLineStyle.ARROW -> null
+    }
+    drawPath(
+        path = mainPath,
+        color = strokeColor,
+        style = Stroke(
+            width = strokeWidth,
+            cap = StrokeCap.Round,
+            join = StrokeJoin.Round,
+            pathEffect = effect
+        )
+    )
+    if (arrowPath != null) {
+        drawPath(
+            path = arrowPath,
+            color = strokeColor,
+            style = Stroke(
+                width = strokeWidth * 1.15f,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round
+            )
+        )
+    }
+}
+
 private fun formatEntityDetail(entity: DxfEntity, unit: LengthUnit): String = when (entity) {
     is DxfEntity.LineEntity -> {
         val len = hypot(entity.end.x - entity.start.x, entity.end.y - entity.start.y)
@@ -2502,6 +2679,7 @@ fun CadCanvasView(
     onTapAddControlPoint: (Pt2D) -> Unit,
     onTapRemoveControlPoint: (Pt2D, Float) -> Unit,
     activeDrawColor: Color,
+    activePolylineLineStyle: PolylineLineStyle,
     measureStart: Pt2D?,
     measureEnd: Pt2D?,
     measuredSegments: List<MeasuredSegmentRef>,
@@ -2774,7 +2952,7 @@ fun CadCanvasView(
                     }
                 }
             }
-            .pointerInput(model, scale, pan, activeTool, controlPointEditSubMode, showTexts, drawPoints, measureStart, measureEnd, measuredSegments, showMeasuredLabels, alignPickMode, alignPts, lockedPieceGroupIds) {
+            .pointerInput(model, scale, pan, activeTool, controlPointEditSubMode, showTexts, drawPoints, measureStart, measureEnd, measuredSegments, showMeasuredLabels, alignPickMode, alignPts, lockedPieceGroupIds, activePolylineLineStyle) {
                 detectTapGestures(
                     onDoubleTap = { tapPos ->
                         val currentModel = model ?: return@detectTapGestures
@@ -2805,29 +2983,29 @@ fun CadCanvasView(
                     },
                     onTap = { tapPos ->
                         val currentModel = model ?: return@detectTapGestures
-                        val worldTap = screenToWorld(tapPos)
+                        val rawWorldTap = screenToWorld(tapPos)
                         val snapRadiusWorld = 44f / max(scale, 1e-4f)
                         val hitToleranceWorld = 20f / max(scale, 1e-4f)
 
                         if (activeTool == CanvasTool.TRANSFORM_PIECE && alignPickMode) {
-                            val (snapped, _) = snapOntoEntityCurves(worldTap, currentModel.entities, snapRadiusWorld)
+                            val (snapped, _) = snapOntoEntityCurves(rawWorldTap, currentModel.entities, snapRadiusWorld)
                             onAlignPointPicked(snapped)
                             return@detectTapGestures
                         }
 
                         if (activeTool == CanvasTool.MEASURE) {
-                            val segHit = findNearestSegment(worldTap, currentModel.entities, hitToleranceWorld)
+                            val segHit = findNearestSegment(rawWorldTap, currentModel.entities, hitToleranceWorld)
                             if (segHit != null) {
                                 onMeasureSegmentClick(segHit)
                                 return@detectTapGestures
                             }
-                            val (snapped, hitSnap) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
+                            val (snapped, hitSnap) = snapToNearestPoint(rawWorldTap, currentModel.entities, snapRadiusWorld)
                             onMeasurePoint(snapped, hitSnap)
                             return@detectTapGestures
                         }
 
                         if (activeTool == CanvasTool.DRAW_LINE) {
-                            val (snapped, hitSnap) = snapToNearestPoint(worldTap, currentModel.entities, snapRadiusWorld)
+                            val (snapped, hitSnap) = snapOntoEntityCurves(rawWorldTap, currentModel.entities, snapRadiusWorld)
                             onDrawPoint(snapped, hitSnap)
                             return@detectTapGestures
                         }
@@ -2835,12 +3013,12 @@ fun CadCanvasView(
                         if (activeTool == CanvasTool.EDIT_SHAPE) {
                             when (controlPointEditSubMode) {
                                 ControlPointEditSubMode.ADD_BY_TAP -> {
-                                    latestOnTapAddControlPoint(worldTap)
+                                    latestOnTapAddControlPoint(rawWorldTap)
                                     return@detectTapGestures
                                 }
                                 ControlPointEditSubMode.REMOVE_BY_TAP -> {
                                     val removeRadiusWorld = 56f / max(scale, 1e-4f)
-                                    latestOnTapRemoveControlPoint(worldTap, removeRadiusWorld)
+                                    latestOnTapRemoveControlPoint(rawWorldTap, removeRadiusWorld)
                                     return@detectTapGestures
                                 }
                                 ControlPointEditSubMode.NONE -> {
@@ -2857,7 +3035,7 @@ fun CadCanvasView(
                                         var bestIdx = -1
                                         var bestD = handleRadiusWorld
                                         handles.forEachIndexed { idx, hp ->
-                                            val d = hypot(worldTap.x - hp.x, worldTap.y - hp.y)
+                                            val d = hypot(rawWorldTap.x - hp.x, rawWorldTap.y - hp.y)
                                             if (d < bestD) {
                                                 bestD = d
                                                 bestIdx = idx
@@ -2885,7 +3063,7 @@ fun CadCanvasView(
                         for (ent in candidates) {
                             if (ent is DxfEntity.TextEntity && !showTexts) continue
                             val d = when (ent) {
-                                is DxfEntity.LineEntity -> distToSegment(worldTap, ent.start, ent.end)
+                                is DxfEntity.LineEntity -> distToSegment(rawWorldTap, ent.start, ent.end)
                                 is DxfEntity.PolylineEntity -> {
                                     if (ent.points.size < 2) {
                                         Float.POSITIVE_INFINITY
@@ -2894,26 +3072,26 @@ fun CadCanvasView(
                                         for (i in 0 until ent.points.size - 1) {
                                             minSegDist = min(
                                                 minSegDist,
-                                                distToSegment(worldTap, ent.points[i], ent.points[i + 1])
+                                                distToSegment(rawWorldTap, ent.points[i], ent.points[i + 1])
                                             )
                                         }
                                         if (ent.closed) {
                                             minSegDist = min(
                                                 minSegDist,
-                                                distToSegment(worldTap, ent.points.last(), ent.points.first())
+                                                distToSegment(rawWorldTap, ent.points.last(), ent.points.first())
                                             )
                                         }
                                         minSegDist
                                     }
                                 }
                                 is DxfEntity.CircleEntity -> {
-                                    abs(hypot(worldTap.x - ent.center.x, worldTap.y - ent.center.y) - ent.radius)
+                                    abs(hypot(rawWorldTap.x - ent.center.x, rawWorldTap.y - ent.center.y) - ent.radius)
                                 }
                                 is DxfEntity.ArcEntity -> {
-                                    abs(hypot(worldTap.x - ent.center.x, worldTap.y - ent.center.y) - ent.radius)
+                                    abs(hypot(rawWorldTap.x - ent.center.x, rawWorldTap.y - ent.center.y) - ent.radius)
                                 }
                                 is DxfEntity.TextEntity -> {
-                                    hypot(worldTap.x - ent.position.x, worldTap.y - ent.position.y)
+                                    hypot(rawWorldTap.x - ent.position.x, rawWorldTap.y - ent.position.y)
                                 }
                             }
 
@@ -2969,7 +3147,7 @@ fun CadCanvasView(
                     else -> Color(0xFF38BDF8)
                 }
                 val strokeWidth = if (isSelected) 4.8f else if (customColor != null) 3.2f else 2.2f
-                val effect: PathEffect? = if (ent.isInternal && (customColor == null || isSelected)) dashedEffect else null
+                val fallbackDash: PathEffect? = if (ent.isInternal && (customColor == null || isSelected)) dashedEffect else null
 
                 if (ent is DxfEntity.PolylineEntity && ent.showShadow && ent.shadowPoints.size >= 2) {
                     val sPath = Path()
@@ -2995,13 +3173,13 @@ fun CadCanvasView(
                 if (ent is DxfEntity.LineEntity) {
                     val p1 = worldToScreen(ent.start)
                     val p2 = worldToScreen(ent.end)
-                    drawLine(
-                        color = strokeColor,
-                        start = p1,
-                        end = p2,
+                    drawStyledEntityPath(
+                        screenPts = listOf(p1, p2),
+                        closed = false,
+                        style = ent.lineStyle,
+                        strokeColor = strokeColor,
                         strokeWidth = strokeWidth,
-                        cap = StrokeCap.Round,
-                        pathEffect = effect
+                        dashedEffect = dashedEffect
                     )
                     if (isSelected && activeTool != CanvasTool.TRANSFORM_PIECE) {
                         drawCircle(color = Color(0xFFFB923C), radius = 7f, center = p1)
@@ -3009,23 +3187,14 @@ fun CadCanvasView(
                     }
                 } else if (ent is DxfEntity.PolylineEntity) {
                     if (ent.points.size >= 2) {
-                        val path = Path()
-                        val firstPt = worldToScreen(ent.points.first())
-                        path.moveTo(firstPt.x, firstPt.y)
-                        for (i in 1 until ent.points.size) {
-                            val pt = worldToScreen(ent.points[i])
-                            path.lineTo(pt.x, pt.y)
-                        }
-                        if (ent.closed) path.close()
-                        drawPath(
-                            path = path,
-                            color = strokeColor,
-                            style = Stroke(
-                                width = strokeWidth,
-                                cap = StrokeCap.Round,
-                                join = StrokeJoin.Round,
-                                pathEffect = effect
-                            )
+                        val screenPts = ent.points.map(::worldToScreen)
+                        drawStyledEntityPath(
+                            screenPts = screenPts,
+                            closed = ent.closed,
+                            style = ent.lineStyle,
+                            strokeColor = strokeColor,
+                            strokeWidth = strokeWidth,
+                            dashedEffect = dashedEffect
                         )
                     }
                     if (ent.id == selectedId && activeTool == CanvasTool.EDIT_SHAPE) {
@@ -3066,7 +3235,7 @@ fun CadCanvasView(
                         color = strokeColor,
                         radius = rPx,
                         center = c,
-                        style = Stroke(width = strokeWidth, pathEffect = effect)
+                        style = Stroke(width = strokeWidth, pathEffect = fallbackDash)
                     )
                 } else if (ent is DxfEntity.ArcEntity) {
                     val c = worldToScreen(ent.center)
@@ -3082,7 +3251,7 @@ fun CadCanvasView(
                         useCenter = false,
                         topLeft = Offset(c.x - rPx, c.y - rPx),
                         size = Size(rPx * 2f, rPx * 2f),
-                        style = Stroke(width = strokeWidth, cap = StrokeCap.Round, pathEffect = effect)
+                        style = Stroke(width = strokeWidth, cap = StrokeCap.Round, pathEffect = fallbackDash)
                     )
                 } else if (ent is DxfEntity.TextEntity) {
                     if (showTexts) {
@@ -3194,17 +3363,13 @@ fun CadCanvasView(
 
             if (drawPoints.isNotEmpty()) {
                 if (activeTool == CanvasTool.DRAW_LINE && drawPoints.size >= 2) {
-                    val path = Path()
-                    val f = worldToScreen(drawPoints.first())
-                    path.moveTo(f.x, f.y)
-                    for (i in 1 until drawPoints.size) {
-                        val sp = worldToScreen(drawPoints[i])
-                        path.lineTo(sp.x, sp.y)
-                    }
-                    drawPath(
-                        path = path,
-                        color = activeDrawColor,
-                        style = Stroke(width = 3f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    drawStyledEntityPath(
+                        screenPts = drawPoints.map(::worldToScreen),
+                        closed = false,
+                        style = activePolylineLineStyle,
+                        strokeColor = activeDrawColor,
+                        strokeWidth = 3f,
+                        dashedEffect = dashedEffect
                     )
                 }
                 for (pt in drawPoints) {
@@ -3291,6 +3456,11 @@ class MainActivity : ComponentActivity() {
                     var controlPointEditSubMode by remember { mutableStateOf(ControlPointEditSubMode.NONE) }
 
                     var activeColorPreset by remember { mutableStateOf(DrawColorPreset.RED) }
+                    var activePolylineLineStyle by remember { mutableStateOf(PolylineLineStyle.DASHED) }
+                    var showEndpointDistDialog by remember { mutableStateOf(false) }
+                    var startDistInput by remember { mutableStateOf("") }
+                    var endDistInput by remember { mutableStateOf("") }
+
                     var showTexts by remember { mutableStateOf(false) }
                     var activeTool by remember { mutableStateOf(CanvasTool.SELECT) }
                     var measureStart by remember { mutableStateOf<Pt2D?>(null) }
@@ -3353,27 +3523,85 @@ class MainActivity : ComponentActivity() {
                         val current = model ?: return
                         val defaultZipEntry = zipSession?.entries?.firstOrNull { it.parsedAsText }?.name
                         if (activeTool == CanvasTool.DRAW_LINE && drawPoints.size >= 2) {
+                            val isDashInternal = activePolylineLineStyle == PolylineLineStyle.DASHED
                             val newPoly = DxfEntity.PolylineEntity(
                                 id = nextEntityId++,
-                                layer = "CUSTOM_LINE",
+                                layer = buildStyleLayerName("CUSTOM_LINE", activePolylineLineStyle),
                                 points = drawPoints,
                                 closed = false,
-                                isInternal = false,
+                                isInternal = isDashInternal,
                                 colorArgb = activeColorPreset.color.toArgb(),
                                 dxfColorIndex = activeColorPreset.dxfColorIndex,
                                 controlPoints = drawPoints,
                                 arcControlFlags = List(drawPoints.size) { false },
                                 isSmoothArc = false,
-                                sourceZipEntry = defaultZipEntry
+                                sourceZipEntry = defaultZipEntry,
+                                lineStyle = activePolylineLineStyle
                             )
                             commitModelChange(current.copy(entities = current.entities + newPoly))
                             selectedId = newPoly.id
-                            statusText = "已添加折线(${drawPoints.size}点)，编辑中可将控制点设为弧点"
+                            statusText = "已添加${activePolylineLineStyle.label}(${drawPoints.size}点)"
                         }
                         drawPoints = emptyList()
                         snappedPoint = null
                     }
 
+                    fun applyEndpointOffsetsToPolyline(startOff: Float?, endOff: Float?) {
+                        val current = model ?: return
+                        val targetPoly = current.entities.firstOrNull {
+                            it.id == selectedId && it is DxfEntity.PolylineEntity
+                        } as? DxfEntity.PolylineEntity
+                        val pts = if (targetPoly != null && targetPoly.points.size >= 2) {
+                            targetPoly.points.toMutableList()
+                        } else if (drawPoints.size >= 2) {
+                            drawPoints.toMutableList()
+                        } else {
+                            null
+                        }
+
+                        if (pts == null || pts.size < 2) {
+                            statusText = "请先绘制或选中一条至少 2 个点的线条"
+                            return
+                        }
+
+                        if (startOff != null) {
+                            val dx = pts[1].x - pts[0].x
+                            val dy = pts[1].y - pts[0].y
+                            val len = hypot(dx, dy)
+                            if (len > 1e-5f) {
+                                pts[0] = Pt2D(pts[0].x + (dx / len) * startOff, pts[0].y + (dy / len) * startOff)
+                            }
+                        }
+                        if (endOff != null) {
+                            val n = pts.size
+                            val dx = pts[n - 1].x - pts[n - 2].x
+                            val dy = pts[n - 1].y - pts[n - 2].y
+                            val len = hypot(dx, dy)
+                            if (len > 1e-5f) {
+                                pts[n - 1] = Pt2D(pts[n - 1].x + (dx / len) * endOff, pts[n - 1].y + (dy / len) * endOff)
+                            }
+                        }
+
+                        if (targetPoly != null) {
+                            val nextCtrl = if (targetPoly.controlPoints.size == targetPoly.points.size) {
+                                val mc = targetPoly.controlPoints.toMutableList()
+                                mc[0] = pts.first()
+                                mc[mc.lastIndex] = pts.last()
+                                mc
+                            } else {
+                                pts.toList()
+                            }
+                            val updatedPoly = targetPoly.copy(points = pts, controlPoints = nextCtrl)
+                            val updatedEntities = current.entities.map { if (it.id == targetPoly.id) updatedPoly else it }
+                            commitModelChange(current.copy(entities = updatedEntities))
+                            statusText = "已应用起/终点距离调整 (${currentUnit.label})"
+                        } else {
+                            drawPoints = pts
+                            statusText = "已更新当前绘制起/终点距离 (${currentUnit.label})"
+                        }
+                    }
+
+                    // Toggle arc flag on control point without shifting control points or altering existing geometry
                     fun toggleControlArcAtIndex(targetIdx: Int) {
                         val current = model ?: return
                         val targetPoly = current.entities.firstOrNull {
@@ -3381,9 +3609,9 @@ class MainActivity : ComponentActivity() {
                         } as? DxfEntity.PolylineEntity ?: return
 
                         val baseCtrl = if (targetPoly.controlPoints.isNotEmpty()) {
-                            targetPoly.controlPoints
+                            targetPoly.controlPoints.toList()
                         } else {
-                            targetPoly.points
+                            targetPoly.points.toList()
                         }
                         if (targetIdx !in baseCtrl.indices) return
 
@@ -3394,7 +3622,9 @@ class MainActivity : ComponentActivity() {
                         baseFlags[targetIdx] = nextFlag
                         selectedControlIdx = targetIdx
 
+                        val preservePts = if (targetPoly.points.size >= 2) targetPoly.points.toList() else baseCtrl.toList()
                         val updatedPoly = targetPoly.copy(
+                            points = preservePts,
                             controlPoints = baseCtrl,
                             arcControlFlags = baseFlags,
                             isSmoothArc = baseFlags.any { it }
@@ -3402,7 +3632,7 @@ class MainActivity : ComponentActivity() {
                         val updatedEntities = current.entities.map { if (it.id == targetPoly.id) updatedPoly else it }
                         commitModelChange(current.copy(entities = updatedEntities))
                         statusText = if (nextFlag) {
-                            "控制点 #${targetIdx + 1} 已设为弧点（拖动调节弧度，线条未变形）"
+                            "控制点 #${targetIdx + 1} 已设为弧点（拖动该控制点调节弧度）"
                         } else {
                             "控制点 #${targetIdx + 1} 已恢复为折点"
                         }
@@ -3446,7 +3676,7 @@ class MainActivity : ComponentActivity() {
                         selectedControlIdx = 0
                         val updatedEntities = current.entities.map { if (it.id == targetPoly.id) simplified else it }
                         commitModelChange(current.copy(entities = updatedEntities))
-                        statusText = "已将控制点重分布为 ${simplified.controlPoints.size} 个（无多余连线）"
+                        statusText = "已将控制点重分布为 ${simplified.controlPoints.size} 个"
                     }
 
                     fun applyPieceTransform(dx: Float, dy: Float, deltaAngleDeg: Float, pivotOverride: Pt2D? = null) {
@@ -3531,7 +3761,6 @@ class MainActivity : ComponentActivity() {
                         statusText = if (flipHorizontalX) "已左右翻转该裁片及内部线" else "已上下翻转该裁片及内部线"
                     }
 
-                    // Return the active piece and its internal lines back to the shadow/original position while keeping shadow anchored at the original spot
                     fun resetPieceToShadowPosition() {
                         val current = model ?: return
                         if (pieceHomeEntities.isEmpty()) {
@@ -3759,9 +3988,9 @@ class MainActivity : ComponentActivity() {
                         if (uri != null) {
                             try {
                                 contentResolver.openOutputStream(uri)?.use { out ->
-                                    DxfParser.exportDxf(current, out)
+                                    DxfParser.exportDxf(current, currentUnit, out)
                                 }
-                                statusText = "已另存DXF（未覆盖原文件）"
+                                statusText = "已另存DXF（默认输出单位: mm）"
                             } catch (e: Exception) {
                                 statusText = "另存DXF失败: ${e.message ?: ""}"
                             }
@@ -3802,18 +4031,87 @@ class MainActivity : ComponentActivity() {
                         model?.entities?.firstOrNull { it.id == selectedId }
                     }
 
+                    if (showEndpointDistDialog) {
+                        Dialog(onDismissRequest = { showEndpointDistDialog = false }) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xFF1E293B),
+                                modifier = Modifier.width(268.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "输入数值 (${currentUnit.label})",
+                                        color = Color.White,
+                                        fontSize = 14.sp
+                                    )
+                                    OutlinedTextField(
+                                        value = startDistInput,
+                                        onValueChange = { raw ->
+                                            startDistInput = raw.filter { it.isDigit() || it == '.' || it == '-' }
+                                        },
+                                        singleLine = true,
+                                        label = { Text("起点距端点", fontSize = 11.sp, color = Color(0xFFCBD5E1)) },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = endDistInput,
+                                        onValueChange = { raw ->
+                                            endDistInput = raw.filter { it.isDigit() || it == '.' || it == '-' }
+                                        },
+                                        singleLine = true,
+                                        label = { Text("终点距端点", fontSize = 11.sp, color = Color(0xFFCBD5E1)) },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End
+                                    ) {
+                                        TextButton(
+                                            onClick = { showEndpointDistDialog = false },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text("取消", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                val sVal = startDistInput.toFloatOrNull()
+                                                val eVal = endDistInput.toFloatOrNull()
+                                                applyEndpointOffsetsToPolyline(sVal, eVal)
+                                                showEndpointDistDialog = false
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text("确定", fontSize = 12.sp, color = Color(0xFF38BDF8))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (showControlCountDialog && selectedEntity is DxfEntity.PolylineEntity) {
                         val poly = selectedEntity as DxfEntity.PolylineEntity
                         val curCtrlSize = if (poly.controlPoints.isNotEmpty()) poly.controlPoints.size else poly.points.size
                         val maxAllowed = max(2, max(poly.points.size, curCtrlSize))
-                        AlertDialog(
-                            onDismissRequest = { showControlCountDialog = false },
-                            title = { Text("设置控制点数量", fontSize = 16.sp) },
-                            text = {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Dialog(onDismissRequest = { showControlCountDialog = false }) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xFF1E293B),
+                                modifier = Modifier.width(248.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
                                     Text(
-                                        text = "当前控制点数：$curCtrlSize（输入 2 ~ $maxAllowed，系统将沿线平均重分布且无多余连线）",
-                                        fontSize = 12.sp
+                                        text = "控制点数 (当前 $curCtrlSize, 2~$maxAllowed)",
+                                        color = Color.White,
+                                        fontSize = 13.sp
                                     )
                                     OutlinedTextField(
                                         value = controlCountInput,
@@ -3821,45 +4119,52 @@ class MainActivity : ComponentActivity() {
                                             controlCountInput = raw.filter { it.isDigit() }
                                         },
                                         singleLine = true,
-                                        label = { Text("目标控制点数") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                                        label = { Text("目标点数", fontSize = 11.sp, color = Color(0xFFCBD5E1)) },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier.fillMaxWidth()
                                     )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                         listOf(3, 5, 8, 12).forEach { preset ->
                                             if (preset <= maxAllowed) {
                                                 Button(
                                                     onClick = { controlCountInput = preset.toString() },
-                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF334155))
+                                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF334155)),
+                                                    modifier = Modifier.height(28.dp)
                                                 ) {
-                                                    Text("$preset 点", fontSize = 11.sp)
+                                                    Text("$preset", fontSize = 11.sp)
                                                 }
                                             }
                                         }
                                     }
-                                }
-                            },
-                            confirmButton = {
-                                TextButton(
-                                    onClick = {
-                                        val parsedCount = controlCountInput.toIntOrNull()
-                                        if (parsedCount != null && parsedCount >= 2) {
-                                            handleApplyTargetControlCount(parsedCount)
-                                            showControlCountDialog = false
-                                        } else {
-                                            statusText = "请输入大于等于 2 的整数"
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End
+                                    ) {
+                                        TextButton(
+                                            onClick = { showControlCountDialog = false },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text("取消", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                val parsedCount = controlCountInput.toIntOrNull()
+                                                if (parsedCount != null && parsedCount >= 2) {
+                                                    handleApplyTargetControlCount(parsedCount)
+                                                    showControlCountDialog = false
+                                                } else {
+                                                    statusText = "请输入 >= 2 的整数"
+                                                }
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text("确定", fontSize = 12.sp, color = Color(0xFF38BDF8))
                                         }
                                     }
-                                ) {
-                                    Text("确定分布")
-                                }
-                            },
-                            dismissButton = {
-                                TextButton(onClick = { showControlCountDialog = false }) {
-                                    Text("取消")
                                 }
                             }
-                        )
+                        }
                     }
 
                     if (showUnitPickerDialog) {
@@ -3997,11 +4302,11 @@ class MainActivity : ComponentActivity() {
                                     onDismissRequest = { saveAsMenuExpanded = false }
                                 ) {
                                     DropdownMenuItem(
-                                        text = { Text("另存DXF", fontSize = 13.sp) },
+                                        text = { Text("另存DXF (mm)", fontSize = 13.sp) },
                                         onClick = {
                                             saveAsMenuExpanded = false
                                             if (model != null) {
-                                                saveDxfLauncher.launch("${currentBaseFileName}_saveas.dxf")
+                                                saveDxfLauncher.launch("${currentBaseFileName}_mm.dxf")
                                             }
                                         }
                                     )
@@ -4103,6 +4408,7 @@ class MainActivity : ComponentActivity() {
                                 onTapAddControlPoint = ::handleTapAddControlPoint,
                                 onTapRemoveControlPoint = ::handleTapRemoveControlPoint,
                                 activeDrawColor = activeColorPreset.color,
+                                activePolylineLineStyle = activePolylineLineStyle,
                                 measureStart = measureStart,
                                 measureEnd = measureEnd,
                                 measuredSegments = measuredSegments,
@@ -4157,7 +4463,11 @@ class MainActivity : ComponentActivity() {
                                     if (activeTool == CanvasTool.DRAW_LINE) {
                                         val nextPts = drawPoints + pt
                                         drawPoints = nextPts
-                                        statusText = "折线已点 ${nextPts.size} 点(点完成/切工具生成)"
+                                        statusText = if (hitSnap) {
+                                            "${activePolylineLineStyle.label}[吸附]已点 ${nextPts.size} 点"
+                                        } else {
+                                            "${activePolylineLineStyle.label}已点 ${nextPts.size} 点"
+                                        }
                                     }
                                 },
                                 onEditDragStart = {
@@ -4283,7 +4593,7 @@ class MainActivity : ComponentActivity() {
                                             measureEnd = null
                                             drawPoints = emptyList()
                                             snappedPoint = null
-                                            statusText = "折线(${activeColorPreset.label})：连续点选，编辑时可设弧点"
+                                            statusText = "折线(${activePolylineLineStyle.label}/${activeColorPreset.label})：自动吸附线，右侧可换线型/输距端点值"
                                         }
                                     }
                                 )
@@ -4439,7 +4749,8 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
 
-                            val hasRightActions = drawPoints.isNotEmpty() ||
+                            val hasRightActions = activeTool == CanvasTool.DRAW_LINE ||
+                                drawPoints.isNotEmpty() ||
                                 measuredSegments.isNotEmpty() ||
                                 activeTool == CanvasTool.TRANSFORM_PIECE ||
                                 (activeTool == CanvasTool.EDIT_SHAPE && selectedEntity is DxfEntity.PolylineEntity)
@@ -4452,6 +4763,27 @@ class MainActivity : ComponentActivity() {
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
+                                    if (activeTool == CanvasTool.DRAW_LINE) {
+                                        FloatingToolButton(
+                                            label = activePolylineLineStyle.label,
+                                            active = true,
+                                            activeColor = Color(0xFF0284C7),
+                                            onClick = {
+                                                activePolylineLineStyle = activePolylineLineStyle.next()
+                                                statusText = "线型已切换为: ${activePolylineLineStyle.label}"
+                                            }
+                                        )
+                                        FloatingToolButton(
+                                            label = "距端点",
+                                            active = false,
+                                            activeColor = Color(0xFF7C3AED),
+                                            onClick = {
+                                                startDistInput = ""
+                                                endDistInput = ""
+                                                showEndpointDistDialog = true
+                                            }
+                                        )
+                                    }
                                     if (activeTool == CanvasTool.EDIT_SHAPE && selectedEntity is DxfEntity.PolylineEntity) {
                                         val poly = selectedEntity as DxfEntity.PolylineEntity
                                         val curCtrlCount = if (poly.controlPoints.isNotEmpty()) poly.controlPoints.size else poly.points.size
