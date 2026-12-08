@@ -130,7 +130,13 @@ enum class PolylineLineStyle(val label: String, val code: String) {
     DASHED("虚线", "DASH"),
     SOLID("实线", "SOLID"),
     WAVE("波浪线", "WAVE"),
-    ARROW("箭头线", "ARROW")
+    DOT_DASH("点划线", "DOTDASH")
+}
+
+enum class MeasureSubMode {
+    TWO_POINTS,
+    LINE,
+    AREA
 }
 
 enum class ControlPointEditSubMode {
@@ -252,7 +258,8 @@ enum class CanvasTool {
     MEASURE,
     DRAW_LINE,
     EDIT_SHAPE,
-    TRANSFORM_PIECE
+    TRANSFORM_PIECE,
+    DIVIDE_LINE
 }
 
 data class MeasuredSegmentRef(
@@ -264,10 +271,23 @@ data class MeasuredSegmentRef(
     val isWholeCurve: Boolean = false
 )
 
+data class MeasuredAreaRef(
+    val id: Int,
+    val polygonPoints: List<Pt2D>,
+    val area: Float,
+    val label: String
+)
+
+data class DividedLineMarker(
+    val id: Int,
+    val divisions: Int,
+    val points: List<Pt2D>
+)
+
 private fun parseLineStyleFromLayer(layer: String, isInternal: Boolean): PolylineLineStyle {
     val upper = layer.uppercase(Locale.ROOT)
     return when {
-        upper.contains("ARROW") || layer.contains("箭头") -> PolylineLineStyle.ARROW
+        upper.contains("DOTDASH") || upper.contains("ARROW") || layer.contains("点划线") || layer.contains("箭头") -> PolylineLineStyle.DOT_DASH
         upper.contains("WAVE") || layer.contains("波浪") -> PolylineLineStyle.WAVE
         upper.contains("SOLID") || layer.contains("实线") -> PolylineLineStyle.SOLID
         upper.contains("DASH") || layer.contains("虚线") || isInternal -> PolylineLineStyle.DASHED
@@ -283,6 +303,7 @@ private fun updateLayerWithStyle(oldLayer: String, style: PolylineLineStyle): St
         .removeSuffix("_DASH")
         .removeSuffix("_SOLID")
         .removeSuffix("_WAVE")
+        .removeSuffix("_DOTDASH")
         .removeSuffix("_ARROW")
         .ifBlank { "CUSTOM_LINE" }
     return "${stripped}_${style.code}"
@@ -456,6 +477,28 @@ private fun polygonAreaAbs(poly: List<Pt2D>): Float {
         sum += (a.x.toDouble() * b.y.toDouble()) - (b.x.toDouble() * a.y.toDouble())
     }
     return (abs(sum) * 0.5).toFloat()
+}
+
+private fun polygonCentroid(poly: List<Pt2D>): Pt2D {
+    if (poly.isEmpty()) return Pt2D(0f, 0f)
+    if (poly.size < 3) {
+        return Pt2D(poly.map { it.x }.average().toFloat(), poly.map { it.y }.average().toFloat())
+    }
+    var area6 = 0.0
+    var cx6 = 0.0
+    var cy6 = 0.0
+    for (i in poly.indices) {
+        val a = poly[i]
+        val b = poly[(i + 1) % poly.size]
+        val cross = (a.x.toDouble() * b.y.toDouble()) - (b.x.toDouble() * a.y.toDouble())
+        area6 += cross
+        cx6 += (a.x.toDouble() + b.x.toDouble()) * cross
+        cy6 += (a.y.toDouble() + b.y.toDouble()) * cross
+    }
+    if (abs(area6) < 1e-6) {
+        return Pt2D(poly.map { it.x }.average().toFloat(), poly.map { it.y }.average().toFloat())
+    }
+    return Pt2D((cx6 / (3.0 * area6)).toFloat(), (cy6 / (3.0 * area6)).toFloat())
 }
 
 private fun findContainingPieceIdForPoints(
@@ -765,6 +808,39 @@ private fun resamplePolylineUniformly(
     return result
 }
 
+private fun computeDividedPointsOnPath(pathPts: List<Pt2D>, closed: Boolean, divisions: Int): List<Pt2D> {
+    if (pathPts.size < 2 || divisions < 2) return emptyList()
+    val work = if (closed && pathPts.size >= 3) pathPts + pathPts.first() else pathPts
+    val cum = FloatArray(work.size)
+    var total = 0f
+    for (i in 1 until work.size) {
+        total += hypot(work[i].x - work[i - 1].x, work[i].y - work[i - 1].y)
+        cum[i] = total
+    }
+    if (total <= 1e-6f) return emptyList()
+
+    val out = ArrayList<Pt2D>()
+    var segIdx = 0
+    val stepCount = if (closed) divisions else divisions
+    for (k in 1 until stepCount) {
+        val targetD = total * (k.toFloat() / stepCount.toFloat())
+        while (segIdx < cum.size - 2 && cum[segIdx + 1] < targetD) {
+            segIdx++
+        }
+        val d0 = cum[segIdx]
+        val d1 = cum[segIdx + 1]
+        val segLen = d1 - d0
+        val t = if (segLen <= 1e-6f) 0f else ((targetD - d0) / segLen).coerceIn(0f, 1f)
+        out.add(
+            Pt2D(
+                x = work[segIdx].x + (work[segIdx + 1].x - work[segIdx].x) * t,
+                y = work[segIdx].y + (work[segIdx + 1].y - work[segIdx].y) * t
+            )
+        )
+    }
+    return out
+}
+
 private fun sampleSmoothSplineSegment(
     p0: Pt2D,
     p1: Pt2D,
@@ -998,79 +1074,44 @@ private fun removeControlPointAtTap(
     return rebuilt to nextIdx
 }
 
-private fun adjustPolylineEndpointsByDistance(
-    pts: List<Pt2D>,
-    startDist: Float?,
-    endDist: Float?
+private fun applyDimensionToDrawingPoints(
+    currentPts: List<Pt2D>,
+    anchorPt: Pt2D?,
+    dimensionValue: Float,
+    entities: List<DxfEntity>
 ): List<Pt2D> {
-    if (pts.size < 2) return pts
-    val work = pts.toMutableList()
+    val absVal = abs(dimensionValue)
+    if (absVal <= 1e-5f) return currentPts
 
-    val sDistVal: Float = startDist ?: 0f
-    if (abs(sDistVal) > 1e-5f) {
-        if (sDistVal > 0f) {
-            var remaining: Float = sDistVal
-            while (work.size >= 2 && remaining > 1e-5f) {
-                val p0 = work[0]
-                val p1 = work[1]
-                val segLen = hypot(p1.x - p0.x, p1.y - p0.y)
-                if (segLen <= 1e-6f) {
-                    work.removeAt(0)
-                } else if (remaining < segLen || work.size == 2) {
-                    val t = (remaining / segLen).coerceAtMost(0.98f)
-                    work[0] = Pt2D(p0.x + (p1.x - p0.x) * t, p0.y + (p1.y - p0.y) * t)
-                    remaining = 0f
-                } else {
-                    remaining -= segLen
-                    work.removeAt(0)
-                }
-            }
-        } else {
-            val p0 = work[0]
-            val p1 = work[1]
-            val segLen = hypot(p1.x - p0.x, p1.y - p0.y)
-            if (segLen > 1e-6f) {
-                val ux = (p1.x - p0.x) / segLen
-                val uy = (p1.y - p0.y) / segLen
-                work[0] = Pt2D(p0.x + ux * sDistVal, p0.y + uy * sDistVal)
-            }
-        }
+    if (currentPts.isEmpty()) {
+        val base = anchorPt ?: return emptyList()
+        val walked = walkAlongPieceContourFromEndpoint(base, dimensionValue, entities)
+        return listOf(walked ?: base)
     }
 
-    val eDistVal: Float = endDist ?: 0f
-    if (abs(eDistVal) > 1e-5f && work.size >= 2) {
-        if (eDistVal > 0f) {
-            var remaining: Float = eDistVal
-            while (work.size >= 2 && remaining > 1e-5f) {
-                val n = work.size
-                val pPrev = work[n - 2]
-                val pLast = work[n - 1]
-                val segLen = hypot(pLast.x - pPrev.x, pLast.y - pPrev.y)
-                if (segLen <= 1e-6f) {
-                    work.removeAt(n - 1)
-                } else if (remaining < segLen || work.size == 2) {
-                    val t = (remaining / segLen).coerceAtMost(0.98f)
-                    work[n - 1] = Pt2D(pLast.x - (pLast.x - pPrev.x) * t, pLast.y - (pLast.y - pPrev.y) * t)
-                    remaining = 0f
-                } else {
-                    remaining -= segLen
-                    work.removeAt(n - 1)
-                }
-            }
-        } else {
-            val n = work.size
-            val pPrev = work[n - 2]
-            val pLast = work[n - 1]
-            val segLen = hypot(pLast.x - pPrev.x, pLast.y - pPrev.y)
-            if (segLen > 1e-6f) {
-                val ux = (pLast.x - pPrev.x) / segLen
-                val uy = (pLast.y - pPrev.y) / segLen
-                work[n - 1] = Pt2D(pLast.x - ux * eDistVal, pLast.y - uy * eDistVal)
-            }
+    if (currentPts.size == 1) {
+        val p0 = currentPts[0]
+        val walked = walkAlongPieceContourFromEndpoint(p0, dimensionValue, entities)
+        if (walked != null && hypot(walked.x - p0.x, walked.y - p0.y) > 1e-3f) {
+            return listOf(p0, walked)
         }
+        val target = anchorPt ?: Pt2D(p0.x + absVal, p0.y)
+        val dx = target.x - p0.x
+        val dy = target.y - p0.y
+        val len = hypot(dx, dy)
+        val (ux, uy) = if (len > 1e-5f) (dx / len) to (dy / len) else (1f to 0f)
+        return listOf(p0, Pt2D(p0.x + ux * dimensionValue, p0.y + uy * dimensionValue))
     }
 
-    return work
+    val prev = currentPts[currentPts.size - 2]
+    val last = currentPts.last()
+    val dx = last.x - prev.x
+    val dy = last.y - prev.y
+    val len = hypot(dx, dy)
+    val (ux, uy) = if (len > 1e-5f) (dx / len) to (dy / len) else (1f to 0f)
+    val updated = currentPts.toMutableList()
+    updated[updated.lastIndex] = Pt2D(prev.x + ux * dimensionValue, prev.y + uy * dimensionValue)
+    return updated
 }
 
 private fun walkAlongPieceContourFromEndpoint(
@@ -1099,7 +1140,7 @@ private fun walkAlongPieceContourFromEndpoint(
     }
 
     val contour = bestContour ?: return null
-    if (bestVertexIdx < 0 || bestDist > 8f) return null
+    if (bestVertexIdx < 0 || bestDist > 12f) return null
 
     val pts = contour.points
     val n = pts.size
@@ -2626,47 +2667,59 @@ private fun findNearestSegment(
     return bestRef
 }
 
-private fun snapToNearestPoint(
-    worldTap: Pt2D,
+private fun findAreaAtTap(
+    worldPt: Pt2D,
     entities: List<DxfEntity>,
-    snapRadiusWorld: Float
-): Pair<Pt2D, Boolean> {
-    var bestPt = worldTap
-    var bestDist = snapRadiusWorld
+    unitLabel: String
+): MeasuredAreaRef? {
+    val closedPolys = entities.filterIsInstance<DxfEntity.PolylineEntity>()
+        .filter { it.points.size >= 3 }
 
-    fun consider(pt: Pt2D) {
-        val d = hypot(worldTap.x - pt.x, worldTap.y - pt.y)
-        if (d < bestDist) {
-            bestDist = d
-            bestPt = pt
+    var bestPoly: DxfEntity.PolylineEntity? = null
+    var bestArea = Float.POSITIVE_INFINITY
+
+    for (poly in closedPolys) {
+        val inside = isPointInsidePolygon(worldPt, poly.points)
+        val nearEdge = isPointNearPolygonBoundary(worldPt, poly.points, 2.0f)
+        if (inside || nearEdge) {
+            val a = polygonAreaAbs(poly.points)
+            if (a > 1e-3f && a < bestArea) {
+                bestArea = a
+                bestPoly = poly
+            }
         }
+    }
+
+    if (bestPoly != null) {
+        val displayArea = if (unitLabel == "cm") bestArea / 100f else bestArea
+        return MeasuredAreaRef(
+            id = bestPoly.id,
+            polygonPoints = bestPoly.points,
+            area = bestArea,
+            label = String.format(Locale.US, "面积 %.2f %s²", displayArea, unitLabel)
+        )
     }
 
     for (ent in entities) {
-        when (ent) {
-            is DxfEntity.LineEntity -> {
-                consider(ent.start)
-                consider(ent.end)
+        if (ent is DxfEntity.CircleEntity && ent.radius > 1e-3f) {
+            val d = hypot(worldPt.x - ent.center.x, worldPt.y - ent.center.y)
+            if (d <= ent.radius + 2.0f) {
+                val rawArea = (PI * ent.radius * ent.radius).toFloat()
+                val displayArea = if (unitLabel == "cm") rawArea / 100f else rawArea
+                val circlePts = (0..36).map { i ->
+                    val rad = (2.0 * PI) * (i.toDouble() / 36.0)
+                    Pt2D((ent.center.x + ent.radius * cos(rad)).toFloat(), (ent.center.y + ent.radius * sin(rad)).toFloat())
+                }
+                return MeasuredAreaRef(
+                    id = ent.id,
+                    polygonPoints = circlePts,
+                    area = rawArea,
+                    label = String.format(Locale.US, "面积 %.2f %s²", displayArea, unitLabel)
+                )
             }
-            is DxfEntity.PolylineEntity -> {
-                for (pt in ent.points) consider(pt)
-                for (cp in ent.controlPoints) consider(cp)
-            }
-            is DxfEntity.CircleEntity -> {
-                consider(ent.center)
-            }
-            is DxfEntity.ArcEntity -> {
-                consider(ent.center)
-                val sRad = ent.startAngleDeg * (PI / 180.0).toFloat()
-                val eRad = ent.endAngleDeg * (PI / 180.0).toFloat()
-                consider(Pt2D(ent.center.x + ent.radius * cos(sRad), ent.center.y + ent.radius * sin(sRad)))
-                consider(Pt2D(ent.center.x + ent.radius * cos(eRad), ent.center.y + ent.radius * sin(eRad)))
-            }
-            is DxfEntity.TextEntity -> Unit
         }
     }
-
-    return bestPt to (bestDist < snapRadiusWorld)
+    return null
 }
 
 private fun buildStyledPolylinePath(
@@ -2675,7 +2728,7 @@ private fun buildStyledPolylinePath(
     style: PolylineLineStyle
 ): Pair<Path, Path?> {
     val mainPath = Path()
-    var arrowPath: Path? = null
+    val dotDashPath: Path? = if (style == PolylineLineStyle.DOT_DASH) Path() else null
     if (screenPts.size < 2) return mainPath to null
 
     if (style != PolylineLineStyle.WAVE) {
@@ -2684,6 +2737,28 @@ private fun buildStyledPolylinePath(
             mainPath.lineTo(screenPts[i].x, screenPts[i].y)
         }
         if (closed) mainPath.close()
+
+        if (style == PolylineLineStyle.DOT_DASH && dotDashPath != null) {
+            val segs = if (closed) {
+                (0 until screenPts.size).map { i -> screenPts[i] to screenPts[(i + 1) % screenPts.size] }
+            } else {
+                (0 until screenPts.size - 1).map { i -> screenPts[i] to screenPts[i + 1] }
+            }
+            for ((pA, pB) in segs) {
+                val dx = pB.x - pA.x
+                val dy = pB.y - pA.y
+                val len = hypot(dx, dy)
+                if (len < 16f) continue
+                val ux = dx / len
+                val uy = dy / len
+                var pos = 10f
+                while (pos < len - 6f) {
+                    dotDashPath.moveTo(pA.x + ux * pos, pA.y + uy * pos)
+                    dotDashPath.lineTo(pA.x + ux * (pos + 2f), pA.y + uy * (pos + 2f))
+                    pos += 14f
+                }
+            }
+        }
     } else {
         val ampPx = 7f
         val waveLenPx = 22f
@@ -2719,35 +2794,7 @@ private fun buildStyledPolylinePath(
         }
     }
 
-    if (style == PolylineLineStyle.ARROW) {
-        val headLen = 18.0
-        val spread = Math.toRadians(28.0)
-        val pStart = screenPts[0]
-        val pAfterStart = screenPts[1]
-        val angStart = atan2((pStart.y - pAfterStart.y).toDouble(), (pStart.x - pAfterStart.x).toDouble())
-        val s1 = angStart + PI - spread
-        val s2 = angStart + PI + spread
-
-        val tail = screenPts[screenPts.size - 2]
-        val tip = screenPts.last()
-        val angEnd = atan2((tip.y - tail.y).toDouble(), (tip.x - tail.x).toDouble())
-        val e1 = angEnd + PI - spread
-        val e2 = angEnd + PI + spread
-
-        arrowPath = Path().apply {
-            moveTo(pStart.x, pStart.y)
-            lineTo((pStart.x + cos(s1) * headLen).toFloat(), (pStart.y + sin(s1) * headLen).toFloat())
-            moveTo(pStart.x, pStart.y)
-            lineTo((pStart.x + cos(s2) * headLen).toFloat(), (pStart.y + sin(s2) * headLen).toFloat())
-
-            moveTo(tip.x, tip.y)
-            lineTo((tip.x + cos(e1) * headLen).toFloat(), (tip.y + sin(e1) * headLen).toFloat())
-            moveTo(tip.x, tip.y)
-            lineTo((tip.x + cos(e2) * headLen).toFloat(), (tip.y + sin(e2) * headLen).toFloat())
-        }
-    }
-
-    return mainPath to arrowPath
+    return mainPath to dotDashPath
 }
 
 private fun DrawScope.drawStyledEntityPath(
@@ -2759,10 +2806,10 @@ private fun DrawScope.drawStyledEntityPath(
     dashedEffect: PathEffect
 ) {
     if (screenPts.size < 2) return
-    val (mainPath, arrowPath) = buildStyledPolylinePath(screenPts, closed, style)
+    val (mainPath, extraPath) = buildStyledPolylinePath(screenPts, closed, style)
     val effect: PathEffect? = when (style) {
-        PolylineLineStyle.DASHED -> dashedEffect
-        PolylineLineStyle.SOLID, PolylineLineStyle.WAVE, PolylineLineStyle.ARROW -> null
+        PolylineLineStyle.DASHED, PolylineLineStyle.DOT_DASH -> dashedEffect
+        PolylineLineStyle.SOLID, PolylineLineStyle.WAVE -> null
     }
     drawPath(
         path = mainPath,
@@ -2774,12 +2821,12 @@ private fun DrawScope.drawStyledEntityPath(
             pathEffect = effect
         )
     )
-    if (arrowPath != null) {
+    if (extraPath != null) {
         drawPath(
-            path = arrowPath,
+            path = extraPath,
             color = strokeColor,
             style = Stroke(
-                width = strokeWidth * 1.15f,
+                width = strokeWidth * 1.3f,
                 cap = StrokeCap.Round,
                 join = StrokeJoin.Round
             )
@@ -2861,6 +2908,7 @@ fun CadCanvasView(
     onSelectEntity: (Int) -> Unit,
     showTexts: Boolean,
     activeTool: CanvasTool,
+    measureSubMode: MeasureSubMode,
     controlPointEditSubMode: ControlPointEditSubMode,
     onTapAddControlPoint: (Pt2D) -> Unit,
     onTapRemoveControlPoint: (Pt2D, Float) -> Unit,
@@ -2869,10 +2917,14 @@ fun CadCanvasView(
     measureStart: Pt2D?,
     measureEnd: Pt2D?,
     measuredSegments: List<MeasuredSegmentRef>,
+    measuredAreas: List<MeasuredAreaRef>,
+    dividedMarkers: List<DividedLineMarker>,
     showMeasuredLabels: Boolean,
     unitLabel: String,
     onMeasurePoint: (Pt2D, Boolean) -> Unit,
     onMeasureSegmentClick: (MeasuredSegmentRef) -> Unit,
+    onMeasureAreaClick: (MeasuredAreaRef) -> Unit,
+    onDivideSegmentClick: (MeasuredSegmentRef) -> Unit,
     drawPoints: List<Pt2D>,
     onDrawPoint: (Pt2D, Boolean) -> Unit,
     onEditDragStart: () -> Unit,
@@ -2905,6 +2957,7 @@ fun CadCanvasView(
     val latestSelectedId by rememberUpdatedState(selectedId)
     val latestLockedPieceGroupIds by rememberUpdatedState(lockedPieceGroupIds)
     val latestActiveTool by rememberUpdatedState(activeTool)
+    val latestMeasureSubMode by rememberUpdatedState(measureSubMode)
     val latestControlPointEditSubMode by rememberUpdatedState(controlPointEditSubMode)
     val latestActiveControlIdx by rememberUpdatedState(activeControlIdx)
     val latestTransformPivot by rememberUpdatedState(transformPivot)
@@ -2935,6 +2988,20 @@ fun CadCanvasView(
             isAntiAlias = true
             textSize = 30f
             color = android.graphics.Color.parseColor("#34D399")
+        }
+    }
+    val areaLabelPaint = remember {
+        Paint().apply {
+            isAntiAlias = true
+            textSize = 30f
+            color = android.graphics.Color.parseColor("#38BDF8")
+        }
+    }
+    val divideLabelPaint = remember {
+        Paint().apply {
+            isAntiAlias = true
+            textSize = 28f
+            color = android.graphics.Color.parseColor("#F472B6")
         }
     }
 
@@ -3138,7 +3205,7 @@ fun CadCanvasView(
                     }
                 }
             }
-            .pointerInput(model, scale, pan, activeTool, controlPointEditSubMode, showTexts, drawPoints, measureStart, measureEnd, measuredSegments, showMeasuredLabels, alignPickMode, alignPts, lockedPieceGroupIds, activePolylineLineStyle) {
+            .pointerInput(model, scale, pan, activeTool, measureSubMode, controlPointEditSubMode, showTexts, drawPoints, measureStart, measureEnd, measuredSegments, measuredAreas, showMeasuredLabels, alignPickMode, alignPts, lockedPieceGroupIds, activePolylineLineStyle) {
                 detectTapGestures(
                     onDoubleTap = { tapPos ->
                         val currentModel = model ?: return@detectTapGestures
@@ -3170,8 +3237,8 @@ fun CadCanvasView(
                     onTap = { tapPos ->
                         val currentModel = model ?: return@detectTapGestures
                         val rawWorldTap = screenToWorld(tapPos)
-                        val snapRadiusWorld = 44f / max(scale, 1e-4f)
-                        val hitToleranceWorld = 20f / max(scale, 1e-4f)
+                        val snapRadiusWorld = 48f / max(scale, 1e-4f)
+                        val hitToleranceWorld = 24f / max(scale, 1e-4f)
 
                         if (activeTool == CanvasTool.TRANSFORM_PIECE && alignPickMode) {
                             val (snapped, _) = snapOntoEntityCurves(rawWorldTap, currentModel.entities, snapRadiusWorld)
@@ -3179,14 +3246,33 @@ fun CadCanvasView(
                             return@detectTapGestures
                         }
 
-                        if (activeTool == CanvasTool.MEASURE) {
+                        if (activeTool == CanvasTool.DIVIDE_LINE) {
                             val segHit = findNearestSegment(rawWorldTap, currentModel.entities, hitToleranceWorld)
                             if (segHit != null) {
-                                onMeasureSegmentClick(segHit)
-                                return@detectTapGestures
+                                onDivideSegmentClick(segHit)
                             }
-                            val (snapped, hitSnap) = snapToNearestPoint(rawWorldTap, currentModel.entities, snapRadiusWorld)
-                            onMeasurePoint(snapped, hitSnap)
+                            return@detectTapGestures
+                        }
+
+                        if (activeTool == CanvasTool.MEASURE) {
+                            when (measureSubMode) {
+                                MeasureSubMode.TWO_POINTS -> {
+                                    val (snapped, hitSnap) = snapOntoEntityCurves(rawWorldTap, currentModel.entities, snapRadiusWorld)
+                                    onMeasurePoint(snapped, hitSnap)
+                                }
+                                MeasureSubMode.LINE -> {
+                                    val segHit = findNearestSegment(rawWorldTap, currentModel.entities, hitToleranceWorld)
+                                    if (segHit != null) {
+                                        onMeasureSegmentClick(segHit)
+                                    }
+                                }
+                                MeasureSubMode.AREA -> {
+                                    val areaHit = findAreaAtTap(rawWorldTap, currentModel.entities, unitLabel)
+                                    if (areaHit != null) {
+                                        onMeasureAreaClick(areaHit)
+                                    }
+                                }
+                            }
                             return@detectTapGestures
                         }
 
@@ -3496,6 +3582,35 @@ fun CadCanvasView(
             }
 
             if (showMeasuredLabels) {
+                measuredAreas.forEach { areaRef ->
+                    if (areaRef.polygonPoints.size >= 3) {
+                        val polyPath = Path()
+                        val firstScr = worldToScreen(areaRef.polygonPoints.first())
+                        polyPath.moveTo(firstScr.x, firstScr.y)
+                        for (i in 1 until areaRef.polygonPoints.size) {
+                            val sp = worldToScreen(areaRef.polygonPoints[i])
+                            polyPath.lineTo(sp.x, sp.y)
+                        }
+                        polyPath.close()
+                        drawPath(
+                            path = polyPath,
+                            color = Color(0x3338BDF8)
+                        )
+                        drawPath(
+                            path = polyPath,
+                            color = Color(0xFF38BDF8),
+                            style = Stroke(width = 4f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                        )
+                        val centerScr = worldToScreen(polygonCentroid(areaRef.polygonPoints))
+                        nativeCanvas.drawText(
+                            areaRef.label,
+                            centerScr.x - 36f,
+                            centerScr.y,
+                            areaLabelPaint
+                        )
+                    }
+                }
+
                 measuredSegments.forEach { seg ->
                     if (seg.pathPoints.size >= 2) {
                         val path = Path()
@@ -3519,6 +3634,15 @@ fun CadCanvasView(
                             measureLabelPaint
                         )
                     }
+                }
+            }
+
+            dividedMarkers.forEach { dm ->
+                dm.points.forEachIndexed { idx, dpt ->
+                    val sp = worldToScreen(dpt)
+                    drawCircle(color = Color(0xFFF472B6), radius = 10f, center = sp)
+                    drawCircle(color = Color.White, radius = 10f, center = sp, style = Stroke(width = 2.5f))
+                    nativeCanvas.drawText("${idx + 1}/${dm.divisions}", sp.x + 12f, sp.y - 8f, divideLabelPaint)
                 }
             }
 
@@ -3567,9 +3691,14 @@ fun CadCanvasView(
                 val sp = worldToScreen(snappedPoint)
                 drawCircle(
                     color = Color(0xFF22D3EE),
-                    radius = 15f,
+                    radius = 16f,
                     center = sp,
                     style = Stroke(width = 3f)
+                )
+                drawCircle(
+                    color = Color(0xFF22D3EE),
+                    radius = 5f,
+                    center = sp
                 )
             }
         }
@@ -3643,15 +3772,22 @@ class MainActivity : ComponentActivity() {
 
                     var activeColorPreset by remember { mutableStateOf(DrawColorPreset.RED) }
                     var activePolylineLineStyle by remember { mutableStateOf(PolylineLineStyle.DASHED) }
-                    var showEndpointDistDialog by remember { mutableStateOf(false) }
-                    var startDistInput by remember { mutableStateOf("") }
-                    var endDistInput by remember { mutableStateOf("") }
+                    var showDrawDimensionDialog by remember { mutableStateOf(false) }
+                    var drawDimensionInput by remember { mutableStateOf("") }
+
+                    var showDivideDialog by remember { mutableStateOf(false) }
+                    var divideCountInput by remember { mutableStateOf("2") }
+                    var pendingDivideSegment by remember { mutableStateOf<MeasuredSegmentRef?>(null) }
+                    var dividedMarkers by remember { mutableStateOf<List<DividedLineMarker>>(emptyList()) }
+                    var nextDivideId by remember { mutableIntStateOf(1) }
 
                     var showTexts by remember { mutableStateOf(false) }
                     var activeTool by remember { mutableStateOf(CanvasTool.SELECT) }
+                    var measureSubMode by remember { mutableStateOf(MeasureSubMode.TWO_POINTS) }
                     var measureStart by remember { mutableStateOf<Pt2D?>(null) }
                     var measureEnd by remember { mutableStateOf<Pt2D?>(null) }
                     var measuredSegments by remember { mutableStateOf<List<MeasuredSegmentRef>>(emptyList()) }
+                    var measuredAreas by remember { mutableStateOf<List<MeasuredAreaRef>>(emptyList()) }
                     var showMeasuredLabels by remember { mutableStateOf(true) }
                     var drawPoints by remember { mutableStateOf<List<Pt2D>>(emptyList()) }
                     var snappedPoint by remember { mutableStateOf<Pt2D?>(null) }
@@ -3781,66 +3917,30 @@ class MainActivity : ComponentActivity() {
                         statusText = "已删除选中线条"
                     }
 
-                    fun applyEndpointOffsetsToPolyline(startOff: Float?, endOff: Float?) {
+                    fun applyDimensionInputInDrawing(dimVal: Float) {
                         val current = model ?: return
-                        val targetPoly = current.entities.firstOrNull {
-                            it.id == selectedId && it is DxfEntity.PolylineEntity
-                        } as? DxfEntity.PolylineEntity
+                        val updatedPts = applyDimensionToDrawingPoints(
+                            currentPts = drawPoints,
+                            anchorPt = snappedPoint,
+                            dimensionValue = dimVal,
+                            entities = current.entities
+                        )
+                        drawPoints = updatedPts
+                        statusText = String.format(Locale.US, "已按输入尺寸 %.2f %s 定位（当前 %d 点）", dimVal, currentUnit.label, updatedPts.size)
+                    }
 
-                        if (drawPoints.size >= 2) {
-                            val updatedPts = drawPoints.toMutableList()
-                            if (startOff != null && abs(startOff) > 1e-5f) {
-                                val walkedStart = walkAlongPieceContourFromEndpoint(
-                                    seedPt = updatedPts.first(),
-                                    distFromEndpoint = startOff,
-                                    entities = current.entities
-                                )
-                                if (walkedStart != null) {
-                                    updatedPts[0] = walkedStart
-                                }
-                            }
-                            if (endOff != null && abs(endOff) > 1e-5f && updatedPts.size >= 2) {
-                                val walkedEnd = walkAlongPieceContourFromEndpoint(
-                                    seedPt = updatedPts.last(),
-                                    distFromEndpoint = endOff,
-                                    entities = current.entities
-                                )
-                                if (walkedEnd != null) {
-                                    updatedPts[updatedPts.lastIndex] = walkedEnd
-                                }
-                            }
-                            val adjusted = adjustPolylineEndpointsByDistance(updatedPts, startOff, endOff)
-                            drawPoints = adjusted
-                            statusText = String.format(
-                                Locale.US,
-                                "已从端点计算并定位 (起点:%s, 终点:%s %s)",
-                                startOff?.toString() ?: "0",
-                                endOff?.toString() ?: "0",
-                                currentUnit.label
-                            )
+                    fun applyLineDivision(seg: MeasuredSegmentRef, divisions: Int) {
+                        val pts = computeDividedPointsOnPath(seg.pathPoints, closed = false, divisions = divisions)
+                        if (pts.isEmpty()) {
+                            statusText = "该线段无法等分"
                             return
                         }
-
-                        if (targetPoly != null && targetPoly.points.size >= 2) {
-                            val adjusted = adjustPolylineEndpointsByDistance(targetPoly.points, startOff, endOff)
-                            val updatedPoly = targetPoly.copy(
-                                points = adjusted,
-                                controlPoints = adjusted,
-                                arcControlFlags = List(adjusted.size) { false },
-                                isSmoothArc = false
-                            )
-                            val updatedEntities = current.entities.map { if (it.id == targetPoly.id) updatedPoly else it }
-                            commitModelChange(current.copy(entities = updatedEntities))
-                            statusText = String.format(
-                                Locale.US,
-                                "已从端点计算并调整 (起点:%s, 终点:%s %s)",
-                                startOff?.toString() ?: "0",
-                                endOff?.toString() ?: "0",
-                                currentUnit.label
-                            )
-                        } else {
-                            statusText = "请先在裁片端点附近落点或选中一条线后再输入距离"
-                        }
+                        dividedMarkers = dividedMarkers + DividedLineMarker(
+                            id = nextDivideId++,
+                            divisions = divisions,
+                            points = pts
+                        )
+                        statusText = "已将该线 $divisions 等分（生成 ${pts.size} 个等分点）"
                     }
 
                     fun toggleControlArcAtIndex(targetIdx: Int) {
@@ -4138,6 +4238,8 @@ class MainActivity : ComponentActivity() {
                                 measureStart = null
                                 measureEnd = null
                                 measuredSegments = emptyList()
+                                measuredAreas = emptyList()
+                                dividedMarkers = emptyList()
                                 showMeasuredLabels = true
                                 drawPoints = emptyList()
                                 snappedPoint = null
@@ -4277,43 +4379,31 @@ class MainActivity : ComponentActivity() {
                         unfocusedContainerColor = Color(0xFF0F172A)
                     )
 
-                    if (showEndpointDistDialog) {
-                        Dialog(onDismissRequest = { showEndpointDistDialog = false }) {
+                    if (showDrawDimensionDialog) {
+                        Dialog(onDismissRequest = { showDrawDimensionDialog = false }) {
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = Color(0xFF1E293B),
-                                modifier = Modifier.width(268.dp)
+                                modifier = Modifier.width(248.dp)
                             ) {
                                 Column(
                                     modifier = Modifier.padding(12.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Text(
-                                        text = "输入数值 (${currentUnit.label})",
+                                        text = "输入折线尺寸 (${currentUnit.label})",
                                         color = Color.White,
                                         fontSize = 14.sp
                                     )
                                     OutlinedTextField(
-                                        value = startDistInput,
+                                        value = drawDimensionInput,
                                         onValueChange = { raw ->
-                                            startDistInput = raw.filter { it.isDigit() || it == '.' || it == '-' }
+                                            drawDimensionInput = raw.filter { it.isDigit() || it == '.' || it == '-' }
                                         },
                                         singleLine = true,
                                         textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
                                         colors = dialogTextFieldColors,
-                                        label = { Text("起点距端点", fontSize = 11.sp) },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-                                    OutlinedTextField(
-                                        value = endDistInput,
-                                        onValueChange = { raw ->
-                                            endDistInput = raw.filter { it.isDigit() || it == '.' || it == '-' }
-                                        },
-                                        singleLine = true,
-                                        textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
-                                        colors = dialogTextFieldColors,
-                                        label = { Text("终点距端点", fontSize = 11.sp) },
+                                        label = { Text("尺寸数值", fontSize = 11.sp) },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         modifier = Modifier.fillMaxWidth()
                                     )
@@ -4322,17 +4412,101 @@ class MainActivity : ComponentActivity() {
                                         horizontalArrangement = Arrangement.End
                                     ) {
                                         TextButton(
-                                            onClick = { showEndpointDistDialog = false },
+                                            onClick = { showDrawDimensionDialog = false },
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                                         ) {
                                             Text("取消", fontSize = 12.sp, color = Color(0xFF94A3B8))
                                         }
                                         TextButton(
                                             onClick = {
-                                                val sVal = startDistInput.toFloatOrNull()
-                                                val eVal = endDistInput.toFloatOrNull()
-                                                applyEndpointOffsetsToPolyline(sVal, eVal)
-                                                showEndpointDistDialog = false
+                                                val v = drawDimensionInput.toFloatOrNull()
+                                                if (v != null) {
+                                                    applyDimensionInputInDrawing(v)
+                                                    showDrawDimensionDialog = false
+                                                } else {
+                                                    statusText = "请输入有效尺寸数值"
+                                                }
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text("确定", fontSize = 12.sp, color = Color(0xFF38BDF8))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (showDivideDialog && pendingDivideSegment != null) {
+                        val segTarget = pendingDivideSegment!!
+                        Dialog(onDismissRequest = {
+                            showDivideDialog = false
+                            pendingDivideSegment = null
+                        }) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xFF1E293B),
+                                modifier = Modifier.width(248.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "输入等分数 (≥ 2)",
+                                        color = Color.White,
+                                        fontSize = 14.sp
+                                    )
+                                    OutlinedTextField(
+                                        value = divideCountInput,
+                                        onValueChange = { raw ->
+                                            divideCountInput = raw.filter { it.isDigit() }
+                                        },
+                                        singleLine = true,
+                                        textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+                                        colors = dialogTextFieldColors,
+                                        label = { Text("等分数", fontSize = 11.sp) },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        listOf(2, 3, 4, 6).forEach { nPreset ->
+                                            Button(
+                                                onClick = { divideCountInput = nPreset.toString() },
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = Color(0xFF334155),
+                                                    contentColor = Color.White
+                                                ),
+                                                modifier = Modifier.height(28.dp)
+                                            ) {
+                                                Text("${nPreset}等分", fontSize = 11.sp)
+                                            }
+                                        }
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End
+                                    ) {
+                                        TextButton(
+                                            onClick = {
+                                                showDivideDialog = false
+                                                pendingDivideSegment = null
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text("取消", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                val divCount = divideCountInput.toIntOrNull()
+                                                if (divCount != null && divCount >= 2) {
+                                                    applyLineDivision(segTarget, divCount)
+                                                    showDivideDialog = false
+                                                    pendingDivideSegment = null
+                                                } else {
+                                                    statusText = "请输入 >= 2 的等分数"
+                                                }
                                             },
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                                         ) {
@@ -4660,6 +4834,7 @@ class MainActivity : ComponentActivity() {
                                 },
                                 showTexts = showTexts,
                                 activeTool = activeTool,
+                                measureSubMode = measureSubMode,
                                 controlPointEditSubMode = controlPointEditSubMode,
                                 onTapAddControlPoint = ::handleTapAddControlPoint,
                                 onTapRemoveControlPoint = ::handleTapRemoveControlPoint,
@@ -4668,6 +4843,8 @@ class MainActivity : ComponentActivity() {
                                 measureStart = measureStart,
                                 measureEnd = measureEnd,
                                 measuredSegments = measuredSegments,
+                                measuredAreas = measuredAreas,
+                                dividedMarkers = dividedMarkers,
                                 showMeasuredLabels = showMeasuredLabels,
                                 unitLabel = currentUnit.label,
                                 onMeasureSegmentClick = { segHit ->
@@ -4685,13 +4862,31 @@ class MainActivity : ComponentActivity() {
                                     } else {
                                         String.format(
                                             Locale.US,
-                                            "%s%.2f %s（已保留%d条整线标注，再点同一线取消）",
+                                            "%s%.2f %s（再点同一线取消，点“清测量”清除全部）",
                                             segHit.labelPrefix,
                                             segHit.length,
-                                            currentUnit.label,
-                                            measuredSegments.size
+                                            currentUnit.label
                                         )
                                     }
+                                },
+                                onMeasureAreaClick = { areaHit ->
+                                    showMeasuredLabels = true
+                                    val exists = measuredAreas.any { it.id == areaHit.id }
+                                    measuredAreas = if (exists) {
+                                        measuredAreas.filterNot { it.id == areaHit.id }
+                                    } else {
+                                        measuredAreas + areaHit
+                                    }
+                                    statusText = if (exists) {
+                                        "已取消该区域面积显示"
+                                    } else {
+                                        "${areaHit.label}（点“清测量”可清除）"
+                                    }
+                                },
+                                onDivideSegmentClick = { segHit ->
+                                    pendingDivideSegment = segHit
+                                    showDivideDialog = true
+                                    statusText = "请输入该线段的等分数"
                                 },
                                 onMeasurePoint = { pt, hitSnap ->
                                     showMeasuredLabels = true
@@ -4699,7 +4894,7 @@ class MainActivity : ComponentActivity() {
                                     if (measureStart == null || measureEnd != null) {
                                         measureStart = pt
                                         measureEnd = null
-                                        statusText = if (hitSnap) "第1点已定[吸附]，请点第2点" else "第1点已定，请点第2点"
+                                        statusText = if (hitSnap) "两点测量第1点已定[自动吸附]，请点第2点" else "两点测量第1点已定，请点第2点"
                                     } else {
                                         measureEnd = pt
                                         val dist = hypot(pt.x - measureStart!!.x, pt.y - measureStart!!.y)
@@ -4708,7 +4903,7 @@ class MainActivity : ComponentActivity() {
                                             "两点距离: %.2f %s%s（点新位置重测）",
                                             dist,
                                             currentUnit.label,
-                                            if (hitSnap) "[吸附]" else ""
+                                            if (hitSnap) "[自动吸附]" else ""
                                         )
                                     }
                                 },
@@ -4848,7 +5043,7 @@ class MainActivity : ComponentActivity() {
                                             measureEnd = null
                                             drawPoints = emptyList()
                                             snappedPoint = null
-                                            statusText = "折线(${activePolylineLineStyle.label}/${activeColorPreset.label})：落点后右侧可输距端点尺寸"
+                                            statusText = "折线(${activePolylineLineStyle.label}/${activeColorPreset.label})：点选落点或点“输尺寸”输入数值"
                                         }
                                     }
                                 )
@@ -4932,6 +5127,30 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                 )
+                                FloatingToolButton(
+                                    label = "等分",
+                                    active = activeTool == CanvasTool.DIVIDE_LINE,
+                                    activeColor = Color(0xFFEC4899),
+                                    onClick = {
+                                        if (drawPoints.isNotEmpty()) finishCurrentDrawing()
+                                        if (activeTool == CanvasTool.DIVIDE_LINE) {
+                                            activeTool = CanvasTool.SELECT
+                                            statusText = "选择模式"
+                                        } else {
+                                            activeTool = CanvasTool.DIVIDE_LINE
+                                            controlPointEditSubMode = ControlPointEditSubMode.NONE
+                                            lockedPieceGroupIds = emptySet()
+                                            transformPivot = null
+                                            pieceDragRecorded = false
+                                            alignPickMode = false
+                                            alignPts = emptyList()
+                                            measureStart = null
+                                            measureEnd = null
+                                            snappedPoint = null
+                                            statusText = "等分工具：请点选一条线后输入等分数"
+                                        }
+                                    }
+                                )
                                 if (activeTool == CanvasTool.EDIT_SHAPE && selectedEntity is DxfEntity.PolylineEntity) {
                                     val poly = selectedEntity as DxfEntity.PolylineEntity
                                     val ctrlCount = if (poly.controlPoints.isNotEmpty()) poly.controlPoints.size else poly.points.size
@@ -5002,8 +5221,11 @@ class MainActivity : ComponentActivity() {
                             }
 
                             val hasRightActions = activeTool == CanvasTool.DRAW_LINE ||
+                                activeTool == CanvasTool.MEASURE ||
                                 drawPoints.isNotEmpty() ||
                                 measuredSegments.isNotEmpty() ||
+                                measuredAreas.isNotEmpty() ||
+                                dividedMarkers.isNotEmpty() ||
                                 activeTool == CanvasTool.TRANSFORM_PIECE ||
                                 (activeTool == CanvasTool.EDIT_SHAPE && selectedEntity != null)
 
@@ -5015,6 +5237,44 @@ class MainActivity : ComponentActivity() {
                                     verticalArrangement = Arrangement.spacedBy(4.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
+                                    if (activeTool == CanvasTool.MEASURE) {
+                                        FloatingToolButton(
+                                            label = "两点测量",
+                                            active = measureSubMode == MeasureSubMode.TWO_POINTS,
+                                            activeColor = Color(0xFF059669),
+                                            onClick = {
+                                                measureSubMode = MeasureSubMode.TWO_POINTS
+                                                measureStart = null
+                                                measureEnd = null
+                                                snappedPoint = null
+                                                statusText = "两点测量：点线或点附近自动吸附"
+                                            }
+                                        )
+                                        FloatingToolButton(
+                                            label = "测量线",
+                                            active = measureSubMode == MeasureSubMode.LINE,
+                                            activeColor = Color(0xFF059669),
+                                            onClick = {
+                                                measureSubMode = MeasureSubMode.LINE
+                                                measureStart = null
+                                                measureEnd = null
+                                                snappedPoint = null
+                                                statusText = "测量线：点选线条显示长度（再点取消）"
+                                            }
+                                        )
+                                        FloatingToolButton(
+                                            label = "测量面积",
+                                            active = measureSubMode == MeasureSubMode.AREA,
+                                            activeColor = Color(0xFF0284C7),
+                                            onClick = {
+                                                measureSubMode = MeasureSubMode.AREA
+                                                measureStart = null
+                                                measureEnd = null
+                                                snappedPoint = null
+                                                statusText = "测量面积：点选闭合裁片或区域显示面积"
+                                            }
+                                        )
+                                    }
                                     if (activeTool == CanvasTool.DRAW_LINE) {
                                         PolylineLineStyle.entries.forEach { st ->
                                             FloatingToolButton(
@@ -5028,13 +5288,12 @@ class MainActivity : ComponentActivity() {
                                             )
                                         }
                                         FloatingToolButton(
-                                            label = "距端点",
+                                            label = "输尺寸",
                                             active = false,
                                             activeColor = Color(0xFF7C3AED),
                                             onClick = {
-                                                startDistInput = ""
-                                                endDistInput = ""
-                                                showEndpointDistDialog = true
+                                                drawDimensionInput = ""
+                                                showDrawDimensionDialog = true
                                             }
                                         )
                                     }
@@ -5178,17 +5437,19 @@ class MainActivity : ComponentActivity() {
                                             onClick = { finishCurrentDrawing() }
                                         )
                                     }
-                                    if (measuredSegments.isNotEmpty()) {
+                                    if (measuredSegments.isNotEmpty() || measuredAreas.isNotEmpty() || measureStart != null || measureEnd != null || dividedMarkers.isNotEmpty()) {
                                         FloatingToolButton(
                                             label = "清测量",
                                             active = false,
                                             activeColor = Color(0xFF059669),
                                             onClick = {
                                                 measuredSegments = emptyList()
+                                                measuredAreas = emptyList()
+                                                dividedMarkers = emptyList()
                                                 measureStart = null
                                                 measureEnd = null
                                                 snappedPoint = null
-                                                statusText = "已清除所有测量线标注"
+                                                statusText = "已清除所有测量线、面积及等分标注"
                                             }
                                         )
                                     }
@@ -5219,14 +5480,15 @@ class MainActivity : ComponentActivity() {
                                             measureStart = null
                                             measureEnd = null
                                             snappedPoint = null
-                                            statusText = if (measuredSegments.isNotEmpty()) {
-                                                "已退出测量模式（保留 ${measuredSegments.size} 条线长显示，点“清测量”可清除）"
+                                            statusText = if (measuredSegments.isNotEmpty() || measuredAreas.isNotEmpty()) {
+                                                "已退出测量模式（保留测量标注，点“清测量”可清除）"
                                             } else {
                                                 "选择模式"
                                             }
                                         } else {
                                             if (drawPoints.isNotEmpty()) finishCurrentDrawing()
                                             activeTool = CanvasTool.MEASURE
+                                            measureSubMode = MeasureSubMode.TWO_POINTS
                                             controlPointEditSubMode = ControlPointEditSubMode.NONE
                                             lockedPieceGroupIds = emptySet()
                                             transformPivot = null
@@ -5238,7 +5500,7 @@ class MainActivity : ComponentActivity() {
                                             measureStart = null
                                             measureEnd = null
                                             snappedPoint = null
-                                            statusText = "测量模式：点线显示整条线/周边线长度（再点同一线取消，点“清测量”清除全部）"
+                                            statusText = "测量模式：右侧可切换两点测量、测量线、测量面积"
                                         }
                                     }
                                 )
