@@ -678,8 +678,6 @@ private fun resamplePolylineUniformly(
     return result
 }
 
-// Smooth Catmull-Rom / cubic Bezier spline interpolation passing strictly through control points
-// without creating self-intersecting loops or duplicated folded segments
 private fun sampleSmoothSplineSegment(
     p0: Pt2D,
     p1: Pt2D,
@@ -916,11 +914,12 @@ private fun adjustPolylineEndpointsByDistance(
     endDist: Float?
 ): List<Pt2D> {
     if (pts.size < 2) return pts
-    var work = pts.toMutableList()
+    val work = pts.toMutableList()
 
-    if (startDist != null && abs(startDist) > 1e-5f) {
-        if (startDist > 0f) {
-            var remaining = startDist
+    val sDistVal = startDist
+    if (sDistVal != null && abs(sDistVal) > 1e-5f) {
+        if (sDistVal > 0f) {
+            var remaining = sDistVal
             while (work.size >= 2 && remaining > 1e-5f) {
                 val p0 = work[0]
                 val p1 = work[1]
@@ -943,14 +942,15 @@ private fun adjustPolylineEndpointsByDistance(
             if (segLen > 1e-6f) {
                 val ux = (p1.x - p0.x) / segLen
                 val uy = (p1.y - p0.y) / segLen
-                work[0] = Pt2D(p0.x + ux * startDist, p0.y + uy * startDist)
+                work[0] = Pt2D(p0.x + ux * sDistVal, p0.y + uy * sDistVal)
             }
         }
     }
 
-    if (endDist != null && abs(endDist) > 1e-5f && work.size >= 2) {
-        if (endDist > 0f) {
-            var remaining = endDist
+    val eDistVal = endDist
+    if (eDistVal != null && abs(eDistVal) > 1e-5f && work.size >= 2) {
+        if (eDistVal > 0f) {
+            var remaining = eDistVal
             while (work.size >= 2 && remaining > 1e-5f) {
                 val n = work.size
                 val pPrev = work[n - 2]
@@ -975,7 +975,7 @@ private fun adjustPolylineEndpointsByDistance(
             if (segLen > 1e-6f) {
                 val ux = (pLast.x - pPrev.x) / segLen
                 val uy = (pLast.y - pPrev.y) / segLen
-                work[n - 1] = Pt2D(pLast.x - ux * endDist, pLast.y - uy * endDist)
+                work[n - 1] = Pt2D(pLast.x - ux * eDistVal, pLast.y - uy * eDistVal)
             }
         }
     }
