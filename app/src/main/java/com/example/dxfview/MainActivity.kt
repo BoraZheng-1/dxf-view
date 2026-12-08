@@ -162,6 +162,7 @@ sealed class DxfEntity {
     abstract val dxfColorIndex: Int?
     abstract val sourceZipEntry: String?
     open val lineStyle: PolylineLineStyle = PolylineLineStyle.SOLID
+    open val ownerPieceId: Int? = null
 
     data class LineEntity(
         override val id: Int,
@@ -172,7 +173,8 @@ sealed class DxfEntity {
         override val colorArgb: Int? = null,
         override val dxfColorIndex: Int? = null,
         override val sourceZipEntry: String? = null,
-        override val lineStyle: PolylineLineStyle = PolylineLineStyle.SOLID
+        override val lineStyle: PolylineLineStyle = PolylineLineStyle.SOLID,
+        override val ownerPieceId: Int? = null
     ) : DxfEntity()
 
     data class PolylineEntity(
@@ -190,7 +192,8 @@ sealed class DxfEntity {
         val shadowPoints: List<Pt2D> = emptyList(),
         val showShadow: Boolean = false,
         override val sourceZipEntry: String? = null,
-        override val lineStyle: PolylineLineStyle = PolylineLineStyle.SOLID
+        override val lineStyle: PolylineLineStyle = PolylineLineStyle.SOLID,
+        override val ownerPieceId: Int? = null
     ) : DxfEntity()
 
     data class CircleEntity(
@@ -201,7 +204,8 @@ sealed class DxfEntity {
         override val isInternal: Boolean = true,
         override val colorArgb: Int? = null,
         override val dxfColorIndex: Int? = null,
-        override val sourceZipEntry: String? = null
+        override val sourceZipEntry: String? = null,
+        override val ownerPieceId: Int? = null
     ) : DxfEntity()
 
     data class ArcEntity(
@@ -215,7 +219,8 @@ sealed class DxfEntity {
         override val colorArgb: Int? = null,
         override val dxfColorIndex: Int? = null,
         override val sourceZipEntry: String? = null,
-        override val lineStyle: PolylineLineStyle = PolylineLineStyle.SOLID
+        override val lineStyle: PolylineLineStyle = PolylineLineStyle.SOLID,
+        override val ownerPieceId: Int? = null
     ) : DxfEntity()
 
     data class TextEntity(
@@ -228,7 +233,8 @@ sealed class DxfEntity {
         override val isInternal: Boolean = false,
         override val colorArgb: Int? = null,
         override val dxfColorIndex: Int? = null,
-        override val sourceZipEntry: String? = null
+        override val sourceZipEntry: String? = null,
+        override val ownerPieceId: Int? = null
     ) : DxfEntity()
 }
 
@@ -280,6 +286,14 @@ private fun updateLayerWithStyle(oldLayer: String, style: PolylineLineStyle): St
         .removeSuffix("_ARROW")
         .ifBlank { "CUSTOM_LINE" }
     return "${stripped}_${style.code}"
+}
+
+private fun withOwnerPieceId(ent: DxfEntity, pieceId: Int?): DxfEntity = when (ent) {
+    is DxfEntity.LineEntity -> ent.copy(ownerPieceId = pieceId)
+    is DxfEntity.PolylineEntity -> ent.copy(ownerPieceId = pieceId)
+    is DxfEntity.CircleEntity -> ent.copy(ownerPieceId = pieceId)
+    is DxfEntity.ArcEntity -> ent.copy(ownerPieceId = pieceId)
+    is DxfEntity.TextEntity -> ent.copy(ownerPieceId = pieceId)
 }
 
 private fun computeBounds(entities: List<DxfEntity>, includeTexts: Boolean = true): FloatArray {
@@ -444,7 +458,40 @@ private fun polygonAreaAbs(poly: List<Pt2D>): Float {
     return (abs(sum) * 0.5).toFloat()
 }
 
+private fun findContainingPieceIdForPoints(
+    pts: List<Pt2D>,
+    entities: List<DxfEntity>
+): Int? {
+    if (pts.isEmpty()) return null
+    val outerPolys = entities.filter { it is DxfEntity.PolylineEntity && it.points.size >= 3 && isOuterSolidEntity(it) }
+        .map { it as DxfEntity.PolylineEntity }
+    if (outerPolys.isEmpty()) return null
+
+    var bestPieceId: Int? = null
+    var bestArea = Float.POSITIVE_INFINITY
+
+    for (outer in outerPolys) {
+        val insideCount = pts.count { p ->
+            isPointInsidePolygon(p, outer.points) || isPointNearPolygonBoundary(p, outer.points, 2.0f)
+        }
+        if (insideCount * 2 >= pts.size) {
+            val area = polygonAreaAbs(outer.points)
+            if (area < bestArea) {
+                bestArea = area
+                bestPieceId = outer.id
+            }
+        }
+    }
+    return bestPieceId
+}
+
 private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity): Set<Int> {
+    val rootPieceId = anchorEnt.ownerPieceId ?: if (isOuterSolidEntity(anchorEnt)) anchorEnt.id else null
+    if (rootPieceId != null) {
+        val owned = entities.filter { it.id == rootPieceId || it.ownerPieceId == rootPieceId }.map { it.id }
+        if (owned.isNotEmpty()) return owned.toCollection(LinkedHashSet())
+    }
+
     if (anchorEnt.layer.startsWith("CUSTOM_LINE") || anchorEnt.layer.startsWith("CUSTOM_ARC")) {
         return setOf(anchorEnt.id)
     }
@@ -461,7 +508,7 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
     val aMaxY = anchorBounds[3]
     val aW = max(aMaxX - aMinX, 1f)
     val aH = max(aMaxY - aMinY, 1f)
-    val margin = max(min(aW, aH) * 0.05f, 2.0f)
+    val margin = max(min(aW, aH) * 0.04f, 1.5f)
 
     val anchorPoly: List<Pt2D>? = when (anchorEnt) {
         is DxfEntity.PolylineEntity -> if (anchorEnt.points.size >= 3) anchorEnt.points else null
@@ -469,10 +516,10 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
     }
     val anchorArea = anchorPoly?.let(::polygonAreaAbs) ?: (aW * aH)
 
-    val otherOuterPieces: List<List<Pt2D>> = pool.mapNotNull { other ->
+    val otherOuterPieces: List<Pair<Int, List<Pt2D>>> = pool.mapNotNull { other ->
         if (other.id == anchorEnt.id) return@mapNotNull null
         if (!isOuterSolidEntity(other) || other !is DxfEntity.PolylineEntity || other.points.size < 3) return@mapNotNull null
-        other.points
+        other.id to other.points
     }
 
     val group = LinkedHashSet<Int>()
@@ -481,7 +528,7 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
     for (cand in pool) {
         if (cand.id == anchorEnt.id) continue
         if (cand is DxfEntity.TextEntity) continue
-
+        if (cand.ownerPieceId != null && cand.ownerPieceId != anchorEnt.id) continue
         if (isOuterSolidEntity(cand)) continue
 
         val cBounds = entityBounds(cand)
@@ -492,7 +539,7 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
         val cW = max(cMaxX - cMinX, 0f)
         val cH = max(cMaxY - cMinY, 0f)
 
-        if (cW > aW * 1.03f || cH > aH * 1.03f) continue
+        if (cW > aW * 1.02f || cH > aH * 1.02f) continue
 
         val withinBox =
             cMinX >= (aMinX - margin) &&
@@ -506,19 +553,19 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
 
         val insideOrNearEdge = if (anchorPoly != null) {
             val matchCount = samples.count { p ->
-                isPointInsidePolygon(p, anchorPoly) || isPointNearPolygonBoundary(p, anchorPoly, margin * 1.6f)
+                isPointInsidePolygon(p, anchorPoly) || isPointNearPolygonBoundary(p, anchorPoly, margin * 1.5f)
             }
-            matchCount >= max(1, (samples.size * 0.6f).toInt())
+            matchCount * 2 >= samples.size
         } else {
             true
         }
         if (!insideOrNearEdge) continue
 
-        val belongsToOtherPiece = otherOuterPieces.any { oPoly ->
+        val belongsToOtherPiece = otherOuterPieces.any { (_, oPoly) ->
             val oArea = polygonAreaAbs(oPoly)
             if (oArea > anchorArea * 1.05f) return@any false
             val insideOrOnOther = samples.count { p ->
-                isPointInsidePolygon(p, oPoly) || isPointNearPolygonBoundary(p, oPoly, margin * 1.6f)
+                isPointInsidePolygon(p, oPoly) || isPointNearPolygonBoundary(p, oPoly, margin * 1.5f)
             }
             insideOrOnOther * 2 >= samples.size
         }
@@ -528,6 +575,49 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
     }
 
     return group
+}
+
+private fun assignPieceOwnershipOnLoad(entities: List<DxfEntity>): List<DxfEntity> {
+    val outerPieces = entities.filter { it is DxfEntity.PolylineEntity && it.points.size >= 3 && isOuterSolidEntity(it) }
+        .map { it as DxfEntity.PolylineEntity }
+    if (outerPieces.isEmpty()) return entities
+
+    val pieceMeta = outerPieces.map { poly ->
+        val b = entityBounds(poly)
+        Triple(poly, b, polygonAreaAbs(poly.points))
+    }
+
+    return entities.map { ent ->
+        if (ent is DxfEntity.PolylineEntity && ent.points.size >= 3 && isOuterSolidEntity(ent)) {
+            withOwnerPieceId(ent, ent.id)
+        } else if (ent is DxfEntity.TextEntity) {
+            ent
+        } else {
+            val samples = entitySamplePoints(ent)
+            if (samples.isEmpty()) return@map ent
+            val b = entityBounds(ent)
+            val eW = max(b[2] - b[0], 0f)
+            val eH = max(b[3] - b[1], 0f)
+
+            var chosenId: Int? = null
+            var smallestArea = Float.POSITIVE_INFINITY
+
+            for ((poly, pBounds, pArea) in pieceMeta) {
+                val pW = max(pBounds[2] - pBounds[0], 1f)
+                val pH = max(pBounds[3] - pBounds[1], 1f)
+                if (eW > pW * 1.02f || eH > pH * 1.02f) continue
+                val margin = max(min(pW, pH) * 0.04f, 1.5f)
+                val insideCount = samples.count { p ->
+                    isPointInsidePolygon(p, poly.points) || isPointNearPolygonBoundary(p, poly.points, margin * 1.5f)
+                }
+                if (insideCount * 2 >= samples.size && pArea < smallestArea) {
+                    smallestArea = pArea
+                    chosenId = poly.id
+                }
+            }
+            if (chosenId != null) withOwnerPieceId(ent, chosenId) else ent
+        }
+    }
 }
 
 private fun computeGroupAnchor(entities: List<DxfEntity>, groupIds: Set<Int>): Pt2D {
@@ -719,7 +809,8 @@ private fun buildHybridControlPolyline(
     closed: Boolean = false,
     isInternal: Boolean = false,
     sourceZipEntry: String? = null,
-    lineStyle: PolylineLineStyle = PolylineLineStyle.SOLID
+    lineStyle: PolylineLineStyle = PolylineLineStyle.SOLID,
+    ownerPieceId: Int? = null
 ): DxfEntity.PolylineEntity? {
     if (ctrlPts.size < 2) return null
     val flags = List(ctrlPts.size) { idx -> arcFlags.getOrElse(idx) { false } }
@@ -738,7 +829,8 @@ private fun buildHybridControlPolyline(
             arcControlFlags = flags,
             isSmoothArc = false,
             sourceZipEntry = sourceZipEntry,
-            lineStyle = lineStyle
+            lineStyle = lineStyle,
+            ownerPieceId = ownerPieceId
         )
     }
 
@@ -788,7 +880,8 @@ private fun buildHybridControlPolyline(
         arcControlFlags = flags,
         isSmoothArc = true,
         sourceZipEntry = sourceZipEntry,
-        lineStyle = lineStyle
+        lineStyle = lineStyle,
+        ownerPieceId = ownerPieceId
     )
 }
 
@@ -808,7 +901,8 @@ private fun rebuildEditedPolyline(
         closed = entity.closed,
         isInternal = entity.isInternal,
         sourceZipEntry = entity.sourceZipEntry,
-        lineStyle = entity.lineStyle
+        lineStyle = entity.lineStyle,
+        ownerPieceId = entity.ownerPieceId
     ) ?: return entity.copy(
         points = newControlPts,
         controlPoints = newControlPts,
@@ -977,6 +1071,87 @@ private fun adjustPolylineEndpointsByDistance(
     }
 
     return work
+}
+
+private fun walkAlongPieceContourFromEndpoint(
+    seedPt: Pt2D,
+    distFromEndpoint: Float,
+    entities: List<DxfEntity>
+): Pt2D? {
+    if (abs(distFromEndpoint) <= 1e-5f) return seedPt
+
+    val candidateContours = entities.filterIsInstance<DxfEntity.PolylineEntity>()
+        .filter { it.points.size >= 2 && isOuterSolidEntity(it) }
+
+    var bestContour: DxfEntity.PolylineEntity? = null
+    var bestVertexIdx = -1
+    var bestDist = Float.POSITIVE_INFINITY
+
+    for (poly in candidateContours) {
+        poly.points.forEachIndexed { idx, v ->
+            val d = hypot(seedPt.x - v.x, seedPt.y - v.y)
+            if (d < bestDist) {
+                bestDist = d
+                bestContour = poly
+                bestVertexIdx = idx
+            }
+        }
+    }
+
+    val contour = bestContour ?: return null
+    if (bestVertexIdx < 0 || bestDist > 8f) return null
+
+    val pts = contour.points
+    val n = pts.size
+    if (n < 2) return null
+
+    val forwardPts = ArrayList<Pt2D>()
+    if (contour.closed && n >= 3) {
+        for (i in 0 until n) {
+            forwardPts.add(pts[(bestVertexIdx + i) % n])
+        }
+        forwardPts.add(pts[bestVertexIdx])
+    } else {
+        for (i in bestVertexIdx until n) {
+            forwardPts.add(pts[i])
+        }
+    }
+
+    val backwardPts = ArrayList<Pt2D>()
+    if (contour.closed && n >= 3) {
+        for (i in 0 until n) {
+            backwardPts.add(pts[(bestVertexIdx - i + n * 4) % n])
+        }
+        backwardPts.add(pts[bestVertexIdx])
+    } else {
+        for (i in bestVertexIdx downTo 0) {
+            backwardPts.add(pts[i])
+        }
+    }
+
+    fun walkAlongChain(chain: List<Pt2D>, targetD: Float): Pt2D? {
+        if (chain.size < 2) return null
+        val absD = abs(targetD)
+        var rem = absD
+        for (i in 0 until chain.size - 1) {
+            val a = chain[i]
+            val b = chain[i + 1]
+            val len = hypot(b.x - a.x, b.y - a.y)
+            if (len <= 1e-6f) continue
+            if (rem <= len) {
+                val t = rem / len
+                return Pt2D(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+            }
+            rem -= len
+        }
+        return chain.last()
+    }
+
+    return if (distFromEndpoint >= 0f) {
+        walkAlongChain(forwardPts, distFromEndpoint) ?: walkAlongChain(backwardPts, distFromEndpoint)
+    } else {
+        walkAlongChain(backwardPts, distFromEndpoint) ?: walkAlongChain(forwardPts, distFromEndpoint)
+    }
 }
 
 private object DxfParser {
@@ -1748,8 +1923,9 @@ private object DxfParser {
         }
         flushEntity()
 
-        val b = computeBounds(entities)
-        return DxfModel(entities, b[0], b[1], b[2], b[3], isBinaryDxf = false) to nextId
+        val ownedEntities = assignPieceOwnershipOnLoad(entities)
+        val b = computeBounds(ownedEntities)
+        return DxfModel(ownedEntities, b[0], b[1], b[2], b[3], isBinaryDxf = false) to nextId
     }
 
     fun parse(input: InputStream): DxfModel = parseBytes(readAllBytes(input), startId = 1).first
@@ -1907,8 +2083,9 @@ private object DxfParser {
             }
         }
 
+        val ownedEntities = assignPieceOwnershipOnLoad(allEntities)
         val sizeList = extractedSizes.toList()
-        val isProprietary = proprietaryTmpCount > 0 && allEntities.isEmpty()
+        val isProprietary = proprietaryTmpCount > 0 && ownedEntities.isEmpty()
         val diagNote = if (proprietaryTmpCount > 0) {
             val sizeSummary = if (sizeList.isNotEmpty()) "尺码: ${sizeList.joinToString("/")}" else "未检出明文尺码"
             "XGGT IXPORT DB5.1 专有二进制($proprietaryTmpCount 个条目)，裁片轮廓为未公开专有编码；$sizeSummary"
@@ -1916,9 +2093,9 @@ private object DxfParser {
             ""
         }
 
-        val b = computeBounds(allEntities)
+        val b = computeBounds(ownedEntities)
         val model = DxfModel(
-            entities = allEntities,
+            entities = ownedEntities,
             minX = b[0],
             minY = b[1],
             maxX = b[2],
@@ -3450,7 +3627,7 @@ class MainActivity : ComponentActivity() {
 
                     var selectedId by remember { mutableIntStateOf(-1) }
                     var lockedPieceGroupIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
-                    var pieceHomeEntities by remember { mutableStateOf<Map<Int, DxfEntity>>(emptyMap()) }
+                    var allInitialEntities by remember { mutableStateOf<Map<Int, DxfEntity>>(emptyMap()) }
                     var fitCounter by remember { mutableIntStateOf(0) }
                     var statusText by remember { mutableStateOf("请选择 DXF 或 Gerber ZIP 文件") }
                     var currentUnit by remember { mutableStateOf(LengthUnit.MM) }
@@ -3498,10 +3675,10 @@ class MainActivity : ComponentActivity() {
                         var changed = false
                         val updated = current.entities.map { ent ->
                             if (ent.id in targetGroupIds && ent is DxfEntity.PolylineEntity) {
-                                val homeEnt = pieceHomeEntities[ent.id] as? DxfEntity.PolylineEntity
-                                val baseShadowPts = homeEnt?.points?.takeIf { it.isNotEmpty() }
+                                val initEnt = allInitialEntities[ent.id] as? DxfEntity.PolylineEntity
+                                val baseShadowPts = initEnt?.points?.takeIf { it.isNotEmpty() }
                                     ?: if (ent.shadowPoints.isEmpty()) ent.points.toList() else ent.shadowPoints
-                                val baseShadowCtrl = homeEnt?.controlPoints?.takeIf { it.isNotEmpty() }
+                                val baseShadowCtrl = initEnt?.controlPoints?.takeIf { it.isNotEmpty() }
                                     ?: if (ent.shadowControlPoints.isEmpty()) ent.controlPoints.toList() else ent.shadowControlPoints
                                 if (!ent.showShadow || ent.shadowPoints.isEmpty()) {
                                     changed = true
@@ -3523,11 +3700,6 @@ class MainActivity : ComponentActivity() {
                     fun lockPieceSelection(current: DxfModel, anchor: DxfEntity) {
                         val groupIds = collectPieceGroupIds(current.entities, anchor)
                         lockedPieceGroupIds = groupIds
-                        if (pieceHomeEntities.keys != groupIds) {
-                            pieceHomeEntities = current.entities
-                                .filter { it.id in groupIds }
-                                .associateBy { it.id }
-                        }
                         transformPivot = computeGroupAnchor(current.entities, groupIds)
                     }
 
@@ -3536,6 +3708,7 @@ class MainActivity : ComponentActivity() {
                         val defaultZipEntry = zipSession?.entries?.firstOrNull { it.parsedAsText }?.name
                         if (activeTool == CanvasTool.DRAW_LINE && drawPoints.size >= 2) {
                             val isDashInternal = activePolylineLineStyle == PolylineLineStyle.DASHED
+                            val assignedPieceId = findContainingPieceIdForPoints(drawPoints, current.entities)
                             val newPoly = DxfEntity.PolylineEntity(
                                 id = nextEntityId++,
                                 layer = buildStyleLayerName("CUSTOM_LINE", activePolylineLineStyle),
@@ -3548,11 +3721,16 @@ class MainActivity : ComponentActivity() {
                                 arcControlFlags = List(drawPoints.size) { false },
                                 isSmoothArc = false,
                                 sourceZipEntry = defaultZipEntry,
-                                lineStyle = activePolylineLineStyle
+                                lineStyle = activePolylineLineStyle,
+                                ownerPieceId = assignedPieceId
                             )
                             commitModelChange(current.copy(entities = current.entities + newPoly))
                             selectedId = newPoly.id
-                            statusText = "已添加${activePolylineLineStyle.label}(${drawPoints.size}点)"
+                            statusText = if (assignedPieceId != null) {
+                                "已添加${activePolylineLineStyle.label}并归属到当前裁片"
+                            } else {
+                                "已添加${activePolylineLineStyle.label}(${drawPoints.size}点)"
+                            }
                         }
                         drawPoints = emptyList()
                         snappedPoint = null
@@ -3608,31 +3786,43 @@ class MainActivity : ComponentActivity() {
                         val targetPoly = current.entities.firstOrNull {
                             it.id == selectedId && it is DxfEntity.PolylineEntity
                         } as? DxfEntity.PolylineEntity
-                        val sourcePts = if (drawPoints.size >= 2) {
-                            drawPoints
-                        } else if (targetPoly != null && targetPoly.points.size >= 2) {
-                            targetPoly.points
-                        } else {
-                            null
-                        }
-
-                        if (sourcePts == null || sourcePts.size < 2) {
-                            statusText = "请先绘制至少 2 个点或选中一条线后再输入距离"
-                            return
-                        }
-
-                        val adjusted = adjustPolylineEndpointsByDistance(sourcePts, startOff, endOff)
 
                         if (drawPoints.size >= 2) {
+                            val updatedPts = drawPoints.toMutableList()
+                            if (startOff != null && abs(startOff) > 1e-5f) {
+                                val walkedStart = walkAlongPieceContourFromEndpoint(
+                                    seedPt = updatedPts.first(),
+                                    distFromEndpoint = startOff,
+                                    entities = current.entities
+                                )
+                                if (walkedStart != null) {
+                                    updatedPts[0] = walkedStart
+                                }
+                            }
+                            if (endOff != null && abs(endOff) > 1e-5f && updatedPts.size >= 2) {
+                                val walkedEnd = walkAlongPieceContourFromEndpoint(
+                                    seedPt = updatedPts.last(),
+                                    distFromEndpoint = endOff,
+                                    entities = current.entities
+                                )
+                                if (walkedEnd != null) {
+                                    updatedPts[updatedPts.lastIndex] = walkedEnd
+                                }
+                            }
+                            val adjusted = adjustPolylineEndpointsByDistance(updatedPts, startOff, endOff)
                             drawPoints = adjusted
                             statusText = String.format(
                                 Locale.US,
-                                "已按距离调整绘制端点 (起点:%s, 终点:%s %s)",
+                                "已从端点计算并定位 (起点:%s, 终点:%s %s)",
                                 startOff?.toString() ?: "0",
                                 endOff?.toString() ?: "0",
                                 currentUnit.label
                             )
-                        } else if (targetPoly != null) {
+                            return
+                        }
+
+                        if (targetPoly != null && targetPoly.points.size >= 2) {
+                            val adjusted = adjustPolylineEndpointsByDistance(targetPoly.points, startOff, endOff)
                             val updatedPoly = targetPoly.copy(
                                 points = adjusted,
                                 controlPoints = adjusted,
@@ -3643,11 +3833,13 @@ class MainActivity : ComponentActivity() {
                             commitModelChange(current.copy(entities = updatedEntities))
                             statusText = String.format(
                                 Locale.US,
-                                "已按距离调整端点 (起点:%s, 终点:%s %s)",
+                                "已从端点计算并调整 (起点:%s, 终点:%s %s)",
                                 startOff?.toString() ?: "0",
                                 endOff?.toString() ?: "0",
                                 currentUnit.label
                             )
+                        } else {
+                            statusText = "请先在裁片端点附近落点或选中一条线后再输入距离"
                         }
                     }
 
@@ -3735,13 +3927,7 @@ class MainActivity : ComponentActivity() {
                                 setOf(selectedId)
                             }
                             lockedPieceGroupIds = locked
-                            if (pieceHomeEntities.keys != locked) {
-                                pieceHomeEntities = current0.entities.filter { it.id in locked }.associateBy { it.id }
-                            }
                             locked
-                        }
-                        if (pieceHomeEntities.isEmpty()) {
-                            pieceHomeEntities = current0.entities.filter { it.id in targetGroupIds }.associateBy { it.id }
                         }
                         val current = ensureShadowSnapshotForGroup(current0, targetGroupIds)
                         val pivot = pivotOverride ?: (transformPivot ?: computeGroupAnchor(current.entities, targetGroupIds))
@@ -3778,9 +3964,6 @@ class MainActivity : ComponentActivity() {
                                 setOf(selectedId)
                             }
                             lockedPieceGroupIds = locked
-                            if (pieceHomeEntities.keys != locked) {
-                                pieceHomeEntities = current0.entities.filter { it.id in locked }.associateBy { it.id }
-                            }
                             locked
                         }
                         undoStack = undoStack + current0
@@ -3807,49 +3990,44 @@ class MainActivity : ComponentActivity() {
                         statusText = if (flipHorizontalX) "已左右翻转该裁片及内部线" else "已上下翻转该裁片及内部线"
                     }
 
-                    fun resetPieceToShadowPosition() {
+                    fun resetAllPiecesToShadowPosition() {
                         val current = model ?: return
-                        val targetGroupIds = when {
-                            pieceHomeEntities.isNotEmpty() -> pieceHomeEntities.keys
-                            lockedPieceGroupIds.isNotEmpty() -> lockedPieceGroupIds
-                            selectedId >= 0 -> setOf(selectedId)
-                            else -> emptySet()
-                        }
-                        if (targetGroupIds.isEmpty()) return
+                        if (current.entities.isEmpty()) return
 
                         undoStack = undoStack + current
                         redoStack = emptyList()
-                        lockedPieceGroupIds = targetGroupIds
 
                         val updatedEntities = current.entities.map { ent ->
-                            if (ent.id !in targetGroupIds) return@map ent
-                            val home = pieceHomeEntities[ent.id]
-                            if (home != null) {
-                                val curPoly = ent as? DxfEntity.PolylineEntity
-                                if (home is DxfEntity.PolylineEntity) {
-                                    val sPts = curPoly?.shadowPoints?.takeIf { it.isNotEmpty() } ?: home.points.toList()
-                                    val sCtrl = curPoly?.shadowControlPoints?.takeIf { it.isNotEmpty() } ?: home.controlPoints.toList()
-                                    home.copy(
-                                        points = sPts,
-                                        controlPoints = if (sCtrl.isNotEmpty()) sCtrl else sPts,
-                                        showShadow = shadowToggleEnabled,
+                            val initEnt = allInitialEntities[ent.id]
+                            if (initEnt != null) {
+                                if (initEnt is DxfEntity.PolylineEntity) {
+                                    val curPoly = ent as? DxfEntity.PolylineEntity
+                                    val sPts = curPoly?.shadowPoints?.takeIf { it.isNotEmpty() } ?: initEnt.points.toList()
+                                    val sCtrl = curPoly?.shadowControlPoints?.takeIf { it.isNotEmpty() } ?: initEnt.controlPoints.toList()
+                                    initEnt.copy(
+                                        points = initEnt.points.toList(),
+                                        controlPoints = initEnt.controlPoints.toList(),
+                                        showShadow = false,
                                         shadowPoints = sPts,
                                         shadowControlPoints = sCtrl
                                     )
                                 } else {
-                                    home
+                                    initEnt
                                 }
                             } else if (ent is DxfEntity.PolylineEntity && ent.shadowPoints.isNotEmpty()) {
                                 ent.copy(
                                     points = ent.shadowPoints.toList(),
                                     controlPoints = if (ent.shadowControlPoints.isNotEmpty()) ent.shadowControlPoints.toList() else ent.shadowPoints.toList(),
-                                    showShadow = shadowToggleEnabled
+                                    showShadow = false
                                 )
                             } else {
                                 ent
                             }
                         }
-                        transformPivot = computeGroupAnchor(updatedEntities, targetGroupIds)
+
+                        if (lockedPieceGroupIds.isNotEmpty()) {
+                            transformPivot = computeGroupAnchor(updatedEntities, lockedPieceGroupIds)
+                        }
                         alignPickMode = false
                         alignPts = emptyList()
                         val b = computeBounds(updatedEntities)
@@ -3860,7 +4038,7 @@ class MainActivity : ComponentActivity() {
                             maxX = b[2],
                             maxY = b[3]
                         )
-                        statusText = "裁片及内部线已完全归位到影子原位"
+                        statusText = "所有裁片及内部线已全部归位到原位"
                     }
 
                     fun applyTwoPointPieceAlignment(pts: List<Pt2D>) {
@@ -3877,9 +4055,6 @@ class MainActivity : ComponentActivity() {
                                 setOf(selectedId)
                             }
                             lockedPieceGroupIds = locked
-                            if (pieceHomeEntities.keys != locked) {
-                                pieceHomeEntities = current0.entities.filter { it.id in locked }.associateBy { it.id }
-                            }
                             locked
                         }
 
@@ -3950,11 +4125,11 @@ class MainActivity : ComponentActivity() {
                                 val ratio = sourceUnit.mmFactor / currentUnit.mmFactor
                                 val parsed = scaleModel(rawParsed, ratio)
                                 model = parsed
+                                allInitialEntities = parsed.entities.associateBy { it.id }
                                 undoStack = emptyList()
                                 redoStack = emptyList()
                                 selectedId = -1
                                 lockedPieceGroupIds = emptySet()
-                                pieceHomeEntities = emptyMap()
                                 selectedControlIdx = null
                                 controlPointEditSubMode = ControlPointEditSubMode.NONE
                                 transformPivot = null
@@ -4346,6 +4521,9 @@ class MainActivity : ComponentActivity() {
                                     if (current != null) {
                                         val ratio = prevUnit.mmFactor / nextUnit.mmFactor
                                         model = scaleModel(current, ratio)
+                                        allInitialEntities = allInitialEntities.mapValues { (_, ent) ->
+                                            scaleModel(DxfModel(listOf(ent), 0f, 0f, 1f, 1f), ratio).entities.first()
+                                        }
                                         fitCounter++
                                         statusText = "单位: ${nextUnit.label}（已居中）"
                                     } else {
@@ -4457,11 +4635,10 @@ class MainActivity : ComponentActivity() {
                                         if (hit != null) {
                                             selectedId = hit.id
                                             lockPieceSelection(curModel, hit)
-                                            statusText = "已锁定裁片及内部线(${lockedPieceGroupIds.size}项)：拖裁片移动，拖中心圆环旋转"
+                                            statusText = "已锁定独立裁片及内部线(${lockedPieceGroupIds.size}项)：拖裁片移动，拖中心圆环旋转"
                                         } else {
                                             selectedId = -1
                                             lockedPieceGroupIds = emptySet()
-                                            pieceHomeEntities = emptyMap()
                                             transformPivot = null
                                         }
                                         return@CadCanvasView
@@ -4469,7 +4646,6 @@ class MainActivity : ComponentActivity() {
 
                                     selectedId = id
                                     lockedPieceGroupIds = emptySet()
-                                    pieceHomeEntities = emptyMap()
                                     transformPivot = null
                                     val hit = curModel?.entities?.firstOrNull { it.id == id }
                                     if (hit != null) {
@@ -4628,7 +4804,7 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onPieceDragDelta = { dx, dy ->
                                     applyPieceTransform(dx, dy, 0f)
-                                    statusText = "移动该裁片及内部线中（影子已自动开启）"
+                                    statusText = "移动该裁片及内部线中（不影响其他裁片）"
                                 },
                                 onPieceRotateDelta = { deltaDeg ->
                                     applyPieceTransform(0f, 0f, deltaDeg)
@@ -4664,7 +4840,6 @@ class MainActivity : ComponentActivity() {
                                             activeTool = CanvasTool.DRAW_LINE
                                             controlPointEditSubMode = ControlPointEditSubMode.NONE
                                             lockedPieceGroupIds = emptySet()
-                                            pieceHomeEntities = emptyMap()
                                             transformPivot = null
                                             pieceDragRecorded = false
                                             alignPickMode = false
@@ -4673,7 +4848,7 @@ class MainActivity : ComponentActivity() {
                                             measureEnd = null
                                             drawPoints = emptyList()
                                             snappedPoint = null
-                                            statusText = "折线(${activePolylineLineStyle.label}/${activeColorPreset.label})：右侧可直接选线型或输距端点值"
+                                            statusText = "折线(${activePolylineLineStyle.label}/${activeColorPreset.label})：落点后右侧可输距端点尺寸"
                                         }
                                     }
                                 )
@@ -4692,7 +4867,6 @@ class MainActivity : ComponentActivity() {
                                             activeTool = CanvasTool.EDIT_SHAPE
                                             controlPointEditSubMode = ControlPointEditSubMode.NONE
                                             lockedPieceGroupIds = emptySet()
-                                            pieceHomeEntities = emptyMap()
                                             transformPivot = null
                                             pieceDragRecorded = false
                                             alignPickMode = false
@@ -4726,7 +4900,6 @@ class MainActivity : ComponentActivity() {
                                             activeTool = CanvasTool.SELECT
                                             controlPointEditSubMode = ControlPointEditSubMode.NONE
                                             lockedPieceGroupIds = emptySet()
-                                            pieceHomeEntities = emptyMap()
                                             transformPivot = null
                                             pieceDragRecorded = false
                                             alignPickMode = false
@@ -4749,10 +4922,9 @@ class MainActivity : ComponentActivity() {
                                                 if (anchor != null) {
                                                     selectedId = anchor.id
                                                     lockPieceSelection(current, anchor)
-                                                    statusText = "已锁定裁片及内部线(${lockedPieceGroupIds.size}项)：拖裁片移动，拖中心圆环旋转"
+                                                    statusText = "已锁定独立裁片及内部线(${lockedPieceGroupIds.size}项)：拖裁片移动，拖中心圆环旋转"
                                                 } else {
                                                     lockedPieceGroupIds = emptySet()
-                                                    pieceHomeEntities = emptyMap()
                                                     transformPivot = null
                                                     statusText = "移旋模式：请点选裁片外框实线"
                                                 }
@@ -4927,17 +5099,18 @@ class MainActivity : ComponentActivity() {
                                             )
                                         }
                                     }
-                                    if (activeTool == CanvasTool.TRANSFORM_PIECE && selectedId >= 0) {
+                                    if (activeTool == CanvasTool.TRANSFORM_PIECE && model != null) {
                                         FloatingToolButton(
                                             label = "归位",
                                             active = false,
                                             activeColor = Color(0xFF0284C7),
-                                            onClick = { resetPieceToShadowPosition() }
+                                            onClick = { resetAllPiecesToShadowPosition() }
                                         )
                                         FloatingToolButton(
                                             label = if (alignPickMode) "取消定位" else "定位旋转",
                                             active = alignPickMode,
                                             activeColor = Color(0xFF9333EA),
+                                            enabled = selectedId >= 0,
                                             onClick = {
                                                 if (!alignPickMode) {
                                                     alignPickMode = true
@@ -4954,6 +5127,7 @@ class MainActivity : ComponentActivity() {
                                             label = "逆45°",
                                             active = false,
                                             activeColor = Color(0xFFEA580C),
+                                            enabled = selectedId >= 0,
                                             onClick = {
                                                 val current = model
                                                 if (current != null) {
@@ -4968,6 +5142,7 @@ class MainActivity : ComponentActivity() {
                                             label = "顺45°",
                                             active = false,
                                             activeColor = Color(0xFFEA580C),
+                                            enabled = selectedId >= 0,
                                             onClick = {
                                                 val current = model
                                                 if (current != null) {
@@ -4982,12 +5157,14 @@ class MainActivity : ComponentActivity() {
                                             label = "左右翻转",
                                             active = false,
                                             activeColor = Color(0xFF0D9488),
+                                            enabled = selectedId >= 0,
                                             onClick = { applyPieceFlip(flipHorizontalX = true) }
                                         )
                                         FloatingToolButton(
                                             label = "上下翻转",
                                             active = false,
                                             activeColor = Color(0xFF0D9488),
+                                            enabled = selectedId >= 0,
                                             onClick = { applyPieceFlip(flipHorizontalX = false) }
                                         )
                                     }
@@ -5052,7 +5229,6 @@ class MainActivity : ComponentActivity() {
                                             activeTool = CanvasTool.MEASURE
                                             controlPointEditSubMode = ControlPointEditSubMode.NONE
                                             lockedPieceGroupIds = emptySet()
-                                            pieceHomeEntities = emptyMap()
                                             transformPivot = null
                                             pieceDragRecorded = false
                                             alignPickMode = false
@@ -5095,7 +5271,6 @@ class MainActivity : ComponentActivity() {
                                             model = prev
                                             selectedId = -1
                                             lockedPieceGroupIds = emptySet()
-                                            pieceHomeEntities = emptyMap()
                                             selectedControlIdx = null
                                             controlPointEditSubMode = ControlPointEditSubMode.NONE
                                             transformPivot = null
@@ -5117,7 +5292,6 @@ class MainActivity : ComponentActivity() {
                                             model = next
                                             selectedId = -1
                                             lockedPieceGroupIds = emptySet()
-                                            pieceHomeEntities = emptyMap()
                                             selectedControlIdx = null
                                             controlPointEditSubMode = ControlPointEditSubMode.NONE
                                             transformPivot = null
