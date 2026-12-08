@@ -469,7 +469,6 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
     }
     val anchorArea = anchorPoly?.let(::polygonAreaAbs) ?: (aW * aH)
 
-    // Collect every other outer piece contour (including small separate pattern pieces)
     val otherOuterPieces: List<List<Pt2D>> = pool.mapNotNull { other ->
         if (other.id == anchorEnt.id) return@mapNotNull null
         if (!isOuterSolidEntity(other) || other !is DxfEntity.PolylineEntity || other.points.size < 3) return@mapNotNull null
@@ -483,7 +482,6 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
         if (cand.id == anchorEnt.id) continue
         if (cand is DxfEntity.TextEntity) continue
 
-        // Never pull another outer piece contour (whether small piece or large piece) into this piece group
         if (isOuterSolidEntity(cand)) continue
 
         val cBounds = entityBounds(cand)
@@ -516,7 +514,6 @@ private fun collectPieceGroupIds(entities: List<DxfEntity>, anchorEnt: DxfEntity
         }
         if (!insideOrNearEdge) continue
 
-        // Exclude internal lines (e.g., seam allowance / grainline) belonging to any other outer piece
         val belongsToOtherPiece = otherOuterPieces.any { oPoly ->
             val oArea = polygonAreaAbs(oPoly)
             if (oArea > anchorArea * 1.05f) return@any false
@@ -907,7 +904,6 @@ private fun removeControlPointAtTap(
     return rebuilt to nextIdx
 }
 
-// Shift/trim or extend start & end of polyline along curve by exact distance in current unit
 private fun adjustPolylineEndpointsByDistance(
     pts: List<Pt2D>,
     startDist: Float?,
@@ -916,10 +912,10 @@ private fun adjustPolylineEndpointsByDistance(
     if (pts.size < 2) return pts
     val work = pts.toMutableList()
 
-    val sDistVal = startDist
-    if (sDistVal != null && abs(sDistVal) > 1e-5f) {
+    val sDistVal: Float = startDist ?: 0f
+    if (abs(sDistVal) > 1e-5f) {
         if (sDistVal > 0f) {
-            var remaining = sDistVal
+            var remaining: Float = sDistVal
             while (work.size >= 2 && remaining > 1e-5f) {
                 val p0 = work[0]
                 val p1 = work[1]
@@ -947,10 +943,10 @@ private fun adjustPolylineEndpointsByDistance(
         }
     }
 
-    val eDistVal = endDist
-    if (eDistVal != null && abs(eDistVal) > 1e-5f && work.size >= 2) {
+    val eDistVal: Float = endDist ?: 0f
+    if (abs(eDistVal) > 1e-5f && work.size >= 2) {
         if (eDistVal > 0f) {
-            var remaining = eDistVal
+            var remaining: Float = eDistVal
             while (work.size >= 2 && remaining > 1e-5f) {
                 val n = work.size
                 val pPrev = work[n - 2]
@@ -2170,9 +2166,10 @@ private object DxfParser {
         }
 
         fun paintFor(ent: DxfEntity): Paint {
-            if (ent.colorArgb != null) {
+            val customColor = ent.colorArgb
+            if (customColor != null) {
                 return Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = ent.colorArgb!!
+                    color = customColor
                     style = Paint.Style.STROKE
                     strokeWidth = 1.4f
                     strokeCap = Paint.Cap.ROUND
