@@ -802,6 +802,18 @@ private fun cleanClosedPolygonVertices(poly: List<Pt2D>): List<Pt2D> {
     return clean
 }
 
+private fun seamCanonicalPoly(poly: List<Pt2D>): List<Pt2D> {
+    // 与 offsetClosedPolygonSigned 内部完全一致的 clean + dedupe，保证
+    // 「命中边号 -> 记录宽度 -> 重建偏移」三处使用同一套顶点/边号，
+    // 根治单边缝份要点好几次、同条边宽度忽大忽小的边号漂移问题。
+    var clean = cleanClosedPolygonVertices(poly)
+    if (clean.size < 3) return clean
+    val diag = polyDiagonal(clean)
+    val eps = max(diag * 2e-4f, 1e-6f)
+    clean = dedupeClosedPoly(clean, eps)
+    return clean
+}
+
 private const val SEAM_FOLDBACK_MM = 15f
 
 /** 多边形包围盒对角线，用于把容差、miter 上限等改成与裁片尺寸成比例 */
@@ -5323,6 +5335,8 @@ class MainActivity : ComponentActivity() {
                     var seamPickPieceId by remember { mutableStateOf(-1) }
                     var seamPickEdgeIdx by remember { mutableStateOf(-1) }
                     var pieceEdgeSeamsMm by remember { mutableStateOf<Map<Int, List<Float>>>(emptyMap()) }
+                    val seamSwapUndo = remember { mutableMapOf<Int, Pair<List<Pt2D>, List<Pt2D>>>() }
+                    val seamSwapEdgeUndo = remember { mutableMapOf<Int, List<Float>>() }
                     var showSeamWidthDialog by remember { mutableStateOf(false) }
                     var seamWidthInput by remember { mutableStateOf("10") }
 
@@ -5570,12 +5584,18 @@ class MainActivity : ComponentActivity() {
                         statusMsg: String
                     ) {
                         val current = model ?: return
-                        val cleanPoly = cleanClosedPolygonVertices(piece.points)
+                        val cleanPoly = seamCanonicalPoly(piece.points)
                         if (cleanPoly.size < 3) return
                         val n = cleanPoly.size
                         // 保留符号：正=向外加缝，负=向内缩缝
                         val widthsMm = List(n) { idx -> perSegMm.getOrElse(idx) { 0f } }
-                        val offsetsUnit = List(n) { idx -> widthsMm[idx] / currentUnit.mmFactor }
+                                                val foldExtraMm = 2f
+                        // 缝宽绝对值超过 SEAM_FOLDBACK_MM(1.5cm) 视为折边：外扩方向
+                        // 自动追加折转余量，保证扣倒后边缘齐平；内缩方向不加大以免塌缩。
+                        val seamOutMm = widthsMm.map { w ->
+                            if (w > SEAM_FOLDBACK_MM) w + foldExtraMm else w
+                        }
+                        val offsetsUnit = List(n) { idx -> seamOutMm[idx] / currentUnit.mmFactor }
                         val foldThresholdUnit = SEAM_FOLDBACK_MM / currentUnit.mmFactor
                         val maxInward = inwardOffsetLimitUnit(cleanPoly)
                         val unifiedSeamPts = offsetClosedPolygonSigned(
@@ -5670,7 +5690,7 @@ class MainActivity : ComponentActivity() {
                     }
 
                     fun applySeamAllowanceToPiece(piece: DxfEntity.PolylineEntity, seamWidthMmVal: Float) {
-                        val cleanPoly = cleanClosedPolygonVertices(piece.points)
+                        val cleanPoly = seamCanonicalPoly(piece.points)
                         if (cleanPoly.size < 3) return
                         val uniformList = List(cleanPoly.size) { seamWidthMmVal }
                         // 提示用真正生效的数值：只有内缩超过裁片内切半径才会被夹，
@@ -5714,7 +5734,7 @@ class MainActivity : ComponentActivity() {
                         seamWidthMmVal: Float
                     ) {
                         val current = model ?: return
-                        val cleanPoly = cleanClosedPolygonVertices(piece.points)
+                        val cleanPoly = seamCanonicalPoly(piece.points)
                         if (cleanPoly.size < 3) return
                         val n = cleanPoly.size
 
@@ -5796,12 +5816,12 @@ class MainActivity : ComponentActivity() {
                         // 缝份线不参与（isOuterSolidEntity 已排除），避免点到上一轮缝份线被判成裁片。
                         // 取绝对距离最小者，而不是比例最小者，确保命中的就是手指压住的那条边。
                         for (poly in solidPolys) {
-                            val cleanPoly = cleanClosedPolygonVertices(poly.points)
+                            val cleanPoly = seamCanonicalPoly(poly.points)
                             val m = cleanPoly.size
                             if (m < 3) continue
                             val ownDiag = max(polyDiagonal(cleanPoly), 1e-4f)
                             val tol = (hitToleranceWorld * 1.8f)
-                                .coerceAtMost(ownDiag * 0.035f)
+                                .coerceAtMost(ownDiag * 0.06f)
                                 .coerceAtLeast(ownDiag * 0.004f)
                             for (i in 0 until m) {
                                 val d = distToSegment(tapWorld, cleanPoly[i], cleanPoly[(i + 1) % m])
@@ -5888,35 +5908,65 @@ class MainActivity : ComponentActivity() {
                                 missing.add(pid)
                                 continue
                             }
-                            val newPiece = piece.copy(
-                                points = seamPts,
-                                controlPoints = seamPts,
-                                arcControlFlags = List(seamPts.size) { false },
-                                closed = true
-                            )
-                            val newSeam = seamEnt.copy(
-                                points = outlinePts,
-                                controlPoints = outlinePts,
-                                arcControlFlags = List(outlinePts.size) { false },
-                                closed = true
-                            )
                             val pieceIdx = nextIndicesById(nextEntities, piece.id)
                             if (pieceIdx < 0) {
                                 missing.add(pid)
                                 continue
                             }
-                            nextEntities[pieceIdx] = newPiece
-                            nextEntities[seamIdx] = newSeam
-                            val old = pieceEdgeSeamsMm[pid]
-                            if (old != null) {
-                                pieceEdgeSeamsMm = pieceEdgeSeamsMm + (pid to old.map { -it })
-                            } else {
-                                val inferred = inferPerEdgeWidthsMm(seamPts, outlinePts, currentUnit.mmFactor)
-                                if (inferred.isNotEmpty()) {
-                                    pieceEdgeSeamsMm = pieceEdgeSeamsMm + (pid to inferred.map { -it })
+                            val prior = seamSwapUndo[pid]
+                            if (prior != null) {
+                                // 之前已交换过：按快照精确还原，实现「点一次对换、再点换回」的来回切换
+                                val (origOutline, origSeam) = prior
+                                nextEntities[pieceIdx] = piece.copy(
+                                    points = origOutline,
+                                    controlPoints = origOutline,
+                                    arcControlFlags = List(origOutline.size) { false },
+                                    closed = true
+                                )
+                                nextEntities[seamIdx] = seamEnt.copy(
+                                    points = origSeam,
+                                    controlPoints = origSeam,
+                                    arcControlFlags = List(origSeam.size) { false },
+                                    closed = true
+                                )
+                                val restoreEdges = seamSwapEdgeUndo[pid]
+                                if (restoreEdges != null && restoreEdges.isNotEmpty()) {
+                                    pieceEdgeSeamsMm = pieceEdgeSeamsMm + (pid to restoreEdges)
+                                } else {
+                                    pieceEdgeSeamsMm = pieceEdgeSeamsMm - pid
                                 }
+                                seamSwapUndo.remove(pid)
+                                seamSwapEdgeUndo.remove(pid)
+                                swapped++
+                            } else {
+                                // 首次交换：记录原始几何与边宽快照，然后互换实线轮廓与缝份虚线
+                                seamSwapUndo[pid] = Pair(outlinePts, seamPts)
+                                seamSwapEdgeUndo[pid] = pieceEdgeSeamsMm[pid] ?: emptyList()
+                                val newPiece = piece.copy(
+                                    points = seamPts,
+                                    controlPoints = seamPts,
+                                    arcControlFlags = List(seamPts.size) { false },
+                                    closed = true
+                                )
+                                val newSeam = seamEnt.copy(
+                                    points = outlinePts,
+                                    controlPoints = outlinePts,
+                                    arcControlFlags = List(outlinePts.size) { false },
+                                    closed = true
+                                )
+                                nextEntities[pieceIdx] = newPiece
+                                nextEntities[seamIdx] = newSeam
+                                val old = pieceEdgeSeamsMm[pid]
+                                if (old != null) {
+                                    pieceEdgeSeamsMm = pieceEdgeSeamsMm + (pid to old.map { -it })
+                                } else {
+                                    val inferred = inferPerEdgeWidthsMm(seamPts, outlinePts, currentUnit.mmFactor)
+                                    if (inferred.isNotEmpty()) {
+                                        pieceEdgeSeamsMm = pieceEdgeSeamsMm + (pid to inferred.map { -it })
+                                    }
+                                }
+                                swapped++
                             }
-                            swapped++
                         }
                         if (swapped == 0) {
                             statusText = "这些裁片还没有缝份线，先加缝份再交换"
