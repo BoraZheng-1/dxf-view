@@ -80,7 +80,6 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -95,8 +94,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalViewConfiguration
-import androidx.compose.ui.unit.ViewConfiguration
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
@@ -5426,14 +5423,8 @@ class MainActivity : ComponentActivity() {
         val incomingUri: Uri? = intent?.data
 
         setContent {
-            // 统一把双击判定窗口设为 250ms（画布双击与所有按钮双击均走此 ViewConfiguration）
-            val baseViewConfig = LocalViewConfiguration.current
-            val fastDoubleTapViewConfig = object : ViewConfiguration by baseViewConfig {
-                override val doubleTapTimeoutMillis: Long = 250L
-            }
-            CompositionLocalProvider(LocalViewConfiguration provides fastDoubleTapViewConfig) {
-                MaterialTheme {
-                    Surface(modifier = Modifier.fillMaxSize()) {
+            MaterialTheme {
+                Surface(modifier = Modifier.fillMaxSize()) {
                     var model by remember { mutableStateOf<DxfModel?>(null) }
                     var zipSession by remember { mutableStateOf<ZipArchiveSession?>(null) }
                     var undoStack by remember { mutableStateOf<List<DxfModel>>(emptyList()) }
@@ -9731,7 +9722,6 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-            }
             }
         }
     }
