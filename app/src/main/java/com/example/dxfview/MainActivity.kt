@@ -80,6 +80,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -94,6 +95,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.unit.ViewConfiguration
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
@@ -321,6 +324,12 @@ sealed class DxfEntity {
         override val ownerPieceId: Int? = null
     ) : DxfEntity()
 }
+
+// 缝份交换快照：保存交换前两条线的完整实体，保证“再点一次换回”能精确还原角色与几何归属
+data class SeamSwapRoleSnap(
+    val outline: DxfEntity.PolylineEntity,
+    val seam: DxfEntity.PolylineEntity
+)
 
 data class DxfModel(
     val entities: List<DxfEntity>,
@@ -724,6 +733,29 @@ private fun isOuterSolidEntity(ent: DxfEntity): Boolean {
     }
 }
 
+/**
+ * 判断一条实体是否为“裁片内部的封闭镂空线”（需要挖洞的孔）：
+ *  - 必须是闭合多段线(points>=3, closed)
+ *  - 必须是实线(SOLID)且非缝份、非内部标记线、非文字
+ *  - 必须整体落在某个裁片外轮廓内部（不与轮廓重合）
+ * 这类线代表镂空：填色时用背景色挖空，不填色时强制红色且禁止改色。
+ */
+private fun isInnerHoleLine(ent: DxfEntity, entities: List<DxfEntity>): Boolean {
+    if (ent !is DxfEntity.PolylineEntity) return false
+    if (!ent.closed || ent.points.size < 3) return false
+    if (isSeamEntity(ent) || ent.isInternal) return false
+    if (ent.lineStyle != PolylineLineStyle.SOLID) return false
+    val holePoly = cleanClosedPolygonVertices(ent.points)
+    if (holePoly.size < 3) return false
+    // 必须落在某个外轮廓内部
+    return entities.any { outer ->
+        if (outer.id == ent.id) return@any false
+        if (outer !is DxfEntity.PolylineEntity || outer.points.size < 3 || !isOuterSolidEntity(outer)) return@any false
+        val samples = entitySamplePoints(ent)
+        samples.isNotEmpty() && samples.count { p -> isPointInsidePolygon(p, outer.points) } * 2 >= samples.size
+    }
+}
+
 private fun isPointNearPolygonBoundary(pt: Pt2D, poly: List<Pt2D>, tol: Float): Boolean {
     if (poly.size < 2) return false
     for (i in 0 until poly.size - 1) {
@@ -1102,7 +1134,13 @@ private fun offsetClosedPolygonSigned(
         if (target < 0f) {
             // 内缩：沿角平分线反方向推进，不做圆弧
             result.add(Pt2D(v.x - bx * useLen, v.y - by * useLen))
-        } else if (miterLen <= cap || mag < foldBackThresholdUnit) {
+        } else if (mag >= foldBackThresholdUnit) {
+            // 反折角（袖口/下摆等宽于 1.5cm 的折边）：一律方角斜接，扣倒后才平整。
+            // 放宽斜接长度上限到 8 倍缝宽，避免深 V 尖角被截成钝角。
+            val foldCap = max(mag * 8f, 1e-4f)
+            result.add(Pt2D(v.x + bx * min(miterLen, foldCap), v.y + by * min(miterLen, foldCap)))
+        } else if (miterLen <= cap) {
+            // 普通缝份：尖角圆弧过渡
             result.add(Pt2D(v.x + bx * useLen, v.y + by * useLen))
         } else {
             result.addAll(arcJoinPoints(v, nIn, nOut, target))
@@ -4724,14 +4762,33 @@ fun CadCanvasView(
                         drawPath(path = fillPath, color = fillColor)
                     }
                 }
+                // 镂空：裁片内部的封闭实线视为“洞”，用背景色重绘挖空，使其显示为背景色
+                val bgColor = Color(0xFF0B1120)
+                for (ent in currentModel.entities) {
+                    if (!isInnerHoleLine(ent, currentModel.entities)) continue
+                    val hole = ent as DxfEntity.PolylineEntity
+                    val holePoly = cleanClosedPolygonVertices(hole.points)
+                    if (holePoly.size < 3) continue
+                    val holePath = Path()
+                    val hFirst = worldToScreen(holePoly.first())
+                    holePath.moveTo(hFirst.x, hFirst.y)
+                    for (i in 1 until holePoly.size) {
+                        val sp = worldToScreen(holePoly[i])
+                        holePath.lineTo(sp.x, sp.y)
+                    }
+                    holePath.close()
+                    drawPath(path = holePath, color = bgColor)
+                }
             }
 
             for (ent in currentModel.entities) {
                 if (!showSeamAllowance && isSeamEntity(ent)) continue
                 val isSelected = ent.id == selectedId || (activeTool == CanvasTool.PIECE_TOOL && ent.id in activePieceIds)
                 val customColor = ent.colorArgb?.let { Color(it) }
+                val isHoleLine = isInnerHoleLine(ent, currentModel.entities)
 
                 val strokeColor = when {
+                    isHoleLine -> Color(0xFFEF4444) // 镂空线固定红色，不可改色
                     isSelected -> Color(0xFFFACC15)
                     customColor != null -> customColor
                     else -> Color(0xFF38BDF8)
@@ -4740,6 +4797,7 @@ fun CadCanvasView(
                 val strokeWidth = if (isSelected) max(baseW + 1.8f, 4.5f) else baseW
                 val styleFlipped = ent.id in seamStyleSwappedIds
                 val effectiveStyle = when {
+                    isHoleLine -> PolylineLineStyle.SOLID // 镂空线固定实线
                     styleFlipped && isSeamEntity(ent) -> PolylineLineStyle.SOLID
                     styleFlipped -> PolylineLineStyle.DASHED
                     isSeamEntity(ent) -> PolylineLineStyle.DASHED
@@ -4927,8 +4985,11 @@ fun CadCanvasView(
                 } else if (ent is DxfEntity.TextEntity) {
                     if (showTexts) {
                         val posPx = worldToScreen(ent.position)
+                        // 字高按“实体字高(世界单位) × 当前缩放”忠实换算成屏幕像素，
+                        // 与实际单位严格对应：1CM 字高即按 1CM×scale 显示，放大缩小同步。
+                        // 仅在极小时给一个可辨认下限，不再用 120f 上限压住大字。
                         val sizePx = if (ent.height > 1e-4f) {
-                            (ent.height * scale).coerceIn(15f, 120f)
+                            (ent.height * scale).coerceAtLeast(8f)
                         } else {
                             30f
                         }
@@ -5365,8 +5426,14 @@ class MainActivity : ComponentActivity() {
         val incomingUri: Uri? = intent?.data
 
         setContent {
-            MaterialTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
+            // 统一把双击判定窗口设为 250ms（画布双击与所有按钮双击均走此 ViewConfiguration）
+            val baseViewConfig = LocalViewConfiguration.current
+            val fastDoubleTapViewConfig = object : ViewConfiguration by baseViewConfig {
+                override val doubleTapTimeoutMillis: Long = 250L
+            }
+            CompositionLocalProvider(LocalViewConfiguration provides fastDoubleTapViewConfig) {
+                MaterialTheme {
+                    Surface(modifier = Modifier.fillMaxSize()) {
                     var model by remember { mutableStateOf<DxfModel?>(null) }
                     var zipSession by remember { mutableStateOf<ZipArchiveSession?>(null) }
                     var undoStack by remember { mutableStateOf<List<DxfModel>>(emptyList()) }
@@ -5407,7 +5474,7 @@ class MainActivity : ComponentActivity() {
                     var seamPickPieceId by remember { mutableStateOf(-1) }
                     var seamPickEdgeIdx by remember { mutableStateOf(-1) }
                     var pieceEdgeSeamsMm by remember { mutableStateOf<Map<Int, List<Float>>>(emptyMap()) }
-                    val seamSwapUndo = remember { mutableMapOf<Int, Pair<List<Pt2D>, List<Pt2D>>>() }
+                    val seamSwapUndo = remember { mutableMapOf<Int, SeamSwapRoleSnap>() }
                     val seamSwapEdgeUndo = remember { mutableMapOf<Int, List<Float>>() }
                     // 线型互换（DXF 导入的虚线 <-> 实线）已生效的实体 id：点一次互换，再点换回
                     var seamStyleSwappedIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
@@ -5481,6 +5548,7 @@ class MainActivity : ComponentActivity() {
                     var showEndpoints by remember { mutableStateOf(true) }
                     var snapEnabled by remember { mutableStateOf(true) }
                     var snapRadiusValue by remember { mutableIntStateOf(10) }
+                    var showSnapDialog by remember { mutableStateOf(false) }
 
                     var measureSubMode by remember { mutableStateOf(MeasureSubMode.TWO_POINTS) }
                     var measureStart by remember { mutableStateOf<Pt2D?>(null) }
@@ -5670,6 +5738,11 @@ class MainActivity : ComponentActivity() {
 
                     fun selectPiecePivotAtTap(tapWorld: Pt2D, snapRadiusWorld: Float) {
                         val current = model ?: return
+                        // 旋转模式下点选裁片即自动激活，无需先切到“选裁片”
+                        if (selectedId < 0 && lockedPieceGroupIds.isEmpty()) {
+                            val hit = findContainingPieceAtPoint(tapWorld, current.entities, 3.0f)
+                            if (hit != null) selectPieceAtTap(tapWorld)
+                        }
                         val (snapped, hitSnap) = if (snapEnabled) {
                             snapOntoEndpointsOnly(tapWorld, current.entities, snapRadiusWorld)
                         } else {
@@ -6005,22 +6078,62 @@ class MainActivity : ComponentActivity() {
                         list.indexOfFirst { it.id == id }
 
                     fun nextIndicesOf(src: List<DxfEntity>, working: List<DxfEntity>, pieceId: Int): Int {
+                        // 1) 本工具生成的缝份线
                         val target = src.indexOfFirst {
                             it is DxfEntity.PolylineEntity && it.ownerPieceId == pieceId &&
                                 it.layer.startsWith("PIECE_SEAM_DASH")
                         }
-                        if (target >= 0) return target
+                        if (target >= 0) return working.indexOfFirst { it.id == src[target].id }
+                        // 2) 图层明确标记为缝份的线
                         val alt = src.indexOfFirst {
                             it is DxfEntity.PolylineEntity && it.ownerPieceId == pieceId && isSeamEntity(it)
                         }
-                        if (alt < 0) return -1
-                        return working.indexOfFirst { it.id == src[alt].id }
+                        if (alt >= 0) return working.indexOfFirst { it.id == src[alt].id }
+
+                        // 3) DXF 直接导入的裁片：内部虚线缝份往往没有 SEAM 图层标记，
+                        //    但归属该裁片、闭合、虚线/内部线，且几何上是一圈贴近轮廓的相似多边形。
+                        //    按“面积最接近外轮廓、质心最接近、点大多落在轮廓内”选出最像缝份的一圈。
+                        val outline = src.firstOrNull { it.id == pieceId } as? DxfEntity.PolylineEntity
+                            ?: return -1
+                        val outlinePoly = cleanClosedPolygonVertices(outline.points)
+                        if (outlinePoly.size < 3) return -1
+                        val outlineArea = polygonAreaAbs(outlinePoly)
+                        val outlineCenter = polygonCentroid(outlinePoly)
+                        var bestIdx = -1
+                        var bestScore = Float.POSITIVE_INFINITY
+                        src.forEachIndexed { idx, ent ->
+                            if (ent !is DxfEntity.PolylineEntity || ent.id == pieceId) return@forEachIndexed
+                            if (ent.ownerPieceId != pieceId) return@forEachIndexed
+                            if (!ent.closed || ent.points.size < 3) return@forEachIndexed
+                            if (ent.layer.startsWith("PIECE_SEAM_FOLD")) return@forEachIndexed
+                            val dashedLike = ent.lineStyle == PolylineLineStyle.DASHED || ent.isInternal || isSeamEntity(ent)
+                            if (!dashedLike) return@forEachIndexed
+                            val poly = cleanClosedPolygonVertices(ent.points)
+                            if (poly.size < 3) return@forEachIndexed
+                            val area = polygonAreaAbs(poly)
+                            // 缝份圈面积应与轮廓同量级且不超过轮廓太多
+                            if (area < outlineArea * 0.30f || area > outlineArea * 1.05f) return@forEachIndexed
+                            val center = polygonCentroid(poly)
+                            val centerDist = hypot(center.x - outlineCenter.x, center.y - outlineCenter.y)
+                            val areaDiff = abs(area - outlineArea)
+                            val score = areaDiff + centerDist * max(polyDiagonal(outlinePoly), 1f) * 0.5f
+                            if (score < bestScore) {
+                                bestScore = score
+                                bestIdx = idx
+                            }
+                        }
+                        if (bestIdx >= 0) return working.indexOfFirst { it.id == src[bestIdx].id }
+                        return -1
                     }
 
                     /**
-                     * 缝份交换：把裁片的外轮廓实线与内部缝份虚线的几何互换。
-                     * 交换后原缝线位置变成裁片轮廓，原轮廓变成缝份虚线；
-                     * 边宽记录同时取反（原外扩变内缩），保证后续再改单边宽度仍然连续。
+                     * 缝份交换：互换裁片外轮廓(实线)与内部缝份(虚线)的“角色”，
+                     * 但两条线的几何点保持不变——外观形状绝不被改变。
+                     *   交换前：外圈=实线轮廓(净样)，内圈=虚线缝份(毛样/向内放)
+                     *   交换后：内圈=实线轮廓(成为新的净样、可编辑、缝份基准)，
+                     *           外圈=虚线缝份(成为新的缝份、向外放、随轮廓同步)
+                     * 互换的是 lineStyle / isInternal / layer / ownerPieceId 等角色属性；
+                     * pieceEdgeSeamsMm 的边宽取反以匹配新的“向外放”方向。
                      */
                     fun swapSeamWithOutlineForTargets() {
                         val current = model ?: return
@@ -6037,46 +6150,20 @@ class MainActivity : ComponentActivity() {
                             return
                         }
                         val nextEntities = current.entities.toMutableList()
-                        val rebuilt = HashMap<Int, DxfEntity.PolylineEntity>()
-                        current.entities.filterIsInstance<DxfEntity.PolylineEntity>().forEach { rebuilt[it.id] = it }
                         var swapped = 0
-                        val missing = ArrayList<Int>()
                         for (pid in targets) {
-                            val piece = rebuilt[pid] ?: continue
-                            val outlinePts = cleanClosedPolygonVertices(piece.points)
-                            if (outlinePts.size < 3) continue
+                            val pieceIdx = nextIndicesById(nextEntities, pid)
+                            if (pieceIdx < 0) continue
+                            val piece = nextEntities[pieceIdx] as? DxfEntity.PolylineEntity ?: continue
                             val seamIdx = nextIndicesOf(current.entities, nextEntities, piece.id)
-                            if (seamIdx < 0) {
-                                missing.add(pid)
-                                continue
-                            }
-                            val seamEnt = nextEntities[seamIdx] as DxfEntity.PolylineEntity
-                            val seamPts = cleanClosedPolygonVertices(seamEnt.points)
-                            if (seamPts.size < 3) {
-                                missing.add(pid)
-                                continue
-                            }
-                            val pieceIdx = nextIndicesById(nextEntities, piece.id)
-                            if (pieceIdx < 0) {
-                                missing.add(pid)
-                                continue
-                            }
+                            if (seamIdx < 0 || seamIdx == pieceIdx) continue
+                            val seamEnt = nextEntities[seamIdx] as? DxfEntity.PolylineEntity ?: continue
+
                             val prior = seamSwapUndo[pid]
                             if (prior != null) {
-                                // 之前已交换过：按快照精确还原，实现「点一次对换、再点换回」的来回切换
-                                val (origOutline, origSeam) = prior
-                                nextEntities[pieceIdx] = piece.copy(
-                                    points = origOutline,
-                                    controlPoints = origOutline,
-                                    arcControlFlags = List(origOutline.size) { false },
-                                    closed = true
-                                )
-                                nextEntities[seamIdx] = seamEnt.copy(
-                                    points = origSeam,
-                                    controlPoints = origSeam,
-                                    arcControlFlags = List(origSeam.size) { false },
-                                    closed = true
-                                )
+                                // 换回：用完整实体快照精确还原（几何、线型、图层、归属全部复原）
+                                nextEntities[pieceIdx] = prior.outline
+                                nextEntities[seamIdx] = prior.seam
                                 val restoreEdges = seamSwapEdgeUndo[pid]
                                 if (restoreEdges != null && restoreEdges.isNotEmpty()) {
                                     pieceEdgeSeamsMm = pieceEdgeSeamsMm + (pid to restoreEdges)
@@ -6087,85 +6174,68 @@ class MainActivity : ComponentActivity() {
                                 seamSwapEdgeUndo.remove(pid)
                                 swapped++
                             } else {
-                                // 首次交换：记录原始几何与边宽快照，然后互换实线轮廓与缝份虚线
-                                seamSwapUndo[pid] = Pair(outlinePts, seamPts)
+                                // 首次交换：保存两条线的完整快照，然后只互换角色属性，几何点保持不动
+                                seamSwapUndo[pid] = SeamSwapRoleSnap(outline = piece, seam = seamEnt)
                                 seamSwapEdgeUndo[pid] = pieceEdgeSeamsMm[pid] ?: emptyList()
-                                val newPiece = piece.copy(
-                                    points = seamPts,
-                                    controlPoints = seamPts,
-                                    arcControlFlags = List(seamPts.size) { false },
-                                    closed = true
+
+                                // 新的裁片轮廓 = 原来那条内虚线：扶正为实线、非内部、净样图层。
+                                // 关键：把它的 id 换成原轮廓的 pid（只换 id 标签，几何点原封不动），
+                                // 这样裁片锚点 id 始终不变，边宽记录/选中/快照 key 全部无需迁移，
+                                // 且外观形状（小圈仍小圈、大圈仍大圈）绝不改变。
+                                val cleanOutlineLayer = updateLayerWithStyle(seamEnt.layer, PolylineLineStyle.SOLID)
+                                    .replace("SEAM", "NET", ignoreCase = true)
+                                    .replace("缝份", "净样")
+                                val newPiece = seamEnt.copy(
+                                    id = piece.id,
+                                    isInternal = false,
+                                    lineStyle = PolylineLineStyle.SOLID,
+                                    layer = cleanOutlineLayer,
+                                    ownerPieceId = piece.id
                                 )
-                                val newSeam = seamEnt.copy(
-                                    points = outlinePts,
-                                    controlPoints = outlinePts,
-                                    arcControlFlags = List(outlinePts.size) { false },
-                                    closed = true
+                                // 新的缝份线 = 原来那条外实线：改为虚线、内部线、PIECE_SEAM_DASH 图层，
+                                // id 换成原虚线的 id，归属新轮廓(pid)
+                                val newSeam = piece.copy(
+                                    id = seamEnt.id,
+                                    isInternal = true,
+                                    lineStyle = PolylineLineStyle.DASHED,
+                                    layer = "PIECE_SEAM_DASH",
+                                    ownerPieceId = piece.id
                                 )
                                 nextEntities[pieceIdx] = newPiece
                                 nextEntities[seamIdx] = newSeam
+
+                                // 边宽取反：原“向内放(负)”变为新轮廓的“向外放(正)”，保证后续单边缝份连续
                                 val old = pieceEdgeSeamsMm[pid]
-                                if (old != null) {
+                                if (old != null && old.isNotEmpty()) {
                                     pieceEdgeSeamsMm = pieceEdgeSeamsMm + (pid to old.map { -it })
                                 } else {
-                                    val inferred = inferPerEdgeWidthsMm(seamPts, outlinePts, currentUnit.mmFactor)
+                                    val inferred = inferPerEdgeWidthsMm(
+                                        cleanClosedPolygonVertices(seamEnt.points),
+                                        cleanClosedPolygonVertices(piece.points),
+                                        currentUnit.mmFactor
+                                    )
                                     if (inferred.isNotEmpty()) {
-                                        pieceEdgeSeamsMm = pieceEdgeSeamsMm + (pid to inferred.map { -it })
+                                        pieceEdgeSeamsMm = pieceEdgeSeamsMm + (pid to inferred)
                                     }
                                 }
                                 swapped++
                             }
                         }
-                        // 没有缝份虚线的裁片（DXF 直接导入的片子）：改为线型互换——
-                        // 该片相关的虚线按实线绘制、轮廓实线按虚线绘制，只动线型不动几何
-                        var flippedGroups = 0
-                        if (missing.isNotEmpty()) {
-                            val byId = HashMap<Int, DxfEntity.PolylineEntity>()
-                            current.entities.filterIsInstance<DxfEntity.PolylineEntity>()
-                                .forEach { pe -> byId[pe.id] = pe }
-                            val nextSwapped = seamStyleSwappedIds.toMutableSet()
-                            for (pid in missing) {
-                                val outline = byId[pid] ?: continue
-                                val outlinePoly = cleanClosedPolygonVertices(outline.points)
-                                if (outlinePoly.size < 3) continue
-                                val group = ArrayList<Int>()
-                                group.add(pid)
-                                current.entities.filterIsInstance<DxfEntity.PolylineEntity>().forEach { pe ->
-                                    if (pe.id == pid) return@forEach
-                                    val dashedish = pe.lineStyle == PolylineLineStyle.DASHED || isSeamEntity(pe)
-                                    if (!dashedish) return@forEach
-                                    val owned = pe.ownerPieceId == pid
-                                    val inside = pe.points.firstOrNull()
-                                        ?.let { isPointInsidePolygon(it, outlinePoly) } == true
-                                    if (owned || inside) group.add(pe.id)
-                                }
-                                if (group.all { it in nextSwapped }) {
-                                    nextSwapped.removeAll(group)
-                                } else {
-                                    nextSwapped.addAll(group)
-                                }
-                                flippedGroups++
-                            }
-                            seamStyleSwappedIds = nextSwapped
-                        }
-                        if (swapped == 0 && flippedGroups == 0) {
+                        if (swapped == 0) {
                             statusText = "当前没有可交换的裁片，先用「选裁片」选中再点「缝份交换」"
                             return
                         }
-                        if (swapped > 0) {
-                            val b = computeBounds(nextEntities)
-                            val nextModel = current.copy(
-                                entities = nextEntities.toList(),
-                                minX = b[0], minY = b[1], maxX = b[2], maxY = b[3]
-                            )
-                            commitModelChange(nextModel)
-                            seamPickPieceId = -1
-                            seamPickEdgeIdx = -1
-                        }
-                        val msgParts = ArrayList<String>()
-                        if (swapped > 0) msgParts.add("已互换 $swapped 个裁片的轮廓线与缝份线")
-                        if (flippedGroups > 0) msgParts.add("已互换 $flippedGroups 个裁片的实线与虚线线型")
-                        statusText = msgParts.joinToString("；") + "；再点一次可换回"
+                        val b = computeBounds(nextEntities)
+                        val nextModel = current.copy(
+                            entities = nextEntities.toList(),
+                            minX = b[0], minY = b[1], maxX = b[2], maxY = b[3]
+                        )
+                        commitModelChange(nextModel)
+                        // 轮廓锚点 id 未变，重建选中以刷新分组与旋转中心
+                        rebuildPieceSelectionFromOuterIds(nextModel, selectedOuterPieceIds)
+                        seamPickPieceId = -1
+                        seamPickEdgeIdx = -1
+                        statusText = "已互换 $swapped 个裁片的实线与虚线角色（形状不变）；再点一次可换回"
                     }
 
                     // 缝份跟随实线：实线轮廓被拖动/加减点后，自动按当前轮廓重算缝份，
@@ -6562,6 +6632,10 @@ class MainActivity : ComponentActivity() {
                     fun applyLineStyleToSelectedEntity(style: PolylineLineStyle) {
                         val current = model
                         val target = current?.entities?.firstOrNull { it.id == selectedId }
+                        if (target != null && current != null && isInnerHoleLine(target, current.entities)) {
+                            statusText = "镂空线固定为实线，不可更改线型"
+                            return
+                        }
                         if (target != null && isSeamEntity(target)) {
                             statusText = "缝份线固定为虚线，不可更改线型"
                             return
@@ -6603,9 +6677,13 @@ class MainActivity : ComponentActivity() {
                     }
 
                     fun applyLineColorToSelectedEntity(preset: DrawColorPreset) {
-                        activeColorPreset = preset
                         val current = model ?: return
                         val target = current.entities.firstOrNull { it.id == selectedId } ?: return
+                        if (isInnerHoleLine(target, current.entities)) {
+                            statusText = "镂空线固定为红色，不可更改颜色"
+                            return
+                        }
+                        activeColorPreset = preset
                         val argb = preset.color.toArgb()
                         val updatedEntities = current.entities.map { ent ->
                             if (ent.id == target.id) {
@@ -8166,7 +8244,7 @@ class MainActivity : ComponentActivity() {
                                                 layer = "USER_TEXT",
                                                 position = anchor,
                                                 text = content,
-                                                height = max(12f / currentUnit.mmFactor, 3f),
+                                                height = (10f / currentUnit.mmFactor).coerceAtLeast(0.1f),
                                                 rotationDeg = 0f,
                                                 isInternal = false,
                                                 colorArgb = activeColorPreset.color.toArgb(),
@@ -8322,6 +8400,45 @@ class MainActivity : ComponentActivity() {
                             },
                             confirmButton = {
                                 TextButton(onClick = { showFillAlphaDialog = false }) {
+                                    Text("关闭")
+                                }
+                            }
+                        )
+                    }
+
+                    // 吸附半径选择弹窗（双击底部“吸附”按钮打开），默认 10
+                    if (showSnapDialog) {
+                        val snapOptions = listOf(5, 10, 20)
+                        AppDialog(
+                            onDismissRequest = { showSnapDialog = false },
+                            title = { Text("吸附半径") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("请选择吸附半径（默认 10）：", fontSize = 13.sp)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        snapOptions.forEach { snapVal ->
+                                            val sel = snapRadiusValue == snapVal
+                                            Button(
+                                                onClick = {
+                                                    snapRadiusValue = snapVal
+                                                    snapEnabled = true
+                                                    showSnapDialog = false
+                                                    statusText = "吸附半径已设为 $snapVal"
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = if (sel) Color(0xFF2563EB) else Color(0xFF1F2937),
+                                                    contentColor = if (sel) Color.White else Color(0xFFE5E7EB)
+                                                )
+                                            ) {
+                                                Text("$snapVal", fontSize = 12.sp)
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { showSnapDialog = false }) {
                                     Text("关闭")
                                 }
                             }
@@ -8827,6 +8944,14 @@ class MainActivity : ComponentActivity() {
                             },
                             pointToPointPts = pointToPointPts,
                             onPointToPointPicked = { pickedPt ->
+                                // 点平移模式下点选裁片即自动激活，无需先切到“选裁片”
+                                if (pointToPointPts.isEmpty()) {
+                                    val cur = model
+                                    if (cur != null && selectedId < 0 && lockedPieceGroupIds.isEmpty()) {
+                                        val hit = findContainingPieceAtPoint(pickedPt, cur.entities, 3.0f)
+                                        if (hit != null) selectPieceAtTap(pickedPt)
+                                    }
+                                }
                                 val nextPts = pointToPointPts + pickedPt
                                 pointToPointPts = nextPts
                                 if (nextPts.size == 1) {
@@ -9101,6 +9226,17 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
 
+                            // 线粗细切换：作用于下面所有线型（虚线/实线/波浪线/箭头线）
+                            FloatingToolButton(
+                                label = "粗细:${activeLineThickness.label}",
+                                active = false,
+                                activeColor = Color(0xFFB45309),
+                                onClick = {
+                                    val nextThickness = activeLineThickness.next()
+                                    applyLineThicknessToSelectedOrActive(nextThickness)
+                                }
+                            )
+
                             // 虚线 / 实线 / 波浪线 / 箭头线（移到颜色选择工具下面）
                             PolylineLineStyle.entries.forEach { style ->
                                 FloatingToolButton(
@@ -9301,11 +9437,24 @@ class MainActivity : ComponentActivity() {
                                 )
 
                                 LineToolSubMode.entries.forEach { sub ->
+                                    val isDivideBtn = sub == LineToolSubMode.DIVIDE
                                     FloatingToolButton(
-                                        label = sub.label,
+                                        label = if (isDivideBtn) {
+                                            if (divideSubMode == DivideSubMode.TWO_POINTS) "等分:两点" else "等分:线上"
+                                        } else sub.label,
                                         active = activeLineSubMode == sub,
-                                        activeColor = Color(0xFF0284C7),
+                                        activeColor = if (isDivideBtn && divideSubMode == DivideSubMode.TWO_POINTS) Color(0xFFEA580C) else Color(0xFF0284C7),
                                         onClick = {
+                                            if (isDivideBtn) {
+                                                // 默认点线等分；再次点击本按钮在“线上/两点”间切换
+                                                divideSubMode = if (activeLineSubMode == LineToolSubMode.DIVIDE) {
+                                                    if (divideSubMode == DivideSubMode.ON_LINE) DivideSubMode.TWO_POINTS else DivideSubMode.ON_LINE
+                                                } else {
+                                                    DivideSubMode.ON_LINE
+                                                }
+                                                divideTwoPtStart = null
+                                                pendingDivideTwoPtEnd = null
+                                            }
                                             activeLineSubMode = sub
                                             if (sub == LineToolSubMode.POLYLINE) {
                                                 drawPoints = emptyList()
@@ -9327,7 +9476,11 @@ class MainActivity : ComponentActivity() {
                                                     LineToolSubMode.DIVIDE -> {
                                                         divideTwoPtStart = null
                                                         pendingDivideTwoPtEnd = null
-                                                        statusText = "等分：点选线上等分，或点“两点等分”后点选两点"
+                                                        statusText = if (divideSubMode == DivideSubMode.TWO_POINTS) {
+                                                            "等分(两点)：请依次点选第 1 点与第 2 点；再点“等分:两点”切回线上"
+                                                        } else {
+                                                            "等分(线上)：请点选需要等分的线；再点“等分:线上”切到两点"
+                                                        }
                                                     }
                                                     LineToolSubMode.MOVE_POINTS -> {
                                                         selectedPointIndices = emptySet()
@@ -9348,27 +9501,6 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
 
-                                if (activeLineSubMode == LineToolSubMode.DIVIDE) {
-                                    FloatingToolButton(
-                                        label = "两点等分",
-                                        active = divideSubMode == DivideSubMode.TWO_POINTS,
-                                        activeColor = Color(0xFFEA580C),
-                                        onClick = {
-                                            divideSubMode = if (divideSubMode == DivideSubMode.TWO_POINTS) {
-                                                DivideSubMode.ON_LINE
-                                            } else {
-                                                DivideSubMode.TWO_POINTS
-                                            }
-                                            divideTwoPtStart = null
-                                            pendingDivideTwoPtEnd = null
-                                            statusText = if (divideSubMode == DivideSubMode.TWO_POINTS) {
-                                                "两点等分：请依次点选第 1 点与第 2 点"
-                                            } else {
-                                                "线上等分：请点选需要等分的线"
-                                            }
-                                        }
-                                    )
-                                }
 
                                 FloatingToolButton(
                                     label = "删线",
@@ -9574,8 +9706,9 @@ class MainActivity : ComponentActivity() {
                                 modifier = Modifier.weight(1f),
                                 onClick = {
                                     snapEnabled = !snapEnabled
-                                    statusText = if (snapEnabled) "吸附已开 (半径 $snapRadiusValue)" else "吸附已关"
-                                }
+                                    statusText = if (snapEnabled) "吸附已开 (半径 $snapRadiusValue)，双击改吸附值" else "吸附已关"
+                                },
+                                onDoubleClick = { showSnapDialog = true }
                             )
 
                             BottomActionChip(
@@ -9598,6 +9731,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+            }
             }
         }
     }
