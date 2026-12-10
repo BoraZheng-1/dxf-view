@@ -414,7 +414,7 @@ private fun AppDialog(
             Surface(
                 modifier = modifier
                     .statusBarsPadding()
-                    .padding(horizontal = 16.dp, top = 10.dp),
+                    .padding(start = 16.dp, top = 10.dp, end = 16.dp),
                 shape = RoundedCornerShape(16.dp),
                 color = Color(0xFF111827),
                 border = BorderStroke(1.dp, Color(0xFF334155)),
