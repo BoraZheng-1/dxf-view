@@ -65,6 +65,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -178,7 +181,8 @@ enum class PieceToolSubMode(val label: String) {
     PIECE_RECTANGLE("矩形"),
     PIECE_CIRCLE("圆"),
     PIECE_POLYGON("多边形"),
-    SEAM_ALLOWANCE("缝份")
+    SEAM_ALLOWANCE("缝份"),
+    SEAM_SWAP("缝份交换")
 }
 
 enum class LineToolSubMode(val label: String) {
@@ -492,6 +496,48 @@ private fun AppChip(
             )
         }
     }
+}
+
+/**
+ * 数值输入框：与原 OutlinedTextField 参数一致，额外做到「获得焦点即全选」。
+ * 双击或点击输入框后直接敲数字就能替换旧值，不用先手动删除。
+ */
+@Composable
+private fun AppNumField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: @Composable () -> Unit,
+    singleLine: Boolean = true,
+    modifier: Modifier = Modifier,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default
+) {
+    var fieldValue by remember {
+        mutableStateOf(TextFieldValue(text = value, selection = TextRange(value.length)))
+    }
+    var focused by remember { mutableStateOf(false) }
+    if (!focused && fieldValue.text != value) {
+        fieldValue = TextFieldValue(text = value, selection = TextRange(value.length))
+    }
+    OutlinedTextField(
+        value = fieldValue,
+        onValueChange = { newValue ->
+            fieldValue = newValue
+            onValueChange(newValue.text)
+        },
+        modifier = modifier.onFocusChanged { state ->
+            if (state.isFocused && !focused) {
+                focused = true
+                val t = fieldValue.text
+                fieldValue = fieldValue.copy(selection = TextRange(0, t.length))
+            } else if (!state.isFocused) {
+                focused = false
+            }
+        },
+        singleLine = singleLine,
+        keyboardOptions = keyboardOptions,
+        label = label,
+        textStyle = MaterialTheme.typography.bodyMedium.copy(color = Color(0xFFE5E7EB))
+    )
 }
 
 private fun isSeamEntity(ent: DxfEntity): Boolean =
@@ -1053,24 +1099,25 @@ private fun offsetClosedPolygonSigned(
     return result
 }
 
-/** 内缩安全上限：取最短边的一半与近似内切半径的 0.4 倍，避免自交翻转 */
+/**
+ * 内缩安全上限。
+ * 旧版取「最短边的一半」与「面积/周长 ×0.8」的最小值，而 DXF 曲线裁片采样极密，
+ * 最短边常只有 0.1cm 量级，于是 0.5cm 的内缩被误夹成 0.05cm（提示与实际不符的根因）。
+ * 同时面积/周长只是真实内切半径的一半，再乘 0.8 等于只允许 40%。
+ * 现改用真实内切半径 r = 2A/P，只在真的要塌成线时（0.95r）限幅，正常输入原样生效。
+ */
 private fun inwardOffsetLimitUnit(poly: List<Pt2D>): Float {
     val clean = cleanClosedPolygonVertices(poly)
     val n = clean.size
     if (n < 3) return 0f
-    var minEdge = Float.MAX_VALUE
-    for (i in 0 until n) {
-        val d = hypot(clean[(i + 1) % n].x - clean[i].x, clean[(i + 1) % n].y - clean[i].y)
-        if (d < minEdge) minEdge = d
-    }
-    if (minEdge == Float.MAX_VALUE) minEdge = 0f
     val area = polygonAreaAbs(clean)
     var per = 0f
     for (i in 0 until n) {
         per += hypot(clean[(i + 1) % n].x - clean[i].x, clean[(i + 1) % n].y - clean[i].y)
     }
-    val inRadius = if (per > 1e-6f) area / per else 0f
-    return min(minEdge * 0.5f, inRadius * 0.8f)
+    if (per <= 1e-6f || area <= 1e-9f) return 0f
+    val inRadius = 2f * area / per
+    return inRadius * 0.95f
 }
 
 private fun findContainingPieceAtPoint(
@@ -5271,6 +5318,10 @@ class MainActivity : ComponentActivity() {
                     var showPieceFlipDialog by remember { mutableStateOf(false) }
 
                     var seamAllowanceMm by remember { mutableFloatStateOf(10f) }
+                    // 单边缝份选点记忆：记录最近一次命中的裁片与边序号，
+                    // 弹窗确定时优先按单边应用（旧版确定后无条件走四周，导致单边用不了）
+                    var seamPickPieceId by remember { mutableStateOf(-1) }
+                    var seamPickEdgeIdx by remember { mutableStateOf(-1) }
                     var pieceEdgeSeamsMm by remember { mutableStateOf<Map<Int, List<Float>>>(emptyMap()) }
                     var showSeamWidthDialog by remember { mutableStateOf(false) }
                     var seamWidthInput by remember { mutableStateOf("10") }
@@ -5622,13 +5673,27 @@ class MainActivity : ComponentActivity() {
                         val cleanPoly = cleanClosedPolygonVertices(piece.points)
                         if (cleanPoly.size < 3) return
                         val uniformList = List(cleanPoly.size) { seamWidthMmVal }
-                        val dVal = seamWidthMmVal / currentUnit.mmFactor
+                        // 提示用真正生效的数值：只有内缩超过裁片内切半径才会被夹，
+                        // 正常输入显示的就是输入值，不再出现"提示与实际不一致"
+                        val limitMm = inwardOffsetLimitUnit(cleanPoly) * currentUnit.mmFactor
+                        val effMm = if (seamWidthMmVal < 0f) max(seamWidthMmVal, -limitMm) else seamWidthMmVal
+                        val clipped = seamWidthMmVal < 0f && effMm > seamWidthMmVal + 1e-4f
+                        val dVal = effMm / currentUnit.mmFactor
                         val msg = if (abs(seamWidthMmVal) <= 1e-4f) {
                             "缝份宽度 0，已移除该裁片缝份线"
+                        } else if (seamWidthMmVal < 0f && clipped) {
+                            String.format(
+                                Locale.US,
+                                "输入 %.2f %s 超出该裁片可内缩量，实际向内缩 %.2f %s",
+                                abs(seamWidthMmVal / currentUnit.mmFactor),
+                                currentUnit.label,
+                                abs(dVal),
+                                currentUnit.label
+                            )
                         } else if (seamWidthMmVal < 0f) {
                             String.format(
                                 Locale.US,
-                                "已四周向内缩 %.2f %s（轮廓内移，已按裁片尺寸限幅）",
+                                "已四周向内缩 %.2f %s（轮廓内移）",
                                 abs(dVal),
                                 currentUnit.label
                             )
@@ -5725,41 +5790,148 @@ class MainActivity : ComponentActivity() {
 
                         var hitPiece: DxfEntity.PolylineEntity? = null
                         var hitEdgeIdx = -1
-                        var bestRatio = Float.MAX_VALUE
+                        var bestDist = Float.MAX_VALUE
 
-                        // 每条边按"所属裁片自身尺寸"判贴边：缝份线本身不参与（isOuterSolidEntity 已排除）
+                        // 贴边判定只看「到该边的绝对距离」，且容差按所属裁片自身对角线取值。
+                        // 缝份线不参与（isOuterSolidEntity 已排除），避免点到上一轮缝份线被判成裁片。
+                        // 取绝对距离最小者，而不是比例最小者，确保命中的就是手指压住的那条边。
                         for (poly in solidPolys) {
                             val cleanPoly = cleanClosedPolygonVertices(poly.points)
                             val m = cleanPoly.size
                             if (m < 3) continue
                             val ownDiag = max(polyDiagonal(cleanPoly), 1e-4f)
-                            val tol = (hitToleranceWorld * 2.2f)
-                                .coerceAtMost(ownDiag * 0.06f)
-                                .coerceAtLeast(ownDiag * 0.008f)
+                            val tol = (hitToleranceWorld * 1.8f)
+                                .coerceAtMost(ownDiag * 0.035f)
+                                .coerceAtLeast(ownDiag * 0.004f)
                             for (i in 0 until m) {
                                 val d = distToSegment(tapWorld, cleanPoly[i], cleanPoly[(i + 1) % m])
-                                if (d <= tol && d / ownDiag < bestRatio) {
-                                    bestRatio = d / ownDiag
+                                if (d <= tol && d < bestDist) {
+                                    bestDist = d
                                     hitPiece = poly
                                     hitEdgeIdx = i
                                 }
                             }
                         }
 
-                        val centerPiece = findContainingPieceAtPoint(tapWorld, current.entities, hitToleranceWorld)
-
-                        // 贴边即单边：不再用"到中心距离"反推（细长裁片内部到边总小于到中心，
-                        // 原判定会让所有点击都落到四周分支，这就是单边一直失效的根因）
                         if (hitPiece != null && hitEdgeIdx >= 0) {
+                            // 记住这条边：随后双击改宽度也能只作用于它
+                            seamPickPieceId = hitPiece.id
+                            seamPickEdgeIdx = hitEdgeIdx
                             applySingleEdgeSeamToPiece(hitPiece, hitEdgeIdx, seamAllowanceMm)
                             return
                         }
 
+                        val centerPiece = findContainingPieceAtPoint(tapWorld, current.entities, hitToleranceWorld)
                         if (centerPiece != null) {
+                            seamPickPieceId = -1
+                            seamPickEdgeIdx = -1
                             applySeamAllowanceToPiece(centerPiece, seamAllowanceMm)
                         } else {
+                            seamPickPieceId = -1
+                            seamPickEdgeIdx = -1
                             statusText = "点裁片边加单边缝份，点裁片内部加四周缝份，双击改缝宽（负数向内缩）"
                         }
+                    }
+
+                    /**
+                     * 缝份交换：把裁片的外轮廓实线与内部缝份虚线的几何互换。
+                     * 交换后原缝线位置变成裁片轮廓，原轮廓变成缝份虚线；
+                     * 边宽记录同时取反（原外扩变内缩），保证后续再改单边宽度仍然连续。
+                     */
+                    fun swapSeamWithOutlineForTargets() {
+                        val current = model ?: return
+                        val outerIds = current.entities.filterIsInstance<DxfEntity.PolylineEntity>()
+                            .filter { it.points.size >= 3 && isOuterSolidEntity(it) }
+                            .map { it.id }
+                        val targets = if (selectedOuterPieceIds.isNotEmpty()) {
+                            selectedOuterPieceIds.filter { it in outerIds }
+                        } else {
+                            outerIds.toSet()
+                        }
+                        if (targets.isEmpty()) {
+                            statusText = "当前没有裁片可交换"
+                            return
+                        }
+                        val nextEntities = current.entities.toMutableList()
+                        val rebuilt = HashMap<Int, DxfEntity.PolylineEntity>()
+                        current.entities.filterIsInstance<DxfEntity.PolylineEntity>().forEach { rebuilt[it.id] = it }
+                        var swapped = 0
+                        val missing = ArrayList<Int>()
+                        for (pid in targets) {
+                            val piece = rebuilt[pid] ?: continue
+                            val outlinePts = cleanClosedPolygonVertices(piece.points)
+                            if (outlinePts.size < 3) continue
+                            val seamIdx = nextIndicesOf(current.entities, nextEntities, piece.id)
+                            if (seamIdx < 0) {
+                                missing.add(pid)
+                                continue
+                            }
+                            val seamEnt = nextEntities[seamIdx] as DxfEntity.PolylineEntity
+                            val seamPts = cleanClosedPolygonVertices(seamEnt.points)
+                            if (seamPts.size < 3) {
+                                missing.add(pid)
+                                continue
+                            }
+                            val newPiece = piece.copy(
+                                points = seamPts,
+                                controlPoints = seamPts,
+                                arcControlFlags = List(seamPts.size) { false },
+                                closed = true
+                            )
+                            val newSeam = seamEnt.copy(
+                                points = outlinePts,
+                                controlPoints = outlinePts,
+                                arcControlFlags = List(outlinePts.size) { false },
+                                closed = true
+                            )
+                            val pieceIdx = nextIndicesById(nextEntities, piece.id)
+                            if (pieceIdx < 0) {
+                                missing.add(pid)
+                                continue
+                            }
+                            nextEntities[pieceIdx] = newPiece
+                            nextEntities[seamIdx] = newSeam
+                            val old = pieceEdgeSeamsMm[pid]
+                            if (old != null) {
+                                pieceEdgeSeamsMm = pieceEdgeSeamsMm + (pid to old.map { -it })
+                            } else {
+                                val inferred = inferPerEdgeWidthsMm(seamPts, outlinePts, currentUnit.mmFactor)
+                                if (inferred.isNotEmpty()) {
+                                    pieceEdgeSeamsMm = pieceEdgeSeamsMm + (pid to inferred.map { -it })
+                                }
+                            }
+                            swapped++
+                        }
+                        if (swapped == 0) {
+                            statusText = "这些裁片还没有缝份线，先加缝份再交换"
+                            return
+                        }
+                        val b = computeBounds(nextEntities)
+                        val nextModel = current.copy(
+                            entities = nextEntities.toList(),
+                            minX = b[0], minY = b[1], maxX = b[2], maxY = b[3]
+                        )
+                        commitModelChange(nextModel)
+                        seamPickPieceId = -1
+                        seamPickEdgeIdx = -1
+                        val tail = if (missing.isEmpty()) "" else "，${missing.size} 个无缝份已跳过"
+                        statusText = "已交换 $swapped 个裁片的实线与虚线$tail"
+                    }
+
+                    fun nextIndicesById(list: List<DxfEntity>, id: Int): Int =
+                        list.indexOfFirst { it.id == id }
+
+                    fun nextIndicesOf(src: List<DxfEntity>, working: List<DxfEntity>, pieceId: Int): Int {
+                        val target = src.indexOfFirst {
+                            it is DxfEntity.PolylineEntity && it.ownerPieceId == pieceId &&
+                                it.layer.startsWith("PIECE_SEAM_DASH")
+                        }
+                        if (target >= 0) return target
+                        val alt = src.indexOfFirst {
+                            it is DxfEntity.PolylineEntity && it.ownerPieceId == pieceId && isSeamEntity(it)
+                        }
+                        if (alt < 0) return -1
+                        return working.indexOfFirst { it.id == src[alt].id }
                     }
 
                     fun selectedTextEntity(): DxfEntity.TextEntity? {
@@ -6985,7 +7157,7 @@ class MainActivity : ComponentActivity() {
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text("输入控制点数量（2~64，保持线形不变）：", fontSize = 13.sp)
-                                    OutlinedTextField(
+                                    AppNumField(
                                         value = controlCountInput,
                                         onValueChange = { controlCountInput = it },
                                         singleLine = true,
@@ -7037,7 +7209,7 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     }
-                                    OutlinedTextField(
+                                    AppNumField(
                                         value = pieceMoveDistInput,
                                         onValueChange = { pieceMoveDistInput = it },
                                         singleLine = true,
@@ -7046,7 +7218,7 @@ class MainActivity : ComponentActivity() {
                                     )
                                     Text("方式二：按 X / Y 增量平移（可留空）", fontSize = 12.sp, color = Color(0xFF94A3B8))
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        OutlinedTextField(
+                                        AppNumField(
                                             value = pieceMoveXInput,
                                             onValueChange = { pieceMoveXInput = it },
                                             singleLine = true,
@@ -7054,7 +7226,7 @@ class MainActivity : ComponentActivity() {
                                             label = { Text("ΔX") },
                                             modifier = Modifier.weight(1f)
                                         )
-                                        OutlinedTextField(
+                                        AppNumField(
                                             value = pieceMoveYInput,
                                             onValueChange = { pieceMoveYInput = it },
                                             singleLine = true,
@@ -7180,6 +7352,14 @@ class MainActivity : ComponentActivity() {
                                         fontSize = 12.sp,
                                         color = Color(0xFF94A3B8)
                                     )
+                                    Text(
+                                        if (seamPickEdgeIdx >= 0)
+                                            "单边模式：已选中第 ${seamPickEdgeIdx + 1} 条边，确定后只改这条边"
+                                        else
+                                            "四周模式：先在裁片边上点一下可选定单边，点内部则四周",
+                                        fontSize = 12.sp,
+                                        color = if (seamPickEdgeIdx >= 0) Color(0xFF38BDF8) else Color(0xFF64748B)
+                                    )
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         AppChip(
                                             label = "外扩",
@@ -7197,7 +7377,7 @@ class MainActivity : ComponentActivity() {
                                             }
                                         )
                                     }
-                                    OutlinedTextField(
+                                    AppNumField(
                                         value = seamWidthInput,
                                         onValueChange = { seamWidthInput = it },
                                         singleLine = true,
@@ -7216,10 +7396,17 @@ class MainActivity : ComponentActivity() {
                                             val widthMm = v * currentUnit.mmFactor
                                             seamAllowanceMm = widthMm
                                             val curModel = model
+                                            // 优先用点选边时记下的裁片，其次用当前选中实体
+                                            val pickedPiece = curModel?.entities?.firstOrNull {
+                                                it.id == seamPickPieceId &&
+                                                    it is DxfEntity.PolylineEntity && isOuterSolidEntity(it)
+                                            } as? DxfEntity.PolylineEntity
                                             val targetPiece = curModel?.entities?.firstOrNull {
                                                 it.id == selectedId && it is DxfEntity.PolylineEntity && isOuterSolidEntity(it)
                                             } as? DxfEntity.PolylineEntity
-                                            if (targetPiece != null) {
+                                            if (pickedPiece != null && seamPickEdgeIdx >= 0) {
+                                                applySingleEdgeSeamToPiece(pickedPiece, seamPickEdgeIdx, widthMm)
+                                            } else if (targetPiece != null) {
                                                 applySeamAllowanceToPiece(targetPiece, widthMm)
                                             } else {
                                                 val mode = if (widthMm < 0f) "向内缩" else "向外加"
@@ -7269,7 +7456,7 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     }
-                                    OutlinedTextField(
+                                    AppNumField(
                                         value = pointMoveDistInput,
                                         onValueChange = { pointMoveDistInput = it },
                                         singleLine = true,
@@ -7278,7 +7465,7 @@ class MainActivity : ComponentActivity() {
                                     )
                                     Text("方式二：按 X / Y 增量移动选中点（可留空）", fontSize = 12.sp, color = Color(0xFF94A3B8))
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        OutlinedTextField(
+                                        AppNumField(
                                             value = pointMoveXInput,
                                             onValueChange = { pointMoveXInput = it },
                                             singleLine = true,
@@ -7286,7 +7473,7 @@ class MainActivity : ComponentActivity() {
                                             label = { Text("ΔX") },
                                             modifier = Modifier.weight(1f)
                                         )
-                                        OutlinedTextField(
+                                        AppNumField(
                                             value = pointMoveYInput,
                                             onValueChange = { pointMoveYInput = it },
                                             singleLine = true,
@@ -7353,14 +7540,14 @@ class MainActivity : ComponentActivity() {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     when {
                                         isRectDialog -> {
-                                            OutlinedTextField(
+                                            AppNumField(
                                                 value = shapeWidthInput,
                                                 onValueChange = { shapeWidthInput = it },
                                                 singleLine = true,
                                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                                 label = { Text("长 / 宽 1 (${currentUnit.label})") }
                                             )
-                                            OutlinedTextField(
+                                            AppNumField(
                                                 value = shapeHeightInput,
                                                 onValueChange = { shapeHeightInput = it },
                                                 singleLine = true,
@@ -7369,7 +7556,7 @@ class MainActivity : ComponentActivity() {
                                             )
                                         }
                                         isCircDialog -> {
-                                            OutlinedTextField(
+                                            AppNumField(
                                                 value = shapeRadiusInput,
                                                 onValueChange = { shapeRadiusInput = it },
                                                 singleLine = true,
@@ -7378,21 +7565,21 @@ class MainActivity : ComponentActivity() {
                                             )
                                         }
                                         else -> {
-                                            OutlinedTextField(
+                                            AppNumField(
                                                 value = shapeSidesInput,
                                                 onValueChange = { shapeSidesInput = it },
                                                 singleLine = true,
                                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                                 label = { Text("边数（3~64）") }
                                             )
-                                            OutlinedTextField(
+                                            AppNumField(
                                                 value = shapeRadiusInput,
                                                 onValueChange = { shapeRadiusInput = it },
                                                 singleLine = true,
                                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                                 label = { Text("半径 (${currentUnit.label})") }
                                             )
-                                            OutlinedTextField(
+                                            AppNumField(
                                                 value = shapePerimeterInput,
                                                 onValueChange = { shapePerimeterInput = it },
                                                 singleLine = true,
@@ -7495,7 +7682,7 @@ class MainActivity : ComponentActivity() {
                                         fontSize = 12.sp,
                                         color = Color(0xFF94A3B8)
                                     )
-                                    OutlinedTextField(
+                                    AppNumField(
                                         value = drawLengthInput,
                                         onValueChange = { drawLengthInput = it },
                                         singleLine = true,
@@ -7503,7 +7690,7 @@ class MainActivity : ComponentActivity() {
                                         label = { Text("线长 (${currentUnit.label}，可正负)") }
                                     )
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        OutlinedTextField(
+                                        AppNumField(
                                             value = drawDxInput,
                                             onValueChange = { drawDxInput = it },
                                             singleLine = true,
@@ -7511,7 +7698,7 @@ class MainActivity : ComponentActivity() {
                                             label = { Text("X 增量") },
                                             modifier = Modifier.weight(1f)
                                         )
-                                        OutlinedTextField(
+                                        AppNumField(
                                             value = drawDyInput,
                                             onValueChange = { drawDyInput = it },
                                             singleLine = true,
@@ -7600,7 +7787,7 @@ class MainActivity : ComponentActivity() {
                                         fontSize = 12.sp,
                                         color = Color(0xFF94A3B8)
                                     )
-                                    OutlinedTextField(
+                                    AppNumField(
                                         value = addPointDistInput,
                                         onValueChange = { addPointDistInput = it },
                                         singleLine = true,
@@ -7643,7 +7830,7 @@ class MainActivity : ComponentActivity() {
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text("请输入等分数（≥ 2）：", fontSize = 13.sp)
-                                    OutlinedTextField(
+                                    AppNumField(
                                         value = divideCountInput,
                                         onValueChange = { divideCountInput = it },
                                         singleLine = true,
@@ -7779,7 +7966,7 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        OutlinedTextField(
+                                        AppNumField(
                                             value = propTextHeightInput,
                                             onValueChange = { propTextHeightInput = it },
                                             singleLine = true,
@@ -7787,7 +7974,7 @@ class MainActivity : ComponentActivity() {
                                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                             label = { Text("字高(${currentUnit.label})") }
                                         )
-                                        OutlinedTextField(
+                                        AppNumField(
                                             value = propTextRotInput,
                                             onValueChange = { propTextRotInput = it },
                                             singleLine = true,
@@ -8788,6 +8975,14 @@ class MainActivity : ComponentActivity() {
                                                         wDisplay,
                                                         currentUnit.label
                                                     )
+                                                }
+                                                PieceToolSubMode.SEAM_SWAP -> {
+                                                    // 动作型按钮：立即交换实线与缝份虚线，不进入持续模式
+                                                    alignPickMode = false
+                                                    alignPts = emptyList()
+                                                    pointToPointPts = emptyList()
+                                                    activePieceSubMode = PieceToolSubMode.SEAM_ALLOWANCE
+                                                    swapSeamWithOutlineForTargets()
                                                 }
                                             }
                                         }
