@@ -361,9 +361,9 @@ private fun parseLineStyleFromLayer(layer: String, isInternal: Boolean): Polylin
     val upper = layer.uppercase(Locale.ROOT)
     return when {
         upper.contains("ARROW") || upper.contains("DOTDASH") || layer.contains("箭头") || layer.contains("点划线") -> PolylineLineStyle.ARROW
-        upper.contains("WAVE") || layer.contains("波浪") -> PolylineLineStyle.WAVE
-        upper.contains("SOLID") || layer.contains("实线") -> PolylineLineStyle.SOLID
-        upper.contains("DASH") || layer.contains("虚线") || isInternal -> PolylineLineStyle.DASHED
+        upper.contains("WAVE") || upper.contains("波浪") -> PolylineLineStyle.WAVE
+        upper.contains("SOLID") || upper.contains("实线") -> PolylineLineStyle.SOLID
+        upper.contains("DASH") || upper.contains("虚线") || isInternal -> PolylineLineStyle.DASHED
         else -> PolylineLineStyle.SOLID
     }
 }
@@ -5838,400 +5838,445 @@ class MainActivity : ComponentActivity() {
                         val targetPoly = current.entities.firstOrNull {
                             it.id == selectedId && it is DxfEntity.PolylineEntity
                         } as? DxfEntity.PolylineEntity ?: return
-                        val updatedPoly = simplifyControlPointsPreservingShape(targetPoly, targetCount)
+                        val clamped = targetCount.coerceIn(2, 64)
+                        val simplified = simplifyControlPointsPreservingShape(targetPoly, clamped)
+                        val updatedEntities = current.entities.map { if (it.id == targetPoly.id) simplified else it }
+                        commitModelChange(current.copy(entities = updatedEntities))
                         selectedControlIdx = 0
                         selectedPointIndices = emptySet()
-                        val updatedEntities = current.entities.map { if (it.id == targetPoly.id) updatedPoly else it }
-                        commitModelChange(current.copy(entities = updatedEntities))
-                        statusText = "已保留原有曲线并均匀设为 ${updatedPoly.controlPoints.size} 个控制点"
+                        statusText = "已设控制点数量为 ${simplified.controlPoints.size} 个"
                     }
 
-                    fun moveSelectedControlPointsByDelta(dx: Float, dy: Float) {
+                    fun moveSelectedPointsByDelta(dx: Float, dy: Float) {
                         val current = model ?: return
-                        if (abs(dx) <= 1e-6f && abs(dy) <= 1e-6f) return
                         val targetPoly = current.entities.firstOrNull {
                             it.id == selectedId && it is DxfEntity.PolylineEntity
                         } as? DxfEntity.PolylineEntity ?: return
-                        val baseCtrl = (if (targetPoly.controlPoints.isNotEmpty()) targetPoly.controlPoints else targetPoly.points).toMutableList()
-                        val baseFlags = List(baseCtrl.size) { i -> targetPoly.arcControlFlags.getOrElse(i) { false } }
-                        val targetIndices = when {
+                        val baseCtrl = if (targetPoly.controlPoints.isNotEmpty()) {
+                            targetPoly.controlPoints.toMutableList()
+                        } else {
+                            targetPoly.points.toMutableList()
+                        }
+                        if (baseCtrl.isEmpty()) return
+
+                        val indicesToMove: Set<Int> = when {
                             selectedPointIndices.isNotEmpty() -> selectedPointIndices
-                            selectedControlIdx != null && selectedControlIdx!! in baseCtrl.indices -> setOf(selectedControlIdx!!)
-                            else -> emptySet()
+                            selectedControlIdx != null && selectedControlIdx in baseCtrl.indices -> setOf(selectedControlIdx!!)
+                            else -> setOf(0)
                         }
-                        if (targetIndices.isEmpty()) {
-                            statusText = "请先点选要移动的控制点"
-                            return
+
+                        val baseFlags = MutableList(baseCtrl.size) { i ->
+                            targetPoly.arcControlFlags.getOrElse(i) { false }
                         }
-                        targetIndices.forEach { idx ->
+                        indicesToMove.forEach { idx ->
                             if (idx in baseCtrl.indices) {
-                                baseCtrl[idx] = Pt2D(baseCtrl[idx].x + dx, baseCtrl[idx].y + dy)
+                                val oldP = baseCtrl[idx]
+                                baseCtrl[idx] = Pt2D(oldP.x + dx, oldP.y + dy)
                             }
                         }
+
                         val rebuilt = rebuildEditedPolyline(targetPoly, baseCtrl, baseFlags)
                         val updatedEntities = current.entities.map { if (it.id == targetPoly.id) rebuilt else it }
                         commitModelChange(current.copy(entities = updatedEntities))
-                        statusText = String.format(Locale.US, "已移动 %d 个控制点 (%.2f, %.2f) %s", targetIndices.size, dx, dy, currentUnit.label)
+                        statusText = String.format(
+                            Locale.US,
+                            "已移动 %d 个点 (ΔX=%.2f, ΔY=%.2f %s)",
+                            indicesToMove.size,
+                            dx,
+                            dy,
+                            currentUnit.label
+                        )
                     }
 
-                    fun moveSelectedLineEntityByDelta(dx: Float, dy: Float, recordUndo: Boolean = false) {
+                    fun moveSelectedEntityByDelta(dx: Float, dy: Float) {
                         val current = model ?: return
-                        if (selectedId < 0 || (abs(dx) <= 1e-6f && abs(dy) <= 1e-6f)) return
+                        if (selectedId < 0) return
                         val updatedEntities = current.entities.map { ent ->
                             if (ent.id == selectedId) {
-                                when (ent) {
-                                    is DxfEntity.LineEntity -> ent.copy(
-                                        start = Pt2D(ent.start.x + dx, ent.start.y + dy),
-                                        end = Pt2D(ent.end.x + dx, ent.end.y + dy)
-                                    )
-                                    is DxfEntity.PolylineEntity -> ent.copy(
-                                        points = ent.points.map { Pt2D(it.x + dx, it.y + dy) },
-                                        controlPoints = ent.controlPoints.map { Pt2D(it.x + dx, it.y + dy) },
-                                        centerPoint = ent.centerPoint?.let { Pt2D(it.x + dx, it.y + dy) }
-                                    )
-                                    is DxfEntity.CircleEntity -> ent.copy(
-                                        center = Pt2D(ent.center.x + dx, ent.center.y + dy)
-                                    )
-                                    is DxfEntity.ArcEntity -> ent.copy(
-                                        center = Pt2D(ent.center.x + dx, ent.center.y + dy)
-                                    )
-                                    is DxfEntity.TextEntity -> ent.copy(
-                                        position = Pt2D(ent.position.x + dx, ent.position.y + dy)
-                                    )
-                                }
+                                transformEntity(
+                                    ent = ent,
+                                    dx = dx,
+                                    dy = dy,
+                                    pivot = Pt2D(0f, 0f),
+                                    angleDeg = 0f
+                                )
                             } else {
                                 ent
                             }
                         }
-                        val nextModel = current.copy(entities = updatedEntities)
-                        if (recordUndo) {
-                            commitModelChange(nextModel)
-                        } else {
-                            model = nextModel
-                        }
-                    }
-
-                    fun applyPieceTransform(dx: Float, dy: Float, angleDeg: Float, recordUndo: Boolean = true) {
-                        val current = model ?: return
-                        val targetGroup = if (lockedPieceGroupIds.isNotEmpty()) {
-                            lockedPieceGroupIds
-                        } else if (selectedId >= 0) {
-                            setOf(selectedId)
-                        } else {
-                            emptySet()
-                        }
-                        if (targetGroup.isEmpty()) return
-
-                        val withShadow = ensureShadowSnapshotForGroup(current, targetGroup)
-                        val pivot = transformPivot ?: computeGroupAnchor(withShadow.entities, targetGroup)
-                        val updatedEntities = withShadow.entities.map { ent ->
-                            if (ent.id in targetGroup) {
-                                transformEntity(ent, dx, dy, pivot, angleDeg)
-                            } else {
-                                ent
-                            }
-                        }
-                        val nextModel = withShadow.copy(entities = updatedEntities)
-                        if (recordUndo) {
-                            commitModelChange(nextModel)
-                        } else {
-                            model = nextModel
-                        }
-                        if (abs(dx) > 1e-5f || abs(dy) > 1e-5f) {
-                            transformPivot = Pt2D(pivot.x + dx, pivot.y + dy)
-                        }
-                    }
-
-                    fun applyPieceFlip(flipHorizontalX: Boolean) {
-                        val current = model ?: return
-                        val targetGroup = if (lockedPieceGroupIds.isNotEmpty()) {
-                            lockedPieceGroupIds
-                        } else if (selectedId >= 0) {
-                            setOf(selectedId)
-                        } else {
-                            emptySet()
-                        }
-                        if (targetGroup.isEmpty()) return
-
-                        val withShadow = ensureShadowSnapshotForGroup(current, targetGroup)
-                        val pivot = transformPivot ?: computeGroupAnchor(withShadow.entities, targetGroup)
-                        val updatedEntities = withShadow.entities.map { ent ->
-                            if (ent.id in targetGroup) {
-                                flipEntity(ent, pivot, flipHorizontalX)
-                            } else {
-                                ent
-                            }
-                        }
-                        commitModelChange(withShadow.copy(entities = updatedEntities))
-                        statusText = if (flipHorizontalX) "已水平翻转选定裁片" else "已垂直翻转选定裁片"
-                    }
-
-                    fun applyPointToPointTranslation(pStart: Pt2D, pEnd: Pt2D) {
-                        val dx = pEnd.x - pStart.x
-                        val dy = pEnd.y - pStart.y
-                        applyPieceTransform(dx = dx, dy = dy, angleDeg = 0f, recordUndo = true)
-                        pointToPointPts = emptyList()
-                        statusText = String.format(Locale.US, "已点到点平移 (%.2f, %.2f) %s", dx, dy, currentUnit.label)
-                    }
-
-                    fun applyTwoPointAlignment(pts: List<Pt2D>) {
-                        if (pts.size < 4) return
-                        val a1 = pts[0]
-                        val a2 = pts[1]
-                        val b1 = pts[2]
-                        val b2 = pts[3]
-                        val srcAngle = atan2((a2.y - a1.y).toDouble(), (a2.x - a1.x).toDouble())
-                        val dstAngle = atan2((b2.y - b1.y).toDouble(), (b2.x - b1.x).toDouble())
-                        val deltaDeg = Math.toDegrees(dstAngle - srcAngle).toFloat()
-
-                        val current = model ?: return
-                        val targetGroup = if (lockedPieceGroupIds.isNotEmpty()) {
-                            lockedPieceGroupIds
-                        } else if (selectedId >= 0) {
-                            setOf(selectedId)
-                        } else {
-                            emptySet()
-                        }
-                        if (targetGroup.isEmpty()) return
-
-                        val withShadow = ensureShadowSnapshotForGroup(current, targetGroup)
-                        val updatedEntities = withShadow.entities.map { ent ->
-                            if (ent.id in targetGroup) {
-                                val rotOnly = transformEntity(ent, 0f, 0f, a1, deltaDeg)
-                                transformEntity(rotOnly, b1.x - a1.x, b1.y - a1.y, b1, 0f)
-                            } else {
-                                ent
-                            }
-                        }
-                        commitModelChange(withShadow.copy(entities = updatedEntities))
-                        transformPivot = b1
-                        alignPickMode = false
-                        alignPts = emptyList()
-                        statusText = String.format(Locale.US, "已完成两点对齐 (旋转 %.1f°)", deltaDeg)
-                    }
-
-                    fun addTextAnnotationAt(anchor: Pt2D, content: String) {
-                        val cleaned = content.trim()
-                        if (cleaned.isEmpty()) return
-                        val current = model ?: DxfModel(emptyList(), 0f, 0f, 100f, 100f)
-                        val defaultZipEntry = zipSession?.entries?.firstOrNull { it.parsedAsText }?.name
-                        val containingPiece = findContainingPieceAtPoint(anchor, current.entities, 3.0f)
-                        val newTextEnt = DxfEntity.TextEntity(
-                            id = nextEntityId++,
-                            layer = "CUSTOM_TEXT",
-                            position = anchor,
-                            text = cleaned,
-                            height = 12f,
-                            rotationDeg = 0f,
-                            isInternal = false,
-                            colorArgb = activeColorPreset.color.toArgb(),
-                            dxfColorIndex = activeColorPreset.dxfColorIndex,
-                            sourceZipEntry = defaultZipEntry,
-                            ownerPieceId = containingPiece?.id
+                        commitModelChange(current.copy(entities = updatedEntities))
+                        statusText = String.format(
+                            Locale.US,
+                            "已移线 (ΔX=%.2f, ΔY=%.2f %s)",
+                            dx,
+                            dy,
+                            currentUnit.label
                         )
-                        val updatedEntities = current.entities + newTextEnt
+                    }
+
+                    fun moveGroupByDelta(dx: Float, dy: Float, recordUndo: Boolean = true) {
+                        val current = model ?: return
+                        val groupIds = if (lockedPieceGroupIds.isNotEmpty()) {
+                            lockedPieceGroupIds
+                        } else if (selectedId >= 0) {
+                            setOf(selectedId)
+                        } else {
+                            emptySet()
+                        }
+                        if (groupIds.isEmpty()) return
+
+                        val shadowed = ensureShadowSnapshotForGroup(current, groupIds)
+                        val updatedEntities = shadowed.entities.map { ent ->
+                            if (ent.id in groupIds) {
+                                transformEntity(
+                                    ent = ent,
+                                    dx = dx,
+                                    dy = dy,
+                                    pivot = Pt2D(0f, 0f),
+                                    angleDeg = 0f
+                                )
+                            } else {
+                                ent
+                            }
+                        }
                         val b = computeBounds(updatedEntities)
-                        val nextModel = current.copy(
+                        val nextModel = shadowed.copy(
                             entities = updatedEntities,
                             minX = b[0],
                             minY = b[1],
                             maxX = b[2],
                             maxY = b[3]
                         )
-                        if (model != null) {
+                        if (recordUndo) {
                             commitModelChange(nextModel)
                         } else {
                             model = nextModel
                         }
-                        showTexts = true
-                        selectedId = newTextEnt.id
-                        statusText = "已添加文字: $cleaned"
+                        transformPivot = transformPivot?.let { Pt2D(it.x + dx, it.y + dy) }
+                            ?: computeGroupAnchor(updatedEntities, groupIds)
+                        statusText = String.format(
+                            Locale.US,
+                            "已平移裁片 (ΔX=%.2f, ΔY=%.2f %s)",
+                            dx,
+                            dy,
+                            currentUnit.label
+                        )
                     }
 
-                    fun applyLoadedModel(parsed: DxfModel, sourceName: String, loadedZipSession: ZipArchiveSession? = null, extraSuffix: String = "") {
-                        model = parsed
-                        zipSession = loadedZipSession
-                        currentBaseFileName = sourceName
-                        undoStack = emptyList()
-                        redoStack = emptyList()
-                        selectedId = -1
-                        selectedOuterPieceIds = emptySet()
-                        lockedPieceGroupIds = emptySet()
-                        pieceEdgeSeamsMm = emptyMap()
-                        allInitialEntities = parsed.entities.associateBy { it.id }
+                    fun rotateGroupByAngle(angleDeg: Float, recordUndo: Boolean = true) {
+                        val current = model ?: return
+                        val groupIds = if (lockedPieceGroupIds.isNotEmpty()) {
+                            lockedPieceGroupIds
+                        } else if (selectedId >= 0) {
+                            setOf(selectedId)
+                        } else {
+                            emptySet()
+                        }
+                        if (groupIds.isEmpty()) return
+
+                        val shadowed = ensureShadowSnapshotForGroup(current, groupIds)
+                        val pivot = transformPivot ?: computeGroupAnchor(shadowed.entities, groupIds)
+                        val updatedEntities = shadowed.entities.map { ent ->
+                            if (ent.id in groupIds) {
+                                transformEntity(
+                                    ent = ent,
+                                    dx = 0f,
+                                    dy = 0f,
+                                    pivot = pivot,
+                                    angleDeg = angleDeg
+                                )
+                            } else {
+                                ent
+                            }
+                        }
+                        val b = computeBounds(updatedEntities)
+                        val nextModel = shadowed.copy(
+                            entities = updatedEntities,
+                            minX = b[0],
+                            minY = b[1],
+                            maxX = b[2],
+                            maxY = b[3]
+                        )
+                        if (recordUndo) {
+                            commitModelChange(nextModel)
+                        } else {
+                            model = nextModel
+                        }
+                        statusText = String.format(Locale.US, "已旋转 %.1f°", angleDeg)
+                    }
+
+                    fun flipGroupAxis(flipHorizontalX: Boolean) {
+                        val current = model ?: return
+                        val groupIds = if (lockedPieceGroupIds.isNotEmpty()) {
+                            lockedPieceGroupIds
+                        } else if (selectedId >= 0) {
+                            setOf(selectedId)
+                        } else {
+                            emptySet()
+                        }
+                        if (groupIds.isEmpty()) return
+
+                        val shadowed = ensureShadowSnapshotForGroup(current, groupIds)
+                        val pivot = transformPivot ?: computeGroupAnchor(shadowed.entities, groupIds)
+                        val updatedEntities = shadowed.entities.map { ent ->
+                            if (ent.id in groupIds) {
+                                flipEntity(ent = ent, pivot = pivot, flipHorizontalX = flipHorizontalX)
+                            } else {
+                                ent
+                            }
+                        }
+                        val b = computeBounds(updatedEntities)
+                        val nextModel = shadowed.copy(
+                            entities = updatedEntities,
+                            minX = b[0],
+                            minY = b[1],
+                            maxX = b[2],
+                            maxY = b[3]
+                        )
+                        commitModelChange(nextModel)
+                        statusText = if (flipHorizontalX) "已左右翻转" else "已上下翻转"
+                    }
+
+                    fun performUndo() {
+                        val current = model ?: return
+                        if (undoStack.isEmpty()) return
+                        val prev = undoStack.last()
+                        undoStack = undoStack.dropLast(1)
+                        redoStack = redoStack + current
+                        model = prev
                         selectedControlIdx = null
                         selectedPointIndices = emptySet()
-                        transformPivot = null
-                        alignPickMode = false
-                        alignPts = emptyList()
-                        pointToPointPts = emptyList()
-                        drawPoints = emptyList()
-                        shapeDragStart = null
-                        shapeDragCurrent = null
-                        measureStart = null
-                        measureEnd = null
-                        measuredSegments = emptyList()
-                        measuredAreas = emptyList()
-                        dividedMarkers = emptyList()
-                        divideTwoPtStart = null
-                        showMeasuredLabels = true
-                        snappedPoint = null
-                        nextEntityId = (parsed.entities.maxOfOrNull { it.id } ?: 100000) + 1
-                        fitCounter++
-                        statusText = when {
-                            loadedZipSession?.isProprietaryGerber == true ->
-                                loadedZipSession.diagnosticNote
-                            parsed.isBinaryDxf ->
-                                "不支持二进制 DXF，请导出 ASCII DXF"
-                            parsed.entities.isEmpty() ->
-                                "未读取到图形数据（当前单位: ${currentUnit.label}）"
-                            else ->
-                                "已加载 ${parsed.entities.size} 个图元（单位: ${currentUnit.label}）$extraSuffix"
-                        }
+                        statusText = "已撤销"
                     }
 
-                    fun loadFromUriWithUnit(uri: Uri, chosenUnit: LengthUnit, autoPrefix: String = "") {
+                    fun performRedo() {
+                        val current = model ?: return
+                        if (redoStack.isEmpty()) return
+                        val next = redoStack.last()
+                        redoStack = redoStack.dropLast(1)
+                        undoStack = undoStack + current
+                        model = next
+                        selectedControlIdx = null
+                        selectedPointIndices = emptySet()
+                        statusText = "已恢复"
+                    }
+
+                    fun openFileWithUnit(uri: Uri, chosenUnit: LengthUnit) {
                         try {
                             val baseName = resolveDisplayName(this@MainActivity, uri)
-                            val rawBytes = contentResolver.openInputStream(uri)?.use { stream ->
-                                DxfParser.readAllBytes(stream)
-                            } ?: ByteArray(0)
-                            currentUnit = chosenUnit
-                            if (isZipBytesOrUri(this@MainActivity, uri, rawBytes)) {
-                                val (parsed, _, session) = DxfParser.parseZipArchiveWithSession(ByteArrayInputStream(rawBytes))
-                                val extra = if (session.parsedEntryCount > 0) "，含 ${session.parsedEntryCount} 个可编辑文件" else ""
-                                applyLoadedModel(parsed, baseName, session, autoPrefix + extra)
-                            } else {
-                                val parsed = DxfParser.parseBytes(rawBytes).first
-                                applyLoadedModel(parsed, baseName, null, autoPrefix)
-                            }
-                        } catch (e: Exception) {
-                            statusText = "读取失败: ${e.message ?: "未知错误"}"
-                        }
-                    }
-
-                    fun beginOpenUri(uri: Uri) {
-                        try {
-                            val rawBytes = contentResolver.openInputStream(uri)?.use { stream ->
-                                DxfParser.readAllBytes(stream)
-                            } ?: ByteArray(0)
-                            if (rawBytes.isEmpty()) {
+                            val bytes = contentResolver.openInputStream(uri)?.use { DxfParser.readAllBytes(it) }
+                            if (bytes == null || bytes.isEmpty()) {
                                 statusText = "无法读取文件内容"
                                 return
                             }
-                            if (!isZipBytesOrUri(this@MainActivity, uri, rawBytes)) {
-                                val (autoUnit, note) = DxfParser.detectInsUnitsFromBytes(rawBytes)
-                                if (autoUnit != null) {
-                                    loadFromUriWithUnit(uri, autoUnit, "（自动识别 $note）")
-                                    return
+
+                            if (isZipBytesOrUri(this@MainActivity, uri, bytes)) {
+                                val (rawModel, nextIdAfterZip, session) = DxfParser.parseZipArchiveWithSession(
+                                    ByteArrayInputStream(bytes),
+                                    startId = 100000
+                                )
+                                val unitRatio = 1f / chosenUnit.mmFactor
+                                val unitModel = scaleModel(rawModel, unitRatio)
+                                currentBaseFileName = baseName
+                                currentUnit = chosenUnit
+                                zipSession = session
+                                model = unitModel
+                                allInitialEntities = unitModel.entities.associateBy { it.id }
+                                nextEntityId = max(nextIdAfterZip, (unitModel.entities.maxOfOrNull { it.id } ?: 100000) + 1)
+                                undoStack = emptyList()
+                                redoStack = emptyList()
+                                selectedId = -1
+                                selectedOuterPieceIds = emptySet()
+                                lockedPieceGroupIds = emptySet()
+                                transformPivot = null
+                                selectedControlIdx = null
+                                selectedPointIndices = emptySet()
+                                alignPickMode = false
+                                alignPts = emptyList()
+                                pointToPointPts = emptyList()
+                                measureStart = null
+                                measureEnd = null
+                                measuredSegments = emptyList()
+                                measuredAreas = emptyList()
+                                dividedMarkers = emptyList()
+                                divideTwoPtStart = null
+                                pendingDivideTwoPtEnd = null
+                                drawPoints = emptyList()
+                                snappedPoint = null
+                                fitCounter++
+
+                                statusText = if (unitModel.entities.isEmpty()) {
+                                    if (session.diagnosticNote.isNotBlank()) {
+                                        "ZIP ${session.entries.size} 项：${session.diagnosticNote}"
+                                    } else {
+                                        "ZIP 中未解析出有效轮廓（共 ${session.entries.size} 项）"
+                                    }
+                                } else {
+                                    "已导入 ZIP ${session.parsedEntryCount}/${session.entries.size} 项，${unitModel.entities.size} 图元 (${chosenUnit.label})"
                                 }
-                                detectedUnitNote = note
-                            } else {
-                                detectedUnitNote = "ZIP 压缩包（默认按 ${currentUnit.label} 读取）"
+                                return
                             }
-                            pendingUri = uri
-                            pendingOpenUnit = currentUnit
-                            showUnitPickerDialog = true
+
+                            val (parsed, nextIdAfterDxf) = DxfParser.parseBytes(bytes, startId = 100000)
+                            if (parsed.isBinaryDxf) {
+                                zipSession = null
+                                statusText = "暂不支持二进制 DXF，请导出 ASCII DXF"
+                                return
+                            }
+                            val unitRatio = 1f / chosenUnit.mmFactor
+                            val unitModel = scaleModel(parsed, unitRatio)
+                            currentBaseFileName = baseName
+                            currentUnit = chosenUnit
+                            zipSession = null
+                            model = unitModel
+                            allInitialEntities = unitModel.entities.associateBy { it.id }
+                            nextEntityId = max(nextIdAfterDxf, (unitModel.entities.maxOfOrNull { it.id } ?: 100000) + 1)
+                            undoStack = emptyList()
+                            redoStack = emptyList()
+                            selectedId = -1
+                            selectedOuterPieceIds = emptySet()
+                            lockedPieceGroupIds = emptySet()
+                            transformPivot = null
+                            selectedControlIdx = null
+                            selectedPointIndices = emptySet()
+                            alignPickMode = false
+                            alignPts = emptyList()
+                            pointToPointPts = emptyList()
+                            measureStart = null
+                            measureEnd = null
+                            measuredSegments = emptyList()
+                            measuredAreas = emptyList()
+                            dividedMarkers = emptyList()
+                            divideTwoPtStart = null
+                            pendingDivideTwoPtEnd = null
+                            drawPoints = emptyList()
+                            snappedPoint = null
+                            fitCounter++
+                            statusText = "已加载 ${unitModel.entities.size} 个图元 (${chosenUnit.label})"
                         } catch (e: Exception) {
-                            statusText = "读取失败: ${e.message ?: "未知错误"}"
+                            statusText = "打开失败: ${e.message ?: "未知错误"}"
                         }
                     }
 
-                    val openFileLauncher = rememberLauncherForActivityResult(
+                    fun prepareOpenUri(uri: Uri) {
+                        try {
+                            val bytes = contentResolver.openInputStream(uri)?.use { DxfParser.readAllBytes(it) }
+                            if (bytes == null || bytes.isEmpty()) {
+                                statusText = "无法读取文件内容"
+                                return
+                            }
+                            if (isZipBytesOrUri(this@MainActivity, uri, bytes)) {
+                                pendingUri = uri
+                                pendingOpenUnit = currentUnit
+                                detectedUnitNote = "Gerber ZIP 包（默认 ${currentUnit.label}）"
+                                showUnitPickerDialog = true
+                                return
+                            }
+                            val (detected, note) = DxfParser.detectInsUnitsFromBytes(bytes)
+                            pendingUri = uri
+                            pendingOpenUnit = detected ?: currentUnit
+                            detectedUnitNote = note
+                            showUnitPickerDialog = true
+                        } catch (e: Exception) {
+                            statusText = "读取文件头失败: ${e.message ?: "未知错误"}"
+                        }
+                    }
+
+                    val openDxfLauncher = rememberLauncherForActivityResult(
                         contract = ActivityResultContracts.OpenDocument()
                     ) { uri: Uri? ->
                         if (uri != null) {
-                            try {
-                                contentResolver.takePersistableUriPermission(
-                                    uri,
-                                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                                )
-                            } catch (_: Exception) {
-                            }
-                            beginOpenUri(uri)
+                            prepareOpenUri(uri)
                         }
                     }
 
-                    val saveDxfLauncher = rememberLauncherForActivityResult(
+                    val exportDxfLauncher = rememberLauncherForActivityResult(
                         contract = ActivityResultContracts.CreateDocument("application/dxf")
                     ) { uri: Uri? ->
-                        val current = model ?: return@rememberLauncherForActivityResult
-                        if (uri != null) {
+                        val current = model
+                        if (uri != null && current != null) {
                             try {
-                                contentResolver.openOutputStream(uri)?.use { out ->
-                                    DxfParser.exportDxf(current, currentUnit, out)
+                                contentResolver.openOutputStream(uri)?.use { os ->
+                                    DxfParser.exportDxf(current, currentUnit, os)
                                 }
-                                statusText = "已按 1:1 实际尺寸(mm) 导出 DXF 文件"
+                                statusText = "已另存 DXF (${current.entities.size} 个图元)"
                             } catch (e: Exception) {
-                                statusText = "保存 DXF 失败: ${e.message ?: "未知错误"}"
+                                statusText = "导出 DXF 失败: ${e.message ?: "未知错误"}"
                             }
                         }
                     }
 
-                    val saveZipLauncher = rememberLauncherForActivityResult(
-                        contract = ActivityResultContracts.CreateDocument("application/zip")
-                    ) { uri: Uri? ->
-                        val current = model ?: return@rememberLauncherForActivityResult
-                        if (uri != null) {
-                            try {
-                                contentResolver.openOutputStream(uri)?.use { out ->
-                                    DxfParser.exportGerberZip(zipSession, current, out)
-                                }
-                                statusText = "已导出修改后的 Gerber ZIP 压缩包"
-                            } catch (e: Exception) {
-                                statusText = "导出 ZIP 失败: ${e.message ?: "未知错误"}"
-                            }
-                        }
-                    }
-
-                    val savePdfLauncher = rememberLauncherForActivityResult(
+                    val exportPdfLauncher = rememberLauncherForActivityResult(
                         contract = ActivityResultContracts.CreateDocument("application/pdf")
                     ) { uri: Uri? ->
-                        val current = model ?: return@rememberLauncherForActivityResult
-                        if (uri != null) {
+                        val current = model
+                        if (uri != null && current != null) {
                             try {
-                                contentResolver.openOutputStream(uri)?.use { out ->
+                                contentResolver.openOutputStream(uri)?.use { os ->
                                     DxfParser.exportScaleOnePdf(
                                         model = current,
                                         unit = currentUnit,
-                                        out = out,
+                                        out = os,
                                         includePieceFill = showPieceColorFill,
                                         fillAlpha = pieceFillAlpha
                                     )
                                 }
-                                statusText = "已按 1:1 比例导出 PDF${if (showPieceColorFill) "（含裁片填充色）" else ""}"
+                                statusText = "已另存 1:1 比例 PDF (${currentUnit.label})"
                             } catch (e: Exception) {
                                 statusText = "导出 PDF 失败: ${e.message ?: "未知错误"}"
                             }
                         }
                     }
 
-                    LaunchedEffect(incomingUri) {
-                        if (incomingUri != null) {
-                            beginOpenUri(incomingUri)
+                    val exportZipLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.CreateDocument("application/zip")
+                    ) { uri: Uri? ->
+                        val current = model
+                        if (uri != null && current != null) {
+                            try {
+                                contentResolver.openOutputStream(uri)?.use { os ->
+                                    DxfParser.exportGerberZip(zipSession, current, os)
+                                }
+                                statusText = "已另存 Gerber ZIP (${current.entities.size} 个图元)"
+                            } catch (e: Exception) {
+                                statusText = "导出 ZIP 失败: ${e.message ?: "未知错误"}"
+                            }
                         }
                     }
 
-                    if (showUnitPickerDialog) {
+                    LaunchedEffect(incomingUri) {
+                        if (incomingUri != null && model == null) {
+                            prepareOpenUri(incomingUri)
+                        }
+                    }
+
+                    if (showUnitPickerDialog && pendingUri != null) {
                         AlertDialog(
-                            onDismissRequest = { showUnitPickerDialog = false },
-                            title = { Text("选择图纸单位") },
+                            onDismissRequest = {
+                                showUnitPickerDialog = false
+                                pendingUri = null
+                            },
+                            title = { Text("选择打开单位") },
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text(
-                                        text = if (detectedUnitNote.isNotBlank()) {
-                                            "检测结果: $detectedUnitNote，请确认导入单位："
-                                        } else {
-                                            "请选择该 DXF 图纸的原始长度单位："
-                                        },
-                                        fontSize = 13.sp
+                                        text = "文件检测：$detectedUnitNote",
+                                        fontSize = 13.sp,
+                                        color = Color(0xFF334155)
+                                    )
+                                    Text(
+                                        text = "请选择导入时的长度单位（默认已按文件头匹配）：",
+                                        fontSize = 13.sp,
+                                        color = Color(0xFF475569)
                                     )
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         LengthUnit.entries.forEach { u ->
+                                            val selected = pendingOpenUnit == u
                                             Button(
                                                 onClick = { pendingOpenUnit = u },
                                                 colors = ButtonDefaults.buttonColors(
-                                                    containerColor = if (pendingOpenUnit == u) Color(0xFF0284C7) else Color(0xFF334155)
+                                                    containerColor = if (selected) Color(0xFF2563EB) else Color(0xFFE2E8F0),
+                                                    contentColor = if (selected) Color.White else Color(0xFF0F172A)
                                                 )
                                             ) {
                                                 Text(u.label)
@@ -6243,53 +6288,26 @@ class MainActivity : ComponentActivity() {
                             confirmButton = {
                                 TextButton(
                                     onClick = {
+                                        val targetUri = pendingUri
+                                        val chosen = pendingOpenUnit
                                         showUnitPickerDialog = false
-                                        val uri = pendingUri
-                                        if (uri != null) {
-                                            loadFromUriWithUnit(uri, pendingOpenUnit)
+                                        pendingUri = null
+                                        if (targetUri != null) {
+                                            openFileWithUnit(targetUri, chosen)
                                         }
                                     }
                                 ) {
-                                    Text("确定")
+                                    Text("确定打开")
                                 }
                             },
                             dismissButton = {
-                                TextButton(onClick = { showUnitPickerDialog = false }) {
-                                    Text("取消")
-                                }
-                            }
-                        )
-                    }
-
-                    if (showFillAlphaDialog) {
-                        AlertDialog(
-                            onDismissRequest = { showFillAlphaDialog = false },
-                            title = { Text("设置填色透明度") },
-                            text = {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("当前透明度: ${(pieceFillAlpha * 100).toInt()}%，请选择：", fontSize = 13.sp)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        listOf(0.20f to "20%", 0.40f to "40%", 0.60f to "60%").forEach { (alphaVal, alphaLabel) ->
-                                            Button(
-                                                onClick = {
-                                                    pieceFillAlpha = alphaVal
-                                                    showPieceColorFill = true
-                                                    showFillAlphaDialog = false
-                                                    statusText = "填色已开启，透明度设为 $alphaLabel"
-                                                },
-                                                colors = ButtonDefaults.buttonColors(
-                                                    containerColor = if (abs(pieceFillAlpha - alphaVal) < 0.01f) Color(0xFF0284C7) else Color(0xFF334155)
-                                                )
-                                            ) {
-                                                Text(alphaLabel)
-                                            }
-                                        }
+                                TextButton(
+                                    onClick = {
+                                        showUnitPickerDialog = false
+                                        pendingUri = null
                                     }
-                                }
-                            },
-                            confirmButton = {
-                                TextButton(onClick = { showFillAlphaDialog = false }) {
-                                    Text("关闭")
+                                ) {
+                                    Text("取消")
                                 }
                             }
                         )
@@ -6298,41 +6316,85 @@ class MainActivity : ComponentActivity() {
                     if (showColorPaletteDialog) {
                         AlertDialog(
                             onDismissRequest = { showColorPaletteDialog = false },
-                            title = { Text("选择线条颜色") },
+                            title = { Text("选择颜色与线粗") },
                             text = {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    DrawColorPreset.entries.chunked(3).forEach { rowPresets ->
-                                        Row(
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            rowPresets.forEach { preset ->
-                                                val isChosen = preset == activeColorPreset
-                                                Button(
-                                                    onClick = {
-                                                        applyLineColorToSelectedEntity(preset)
-                                                        showColorPaletteDialog = false
-                                                    },
-                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                                                    colors = ButtonDefaults.buttonColors(
-                                                        containerColor = if (isChosen) Color(0xFF0284C7) else Color(0xFF1E293B)
-                                                    ),
-                                                    modifier = Modifier.weight(1f)
-                                                ) {
-                                                    Row(
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                                    ) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(14.dp)
-                                                                .clip(CircleShape)
-                                                                .background(preset.color)
-                                                                .border(1.dp, Color.White, CircleShape)
-                                                        )
-                                                        Text(preset.label, fontSize = 12.sp)
-                                                    }
+                                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    Text("颜色（选中图元将同步变色）：", fontSize = 13.sp, color = Color(0xFF334155))
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        DrawColorPreset.entries.take(5).forEach { preset ->
+                                            val isSel = activeColorPreset == preset
+                                            Column(
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                modifier = Modifier.clickable {
+                                                    applyLineColorToSelectedEntity(preset)
+                                                    showColorPaletteDialog = false
                                                 }
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(30.dp)
+                                                        .clip(CircleShape)
+                                                        .background(preset.color)
+                                                        .border(
+                                                            width = if (isSel) 3.dp else 1.dp,
+                                                            color = if (isSel) Color(0xFF0F172A) else Color(0xFF94A3B8),
+                                                            shape = CircleShape
+                                                        )
+                                                )
+                                                Text(preset.label, fontSize = 11.sp)
+                                            }
+                                        }
+                                    }
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        DrawColorPreset.entries.drop(5).forEach { preset ->
+                                            val isSel = activeColorPreset == preset
+                                            Column(
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                modifier = Modifier.clickable {
+                                                    applyLineColorToSelectedEntity(preset)
+                                                    showColorPaletteDialog = false
+                                                }
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(30.dp)
+                                                        .clip(CircleShape)
+                                                        .background(preset.color)
+                                                        .border(
+                                                            width = if (isSel) 3.dp else 1.dp,
+                                                            color = if (isSel) Color(0xFF0F172A) else Color(0xFF94A3B8),
+                                                            shape = CircleShape
+                                                        )
+                                                )
+                                                Text(preset.label, fontSize = 11.sp)
+                                            }
+                                        }
+                                    }
+
+                                    Text("线条粗细：", fontSize = 13.sp, color = Color(0xFF334155))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        LineThicknessPreset.entries.forEach { thick ->
+                                            val isSel = activeLineThickness == thick
+                                            Button(
+                                                onClick = {
+                                                    applyLineThicknessToSelectedOrActive(thick)
+                                                    showColorPaletteDialog = false
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = if (isSel) Color(0xFF2563EB) else Color(0xFFE2E8F0),
+                                                    contentColor = if (isSel) Color.White else Color(0xFF0F172A)
+                                                )
+                                            ) {
+                                                Text(thick.label, fontSize = 11.sp, maxLines = 1, softWrap = false)
                                             }
                                         }
                                     }
@@ -6352,27 +6414,24 @@ class MainActivity : ComponentActivity() {
                             title = { Text("设置控制点数量") },
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text(
-                                        text = "保留原有线条轮廓不变，输入目标控制点数量（2 ~ 200）：",
-                                        fontSize = 13.sp
-                                    )
+                                    Text("输入控制点数量（2~64，保持线形不变）：", fontSize = 13.sp)
                                     OutlinedTextField(
                                         value = controlCountInput,
                                         onValueChange = { controlCountInput = it },
                                         singleLine = true,
-                                        label = { Text("控制点数量") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        label = { Text("控制点数") }
                                     )
                                 }
                             },
                             confirmButton = {
                                 TextButton(
                                     onClick = {
-                                        val count = controlCountInput.trim().toIntOrNull()
-                                        if (count != null && count >= 2) {
-                                            applyTargetControlPointCount(count)
-                                        }
+                                        val cnt = controlCountInput.trim().toIntOrNull()
                                         showControlCountDialog = false
+                                        if (cnt != null) {
+                                            applyTargetControlPointCount(cnt)
+                                        }
                                     }
                                 ) {
                                     Text("确定")
@@ -6389,20 +6448,22 @@ class MainActivity : ComponentActivity() {
                     if (showPieceMoveDialog) {
                         AlertDialog(
                             onDismissRequest = { showPieceMoveDialog = false },
-                            title = { Text("移动选定裁片 (${currentUnit.label})") },
+                            title = { Text("裁片平移（${currentUnit.label}）") },
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("方式一：输入移动距离并选择上下左右方向", fontSize = 12.sp)
+                                    Text("方式一：按单向距离平移", fontSize = 12.sp, color = Color(0xFF475569))
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        MoveDirection4.entries.forEach { dir ->
+                                        MoveDirection4.entries.forEach { d ->
+                                            val sel = pieceMoveDir == d
                                             Button(
-                                                onClick = { pieceMoveDir = dir },
-                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                                onClick = { pieceMoveDir = d },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                                 colors = ButtonDefaults.buttonColors(
-                                                    containerColor = if (pieceMoveDir == dir) Color(0xFF0284C7) else Color(0xFF334155)
+                                                    containerColor = if (sel) Color(0xFF2563EB) else Color(0xFFE2E8F0),
+                                                    contentColor = if (sel) Color.White else Color(0xFF0F172A)
                                                 )
                                             ) {
-                                                Text(dir.label, fontSize = 12.sp)
+                                                Text(d.label, fontSize = 12.sp)
                                             }
                                         }
                                     }
@@ -6410,43 +6471,42 @@ class MainActivity : ComponentActivity() {
                                         value = pieceMoveDistInput,
                                         onValueChange = { pieceMoveDistInput = it },
                                         singleLine = true,
-                                        label = { Text("方向距离 (${currentUnit.label})") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        label = { Text("平移距离 (${currentUnit.label})") }
                                     )
-                                    Text("方式二：直接输入 X / Y 坐标增量", fontSize = 12.sp)
-                                    OutlinedTextField(
-                                        value = pieceMoveXInput,
-                                        onValueChange = { pieceMoveXInput = it },
-                                        singleLine = true,
-                                        label = { Text("X 移动 (${currentUnit.label})") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
-                                    )
-                                    OutlinedTextField(
-                                        value = pieceMoveYInput,
-                                        onValueChange = { pieceMoveYInput = it },
-                                        singleLine = true,
-                                        label = { Text("Y 移动 (${currentUnit.label})") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
-                                    )
+                                    Text("方式二：按 X / Y 增量平移（可留空）", fontSize = 12.sp, color = Color(0xFF475569))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedTextField(
+                                            value = pieceMoveXInput,
+                                            onValueChange = { pieceMoveXInput = it },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            label = { Text("ΔX") },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedTextField(
+                                            value = pieceMoveYInput,
+                                            onValueChange = { pieceMoveYInput = it },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            label = { Text("ΔY") },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
                                 }
                             },
                             confirmButton = {
                                 TextButton(
                                     onClick = {
-                                        val dirDist = pieceMoveDistInput.trim().toFloatOrNull()
-                                        val dx = pieceMoveXInput.trim().toFloatOrNull()
-                                        val dy = pieceMoveYInput.trim().toFloatOrNull()
-                                        if (dirDist != null && abs(dirDist) > 1e-6f) {
-                                            applyPieceTransform(
-                                                dx = pieceMoveDir.ux * dirDist,
-                                                dy = pieceMoveDir.uy * dirDist,
-                                                angleDeg = 0f,
-                                                recordUndo = true
-                                            )
-                                        } else {
-                                            applyPieceTransform(dx = dx ?: 0f, dy = dy ?: 0f, angleDeg = 0f, recordUndo = true)
-                                        }
+                                        val distVal = pieceMoveDistInput.trim().toFloatOrNull()
+                                        val dxIn = pieceMoveXInput.trim().toFloatOrNull()
+                                        val dyIn = pieceMoveYInput.trim().toFloatOrNull()
                                         showPieceMoveDialog = false
+                                        if (dxIn != null || dyIn != null) {
+                                            moveGroupByDelta(dxIn ?: 0f, dyIn ?: 0f)
+                                        } else if (distVal != null) {
+                                            moveGroupByDelta(pieceMoveDir.ux * distVal, pieceMoveDir.uy * distVal)
+                                        }
                                     }
                                 ) {
                                     Text("确定")
@@ -6461,33 +6521,36 @@ class MainActivity : ComponentActivity() {
                     }
 
                     if (showPieceRotateDialog) {
-                        val presetAngles = listOf(15f, 30f, 45f, 90f, 180f, -15f, -30f, -45f, -90f)
+                        val quickAngles = listOf(15f, 30f, 45f, 90f, 180f, -90f)
                         AlertDialog(
                             onDismissRequest = { showPieceRotateDialog = false },
-                            title = { Text("选择旋转角度") },
+                            title = { Text("旋转角度") },
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("点击角度立即绕旋转中心点旋转：", fontSize = 12.sp)
-                                    presetAngles.chunked(3).forEach { rowAngles ->
-                                        Row(
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            rowAngles.forEach { ang ->
-                                                Button(
-                                                    onClick = {
-                                                        applyPieceTransform(dx = 0f, dy = 0f, angleDeg = ang, recordUndo = true)
-                                                        statusText = "已旋转 ${ang.toInt()}°"
-                                                        showPieceRotateDialog = false
-                                                    },
-                                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                                                    colors = ButtonDefaults.buttonColors(
-                                                        containerColor = Color(0xFF0284C7)
-                                                    ),
-                                                    modifier = Modifier.weight(1f)
-                                                ) {
-                                                    Text("${if (ang > 0) "+" else ""}${ang.toInt()}°", fontSize = 12.sp)
-                                                }
+                                    Text("选择常用角度（正值为逆时针）：", fontSize = 13.sp)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        quickAngles.take(3).forEach { ang ->
+                                            Button(
+                                                onClick = {
+                                                    showPieceRotateDialog = false
+                                                    rotateGroupByAngle(ang)
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                            ) {
+                                                Text("${ang.toInt()}°", fontSize = 12.sp)
+                                            }
+                                        }
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        quickAngles.drop(3).forEach { ang ->
+                                            Button(
+                                                onClick = {
+                                                    showPieceRotateDialog = false
+                                                    rotateGroupByAngle(ang)
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                            ) {
+                                                Text("${ang.toInt()}°", fontSize = 12.sp)
                                             }
                                         }
                                     }
@@ -6504,38 +6567,31 @@ class MainActivity : ComponentActivity() {
                     if (showPieceFlipDialog) {
                         AlertDialog(
                             onDismissRequest = { showPieceFlipDialog = false },
-                            title = { Text("裁片镜像翻转") },
+                            title = { Text("翻转方向") },
                             text = {
-                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Text("请选择翻转方向（以当前中心点为基准）：", fontSize = 13.sp)
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        modifier = Modifier.fillMaxWidth()
+                                Text("请选择翻转方向：", fontSize = 13.sp)
+                            },
+                            confirmButton = {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(
+                                        onClick = {
+                                            showPieceFlipDialog = false
+                                            flipGroupAxis(flipHorizontalX = true)
+                                        }
                                     ) {
-                                        Button(
-                                            onClick = {
-                                                applyPieceFlip(flipHorizontalX = true)
-                                                showPieceFlipDialog = false
-                                            },
-                                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
-                                            modifier = Modifier.weight(1f)
-                                        ) {
-                                            Text("水平翻转")
+                                        Text("左右翻转")
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            showPieceFlipDialog = false
+                                            flipGroupAxis(flipHorizontalX = false)
                                         }
-                                        Button(
-                                            onClick = {
-                                                applyPieceFlip(flipHorizontalX = false)
-                                                showPieceFlipDialog = false
-                                            },
-                                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981)),
-                                            modifier = Modifier.weight(1f)
-                                        ) {
-                                            Text("垂直翻转")
-                                        }
+                                    ) {
+                                        Text("上下翻转")
                                     }
                                 }
                             },
-                            confirmButton = {
+                            dismissButton = {
                                 TextButton(onClick = { showPieceFlipDialog = false }) {
                                     Text("取消")
                                 }
@@ -6546,45 +6602,41 @@ class MainActivity : ComponentActivity() {
                     if (showSeamWidthDialog) {
                         AlertDialog(
                             onDismissRequest = { showSeamWidthDialog = false },
-                            title = { Text("设置缝份宽度 (${currentUnit.label})") },
+                            title = { Text("缝份宽度设置（当前 ${currentUnit.label}）") },
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("输入缝份宽度（≥ 1.5 cm 自动生成折返式反折角）：", fontSize = 13.sp)
+                                    Text(
+                                        "默认 10mm（1cm）；≥ 1.5cm（15mm）边角自动生成反折角：",
+                                        fontSize = 12.sp,
+                                        color = Color(0xFF475569)
+                                    )
                                     OutlinedTextField(
                                         value = seamWidthInput,
                                         onValueChange = { seamWidthInput = it },
                                         singleLine = true,
-                                        label = { Text("缝份宽度 (${currentUnit.label})") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        label = { Text("缝份宽度 (${currentUnit.label})") }
                                     )
                                 }
                             },
                             confirmButton = {
                                 TextButton(
                                     onClick = {
-                                        val inputVal = seamWidthInput.trim().toFloatOrNull()
-                                        if (inputVal != null && inputVal > 0f) {
-                                            val newMm = inputVal * currentUnit.mmFactor
-                                            seamAllowanceMm = newMm
-                                            val current = model
-                                            val targetPieces = if (current != null && selectedOuterPieceIds.isNotEmpty()) {
-                                                current.entities.filterIsInstance<DxfEntity.PolylineEntity>()
-                                                    .filter { it.id in selectedOuterPieceIds && it.points.size >= 3 }
+                                        val v = seamWidthInput.trim().toFloatOrNull()
+                                        showSeamWidthDialog = false
+                                        if (v != null && v > 0f) {
+                                            val widthMm = v * currentUnit.mmFactor
+                                            seamAllowanceMm = widthMm
+                                            val curModel = model
+                                            val targetPiece = curModel?.entities?.firstOrNull {
+                                                it.id == selectedId && it is DxfEntity.PolylineEntity && isOuterSolidEntity(it)
+                                            } as? DxfEntity.PolylineEntity
+                                            if (targetPiece != null) {
+                                                applySeamAllowanceToPiece(targetPiece, widthMm)
                                             } else {
-                                                emptyList()
-                                            }
-                                            if (targetPieces.isNotEmpty()) {
-                                                targetPieces.forEach { p -> applySeamAllowanceToPiece(p, newMm) }
-                                            } else {
-                                                statusText = String.format(
-                                                    Locale.US,
-                                                    "缝份宽度已设为 %.2f %s，点裁片边加单边缝或点中心加四周缝",
-                                                    inputVal,
-                                                    currentUnit.label
-                                                )
+                                                statusText = String.format(Locale.US, "已设缝份宽度 %.2f %s", v, currentUnit.label)
                                             }
                                         }
-                                        showSeamWidthDialog = false
                                     }
                                 ) {
                                     Text("确定")
@@ -6601,20 +6653,22 @@ class MainActivity : ComponentActivity() {
                     if (showPointMoveDialog) {
                         AlertDialog(
                             onDismissRequest = { showPointMoveDialog = false },
-                            title = { Text("移动选中点 (${currentUnit.label})") },
+                            title = { Text("移动点（${currentUnit.label}）") },
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("方式一：输入距离并选择上下左右方向", fontSize = 12.sp)
+                                    Text("方式一：按单向距离移动选中点", fontSize = 12.sp, color = Color(0xFF475569))
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        MoveDirection4.entries.forEach { dir ->
+                                        MoveDirection4.entries.forEach { d ->
+                                            val sel = pointMoveDir == d
                                             Button(
-                                                onClick = { pointMoveDir = dir },
-                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                                onClick = { pointMoveDir = d },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                                 colors = ButtonDefaults.buttonColors(
-                                                    containerColor = if (pointMoveDir == dir) Color(0xFF0284C7) else Color(0xFF334155)
+                                                    containerColor = if (sel) Color(0xFF2563EB) else Color(0xFFE2E8F0),
+                                                    contentColor = if (sel) Color.White else Color(0xFF0F172A)
                                                 )
                                             ) {
-                                                Text(dir.label, fontSize = 12.sp)
+                                                Text(d.label, fontSize = 12.sp)
                                             }
                                         }
                                     }
@@ -6622,41 +6676,42 @@ class MainActivity : ComponentActivity() {
                                         value = pointMoveDistInput,
                                         onValueChange = { pointMoveDistInput = it },
                                         singleLine = true,
-                                        label = { Text("方向距离 (${currentUnit.label})") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        label = { Text("移动距离 (${currentUnit.label})") }
                                     )
-                                    Text("方式二：直接输入 X / Y 坐标增量", fontSize = 12.sp)
-                                    OutlinedTextField(
-                                        value = pointMoveXInput,
-                                        onValueChange = { pointMoveXInput = it },
-                                        singleLine = true,
-                                        label = { Text("X 移动 (${currentUnit.label})") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
-                                    )
-                                    OutlinedTextField(
-                                        value = pointMoveYInput,
-                                        onValueChange = { pointMoveYInput = it },
-                                        singleLine = true,
-                                        label = { Text("Y 移动 (${currentUnit.label})") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
-                                    )
+                                    Text("方式二：按 X / Y 增量移动选中点（可留空）", fontSize = 12.sp, color = Color(0xFF475569))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedTextField(
+                                            value = pointMoveXInput,
+                                            onValueChange = { pointMoveXInput = it },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            label = { Text("ΔX") },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedTextField(
+                                            value = pointMoveYInput,
+                                            onValueChange = { pointMoveYInput = it },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            label = { Text("ΔY") },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
                                 }
                             },
                             confirmButton = {
                                 TextButton(
                                     onClick = {
-                                        val dirDist = pointMoveDistInput.trim().toFloatOrNull()
-                                        val dx = pointMoveXInput.trim().toFloatOrNull()
-                                        val dy = pointMoveYInput.trim().toFloatOrNull()
-                                        if (dirDist != null && abs(dirDist) > 1e-6f) {
-                                            moveSelectedControlPointsByDelta(
-                                                dx = pointMoveDir.ux * dirDist,
-                                                dy = pointMoveDir.uy * dirDist
-                                            )
-                                        } else {
-                                            moveSelectedControlPointsByDelta(dx = dx ?: 0f, dy = dy ?: 0f)
-                                        }
+                                        val distVal = pointMoveDistInput.trim().toFloatOrNull()
+                                        val dxIn = pointMoveXInput.trim().toFloatOrNull()
+                                        val dyIn = pointMoveYInput.trim().toFloatOrNull()
                                         showPointMoveDialog = false
+                                        if (dxIn != null || dyIn != null) {
+                                            moveSelectedPointsByDelta(dxIn ?: 0f, dyIn ?: 0f)
+                                        } else if (distVal != null) {
+                                            moveSelectedPointsByDelta(pointMoveDir.ux * distVal, pointMoveDir.uy * distVal)
+                                        }
                                     }
                                 ) {
                                     Text("确定")
@@ -6670,46 +6725,59 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    if (showShapeSizeDialog) {
-                        val isPieceMode = activeTool == CanvasTool.PIECE_TOOL
-                        val isRect = (isPieceMode && activePieceSubMode == PieceToolSubMode.PIECE_RECTANGLE) ||
-                            (!isPieceMode && activeLineSubMode == LineToolSubMode.RECTANGLE)
-                        val isCirc = (isPieceMode && activePieceSubMode == PieceToolSubMode.PIECE_CIRCLE) ||
-                            (!isPieceMode && activeLineSubMode == LineToolSubMode.CIRCLE)
-                        val titleStr = when {
-                            isRect -> if (isPieceMode) "新建矩形裁片 (${currentUnit.label})" else "矩形尺寸 (${currentUnit.label})"
-                            isCirc -> if (isPieceMode) "新建圆形裁片 (${currentUnit.label})" else "圆形尺寸 (${currentUnit.label})"
-                            else -> if (isPieceMode) "新建多边形裁片 (${currentUnit.label})" else "正多边形尺寸 (${currentUnit.label})"
-                        }
+                    if (showShapeSizeDialog && pendingShapeAnchor != null && pendingShapeDirEnd != null) {
+                        val isPieceShapeDialog = activeTool == CanvasTool.PIECE_TOOL &&
+                            (activePieceSubMode == PieceToolSubMode.PIECE_RECTANGLE ||
+                                activePieceSubMode == PieceToolSubMode.PIECE_CIRCLE ||
+                                activePieceSubMode == PieceToolSubMode.PIECE_POLYGON)
+                        val isRectDialog = (activeTool == CanvasTool.POINT_LINE_TOOL && activeLineSubMode == LineToolSubMode.RECTANGLE) ||
+                            (isPieceShapeDialog && activePieceSubMode == PieceToolSubMode.PIECE_RECTANGLE)
+                        val isCircDialog = (activeTool == CanvasTool.POINT_LINE_TOOL && activeLineSubMode == LineToolSubMode.CIRCLE) ||
+                            (isPieceShapeDialog && activePieceSubMode == PieceToolSubMode.PIECE_CIRCLE)
+                        val isPolyDialog = (activeTool == CanvasTool.POINT_LINE_TOOL && activeLineSubMode == LineToolSubMode.POLYGON) ||
+                            (isPieceShapeDialog && activePieceSubMode == PieceToolSubMode.PIECE_POLYGON)
+
                         AlertDialog(
-                            onDismissRequest = { showShapeSizeDialog = false },
-                            title = { Text(titleStr) },
+                            onDismissRequest = {
+                                showShapeSizeDialog = false
+                                pendingShapeAnchor = null
+                                pendingShapeDirEnd = null
+                            },
+                            title = {
+                                Text(
+                                    when {
+                                        isRectDialog -> if (isPieceShapeDialog) "新建裁片-矩形 (${currentUnit.label})" else "矩形尺寸 (${currentUnit.label})"
+                                        isCircDialog -> if (isPieceShapeDialog) "新建裁片-圆形 (${currentUnit.label})" else "圆形尺寸 (${currentUnit.label})"
+                                        else -> if (isPieceShapeDialog) "新建裁片-多边形 (${currentUnit.label})" else "多边形尺寸 (${currentUnit.label})"
+                                    }
+                                )
+                            },
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     when {
-                                        isRect -> {
+                                        isRectDialog -> {
                                             OutlinedTextField(
                                                 value = shapeWidthInput,
                                                 onValueChange = { shapeWidthInput = it },
                                                 singleLine = true,
-                                                label = { Text("长度 (${currentUnit.label})") },
-                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                label = { Text("长 / 宽 1 (${currentUnit.label})") }
                                             )
                                             OutlinedTextField(
                                                 value = shapeHeightInput,
                                                 onValueChange = { shapeHeightInput = it },
                                                 singleLine = true,
-                                                label = { Text("宽度 (${currentUnit.label})") },
-                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                label = { Text("长 / 宽 2 (${currentUnit.label})") }
                                             )
                                         }
-                                        isCirc -> {
+                                        isCircDialog -> {
                                             OutlinedTextField(
                                                 value = shapeRadiusInput,
                                                 onValueChange = { shapeRadiusInput = it },
                                                 singleLine = true,
-                                                label = { Text("半径 (${currentUnit.label})") },
-                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                label = { Text("半径 (${currentUnit.label})") }
                                             )
                                         }
                                         else -> {
@@ -6717,22 +6785,22 @@ class MainActivity : ComponentActivity() {
                                                 value = shapeSidesInput,
                                                 onValueChange = { shapeSidesInput = it },
                                                 singleLine = true,
-                                                label = { Text("边数 (默认 6)") },
-                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                                label = { Text("边数（3~64）") }
                                             )
                                             OutlinedTextField(
                                                 value = shapeRadiusInput,
                                                 onValueChange = { shapeRadiusInput = it },
                                                 singleLine = true,
-                                                label = { Text("外接半径 (${currentUnit.label})") },
-                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                label = { Text("半径 (${currentUnit.label})") }
                                             )
                                             OutlinedTextField(
                                                 value = shapePerimeterInput,
                                                 onValueChange = { shapePerimeterInput = it },
                                                 singleLine = true,
-                                                label = { Text("或输入总周长 (${currentUnit.label})") },
-                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                label = { Text("周长 (${currentUnit.label}，选填)") }
                                             )
                                         }
                                     }
@@ -6741,41 +6809,73 @@ class MainActivity : ComponentActivity() {
                             confirmButton = {
                                 TextButton(
                                     onClick = {
-                                        val anchor = pendingShapeAnchor ?: Pt2D(0f, 0f)
-                                        val dirEnd = pendingShapeDirEnd ?: Pt2D(anchor.x + 10f, anchor.y + 10f)
-                                        val sidesVal = shapeSidesInput.trim().toIntOrNull()?.coerceIn(3, 64) ?: 6
-                                        val perimVal = shapePerimeterInput.trim().toFloatOrNull()
-                                        val radVal = shapeRadiusInput.trim().toFloatOrNull()
-                                            ?: perimVal?.let { radiusFromPolygonPerimeter(it, sidesVal) }
-                                        if (isPieceMode) {
+                                        val a = pendingShapeAnchor!!
+                                        val d = pendingShapeDirEnd!!
+                                        val w = shapeWidthInput.trim().toFloatOrNull()
+                                        val h = shapeHeightInput.trim().toFloatOrNull()
+                                        val rIn = shapeRadiusInput.trim().toFloatOrNull()
+                                        val perimIn = shapePerimeterInput.trim().toFloatOrNull()
+                                        val sidesIn = shapeSidesInput.trim().toIntOrNull() ?: 6
+                                        showShapeSizeDialog = false
+                                        pendingShapeAnchor = null
+                                        pendingShapeDirEnd = null
+
+                                        if (isPieceShapeDialog) {
+                                            val effR = rIn ?: if (perimIn != null && perimIn > 0f) {
+                                                if (isCircDialog) perimIn / (2f * PI.toFloat()) else radiusFromPolygonPerimeter(perimIn, sidesIn)
+                                            } else null
                                             commitCreatedPieceShape(
                                                 pieceSubMode = activePieceSubMode,
-                                                anchor = anchor,
-                                                dirEnd = dirEnd,
-                                                rectLen = shapeWidthInput.trim().toFloatOrNull(),
-                                                rectWid = shapeHeightInput.trim().toFloatOrNull(),
-                                                circleRadius = radVal,
-                                                polySides = sidesVal
+                                                anchor = a,
+                                                dirEnd = d,
+                                                rectLen = w,
+                                                rectWid = h,
+                                                circleRadius = effR,
+                                                polySides = sidesIn
                                             )
                                         } else {
-                                            commitCreatedShape(
-                                                lineSubMode = activeLineSubMode,
-                                                anchor = anchor,
-                                                dirEnd = dirEnd,
-                                                rectLen = shapeWidthInput.trim().toFloatOrNull(),
-                                                rectWid = shapeHeightInput.trim().toFloatOrNull(),
-                                                circleRadius = radVal,
-                                                polySides = sidesVal
-                                            )
+                                            when (activeLineSubMode) {
+                                                LineToolSubMode.RECTANGLE -> commitCreatedShape(
+                                                    lineSubMode = LineToolSubMode.RECTANGLE,
+                                                    anchor = a,
+                                                    dirEnd = d,
+                                                    rectLen = w,
+                                                    rectWid = h
+                                                )
+                                                LineToolSubMode.CIRCLE -> commitCreatedShape(
+                                                    lineSubMode = LineToolSubMode.CIRCLE,
+                                                    anchor = a,
+                                                    dirEnd = d,
+                                                    circleRadius = rIn
+                                                )
+                                                LineToolSubMode.POLYGON -> {
+                                                    val effR = rIn ?: if (perimIn != null && perimIn > 0f) {
+                                                        radiusFromPolygonPerimeter(perimIn, sidesIn)
+                                                    } else null
+                                                    commitCreatedShape(
+                                                        lineSubMode = LineToolSubMode.POLYGON,
+                                                        anchor = a,
+                                                        dirEnd = d,
+                                                        circleRadius = effR,
+                                                        polySides = sidesIn
+                                                    )
+                                                }
+                                                else -> Unit
+                                            }
                                         }
-                                        showShapeSizeDialog = false
                                     }
                                 ) {
-                                    Text("确定")
+                                    Text("生成")
                                 }
                             },
                             dismissButton = {
-                                TextButton(onClick = { showShapeSizeDialog = false }) {
+                                TextButton(
+                                    onClick = {
+                                        showShapeSizeDialog = false
+                                        pendingShapeAnchor = null
+                                        pendingShapeDirEnd = null
+                                    }
+                                ) {
                                     Text("取消")
                                 }
                             }
@@ -6784,39 +6884,45 @@ class MainActivity : ComponentActivity() {
 
                     if (showDrawDimensionDialog) {
                         AlertDialog(
-                            onDismissRequest = { showDrawDimensionDialog = false },
-                            title = { Text("折线起点偏移距离 (${currentUnit.label})") },
+                            onDismissRequest = {
+                                showDrawDimensionDialog = false
+                                pendingPolylineStartA = null
+                                pendingPolylineStartB = null
+                                pendingPolylineDist = null
+                            },
+                            title = { Text("输入尺寸或 X / Y（${currentUnit.label}）") },
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text(
-                                        text = if (drawPoints.isEmpty()) {
-                                            "输入从端点出发的距离，确定后请依次点击端点与边方向："
-                                        } else {
-                                            "请输入下一段线段的长度或 X / Y 增量："
-                                        },
-                                        fontSize = 12.sp
+                                        "线长支持正负值（顺/逆方向沿线走）；X/Y 留空则按线长生成：",
+                                        fontSize = 12.sp,
+                                        color = Color(0xFF475569)
                                     )
                                     OutlinedTextField(
                                         value = drawLengthInput,
                                         onValueChange = { drawLengthInput = it },
                                         singleLine = true,
-                                        label = { Text("长度 / 端点距离 (${currentUnit.label})") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        label = { Text("线长 (${currentUnit.label}，可正负)") }
                                     )
-                                    OutlinedTextField(
-                                        value = drawDxInput,
-                                        onValueChange = { drawDxInput = it },
-                                        singleLine = true,
-                                        label = { Text("X 增量 (选填)") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
-                                    )
-                                    OutlinedTextField(
-                                        value = drawDyInput,
-                                        onValueChange = { drawDyInput = it },
-                                        singleLine = true,
-                                        label = { Text("Y 增量 (选填)") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
-                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedTextField(
+                                            value = drawDxInput,
+                                            onValueChange = { drawDxInput = it },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            label = { Text("X 增量") },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedTextField(
+                                            value = drawDyInput,
+                                            onValueChange = { drawDyInput = it },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            label = { Text("Y 增量") },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
                                 }
                             },
                             confirmButton = {
@@ -6825,22 +6931,61 @@ class MainActivity : ComponentActivity() {
                                         val lenVal = drawLengthInput.trim().toFloatOrNull()
                                         val dxVal = drawDxInput.trim().toFloatOrNull()
                                         val dyVal = drawDyInput.trim().toFloatOrNull()
-                                        if (drawPoints.isEmpty() && lenVal != null && dxVal == null && dyVal == null) {
-                                            pendingPolylineDist = lenVal
+                                        showDrawDimensionDialog = false
+                                        val current = model
+                                        if (current != null && pendingPolylineStartA != null && pendingPolylineStartB != null && lenVal != null) {
+                                            val pA = pendingPolylineStartA!!
+                                            val pB = pendingPolylineStartB!!
                                             pendingPolylineStartA = null
                                             pendingPolylineStartB = null
-                                            statusText = String.format(Locale.US, "已设距离 %.2f %s，请先点击起始端点", lenVal, currentUnit.label)
-                                        } else {
-                                            applyDimensionOrXyInDrawing(lenVal, dxVal, dyVal)
+                                            pendingPolylineDist = lenVal
+                                            val dx = pB.x - pA.x
+                                            val dy = pB.y - pA.y
+                                            val segLen = hypot(dx, dy)
+                                            if (segLen > 1e-4f) {
+                                                val pC = Pt2D(pA.x + (dx / segLen) * lenVal, pA.y + (dy / segLen) * lenVal)
+                                                val defaultZipEntry = zipSession?.entries?.firstOrNull { it.parsedAsText }?.name
+                                                val chosenStyle = activePolylineLineStyle
+                                                val newPoly = DxfEntity.PolylineEntity(
+                                                    id = nextEntityId++,
+                                                    layer = buildStyleLayerName("CUSTOM_LINE", chosenStyle),
+                                                    points = listOf(pA, pC),
+                                                    closed = false,
+                                                    isInternal = chosenStyle == PolylineLineStyle.DASHED,
+                                                    colorArgb = activeColorPreset.color.toArgb(),
+                                                    dxfColorIndex = activeColorPreset.dxfColorIndex,
+                                                    controlPoints = listOf(pA, pC),
+                                                    arcControlFlags = listOf(false, false),
+                                                    isSmoothArc = false,
+                                                    sourceZipEntry = defaultZipEntry,
+                                                    lineStyle = chosenStyle,
+                                                    strokeWidthPx = activeLineThickness.pxWidth,
+                                                    ownerPieceId = findContainingPieceIdForPoints(listOf(pA, pC), current.entities)
+                                                )
+                                                commitModelChange(current.copy(entities = current.entities + newPoly))
+                                                selectedId = newPoly.id
+                                                drawPoints = emptyList()
+                                                statusText = String.format(Locale.US, "已生成定长线 %.2f %s", lenVal, currentUnit.label)
+                                                return@TextButton
+                                            }
                                         }
-                                        showDrawDimensionDialog = false
+                                        pendingPolylineStartA = null
+                                        pendingPolylineStartB = null
+                                        applyDimensionOrXyInDrawing(lenVal, dxVal, dyVal)
                                     }
                                 ) {
                                     Text("确定")
                                 }
                             },
                             dismissButton = {
-                                TextButton(onClick = { showDrawDimensionDialog = false }) {
+                                TextButton(
+                                    onClick = {
+                                        showDrawDimensionDialog = false
+                                        pendingPolylineStartA = null
+                                        pendingPolylineStartB = null
+                                        pendingPolylineDist = null
+                                    }
+                                ) {
                                     Text("取消")
                                 }
                             }
@@ -6850,29 +6995,33 @@ class MainActivity : ComponentActivity() {
                     if (showAddPointDimDialog) {
                         AlertDialog(
                             onDismissRequest = { showAddPointDimDialog = false },
-                            title = { Text("按距离增加点 (${currentUnit.label})") },
+                            title = { Text("按尺寸增加点（${currentUnit.label}）") },
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("输入距离后确定，再依次点选端点与需要加点的线：", fontSize = 12.sp)
+                                    Text(
+                                        "输入距离后，点选起始端点再点选要加点的线（支持正负方向）：",
+                                        fontSize = 12.sp,
+                                        color = Color(0xFF475569)
+                                    )
                                     OutlinedTextField(
                                         value = addPointDistInput,
                                         onValueChange = { addPointDistInput = it },
                                         singleLine = true,
-                                        label = { Text("距离端点 (${currentUnit.label})") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        label = { Text("距离 (${currentUnit.label})") }
                                     )
                                 }
                             },
                             confirmButton = {
                                 TextButton(
                                     onClick = {
-                                        val dist = addPointDistInput.trim().toFloatOrNull()
-                                        if (dist != null) {
-                                            pendingAddPointDist = dist
-                                            pendingAddPointEndpoint = null
-                                            statusText = String.format(Locale.US, "已设距离 %.2f %s，请先点选端点", dist, currentUnit.label)
-                                        }
+                                        val dVal = addPointDistInput.trim().toFloatOrNull()
                                         showAddPointDimDialog = false
+                                        if (dVal != null && abs(dVal) > 1e-5f) {
+                                            pendingAddPointDist = dVal
+                                            pendingAddPointEndpoint = null
+                                            statusText = String.format(Locale.US, "已设距离 %.2f %s，请点选起始端点", dVal, currentUnit.label)
+                                        }
                                     }
                                 ) {
                                     Text("确定")
@@ -6886,76 +7035,44 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    if (showInputTextDialog) {
-                        AlertDialog(
-                            onDismissRequest = { showInputTextDialog = false },
-                            title = { Text("输入文字标注") },
-                            text = {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("输入要在画布上添加的文字内容：", fontSize = 12.sp)
-                                    OutlinedTextField(
-                                        value = textInputContent,
-                                        onValueChange = { textInputContent = it },
-                                        singleLine = true,
-                                        label = { Text("文字内容") }
-                                    )
-                                }
-                            },
-                            confirmButton = {
-                                TextButton(
-                                    onClick = {
-                                        val anchor = pendingTextAnchor ?: model?.let {
-                                            Pt2D((it.minX + it.maxX) * 0.5f, (it.minY + it.maxY) * 0.5f)
-                                        } ?: Pt2D(0f, 0f)
-                                        addTextAnnotationAt(anchor, textInputContent)
-                                        showInputTextDialog = false
-                                    }
-                                ) {
-                                    Text("确定")
-                                }
-                            },
-                            dismissButton = {
-                                TextButton(onClick = { showInputTextDialog = false }) {
-                                    Text("取消")
-                                }
-                            }
-                        )
-                    }
-
                     if (showDivideDialog) {
                         AlertDialog(
-                            onDismissRequest = { showDivideDialog = false },
-                            title = { Text("等分线段") },
+                            onDismissRequest = {
+                                showDivideDialog = false
+                                pendingDivideSegment = null
+                                pendingDivideTwoPtEnd = null
+                            },
+                            title = { Text("设置等分数") },
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("请输入要等分的段数（至少 2 段）：", fontSize = 13.sp)
+                                    Text("请输入等分数（≥ 2）：", fontSize = 13.sp)
                                     OutlinedTextField(
                                         value = divideCountInput,
                                         onValueChange = { divideCountInput = it },
                                         singleLine = true,
-                                        label = { Text("段数") },
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        label = { Text("等分数") }
                                     )
                                 }
                             },
                             confirmButton = {
                                 TextButton(
                                     onClick = {
-                                        val n = divideCountInput.trim().toIntOrNull()
-                                        if (n != null && n >= 2) {
-                                            val seg = pendingDivideSegment
-                                            val p1 = divideTwoPtStart
-                                            val p2 = pendingDivideTwoPtEnd
-                                            if (seg != null) {
-                                                applyOnLineDivision(seg, n)
-                                            } else if (p1 != null && p2 != null) {
-                                                applyTwoPointDivision(p1, p2, n)
-                                            }
-                                        }
+                                        val count = divideCountInput.trim().toIntOrNull()
+                                        val seg = pendingDivideSegment
+                                        val p1 = divideTwoPtStart
+                                        val p2 = pendingDivideTwoPtEnd
+                                        showDivideDialog = false
                                         pendingDivideSegment = null
                                         divideTwoPtStart = null
                                         pendingDivideTwoPtEnd = null
-                                        showDivideDialog = false
+                                        if (count != null && count >= 2) {
+                                            if (seg != null) {
+                                                applyOnLineDivision(seg, count)
+                                            } else if (p1 != null && p2 != null) {
+                                                applyTwoPointDivision(p1, p2, count)
+                                            }
+                                        }
                                     }
                                 ) {
                                     Text("确定")
@@ -6964,10 +7081,9 @@ class MainActivity : ComponentActivity() {
                             dismissButton = {
                                 TextButton(
                                     onClick = {
-                                        pendingDivideSegment = null
-                                        divideTwoPtStart = null
-                                        pendingDivideTwoPtEnd = null
                                         showDivideDialog = false
+                                        pendingDivideSegment = null
+                                        pendingDivideTwoPtEnd = null
                                     }
                                 ) {
                                     Text("取消")
@@ -6976,12 +7092,109 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    val selectedPolyline = model?.entities?.firstOrNull {
-                        it.id == selectedId && it is DxfEntity.PolylineEntity
-                    } as? DxfEntity.PolylineEntity
+                    if (showInputTextDialog) {
+                        AlertDialog(
+                            onDismissRequest = {
+                                showInputTextDialog = false
+                                pendingTextAnchor = null
+                            },
+                            title = { Text("输入文字内容") },
+                            text = {
+                                OutlinedTextField(
+                                    value = textInputContent,
+                                    onValueChange = { textInputContent = it },
+                                    singleLine = false,
+                                    label = { Text("文字") }
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    onClick = {
+                                        val content = textInputContent.trim()
+                                        val anchor = pendingTextAnchor
+                                        showInputTextDialog = false
+                                        pendingTextAnchor = null
+                                        val current = model
+                                        if (content.isNotEmpty() && anchor != null && current != null) {
+                                            val defaultZipEntry = zipSession?.entries?.firstOrNull { it.parsedAsText }?.name
+                                            val newText = DxfEntity.TextEntity(
+                                                id = nextEntityId++,
+                                                layer = "USER_TEXT",
+                                                position = anchor,
+                                                text = content,
+                                                height = max(12f / currentUnit.mmFactor, 3f),
+                                                rotationDeg = 0f,
+                                                isInternal = false,
+                                                colorArgb = activeColorPreset.color.toArgb(),
+                                                dxfColorIndex = activeColorPreset.dxfColorIndex,
+                                                sourceZipEntry = defaultZipEntry,
+                                                ownerPieceId = findContainingPieceIdForPoints(listOf(anchor), current.entities)
+                                            )
+                                            commitModelChange(current.copy(entities = current.entities + newText))
+                                            selectedId = newText.id
+                                            showTexts = true
+                                            statusText = "已添加文字: $content"
+                                        }
+                                    }
+                                ) {
+                                    Text("确定")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(
+                                    onClick = {
+                                        showInputTextDialog = false
+                                        pendingTextAnchor = null
+                                    }
+                                ) {
+                                    Text("取消")
+                                }
+                            }
+                        )
+                    }
 
-                    val hasSelectedPiece = (selectedId >= 0 || lockedPieceGroupIds.isNotEmpty())
-                    val currentSnapRadiusPx = snapRadiusValue.toFloat()
+                    if (showFillAlphaDialog) {
+                        val alphaOptions = listOf(
+                            0.20f to "20%",
+                            0.40f to "40%",
+                            0.60f to "60%",
+                            0.80f to "80%"
+                        )
+                        AlertDialog(
+                            onDismissRequest = { showFillAlphaDialog = false },
+                            title = { Text("裁片填色透明度") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("请选择裁片填色透明度（默认 40%）：", fontSize = 13.sp)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        alphaOptions.forEach { (alphaVal, pctLabel) ->
+                                            val sel = abs(pieceFillAlpha - alphaVal) < 0.02f
+                                            Button(
+                                                onClick = {
+                                                    pieceFillAlpha = alphaVal
+                                                    showPieceColorFill = true
+                                                    showFillAlphaDialog = false
+                                                    statusText = "裁片填色开（透明度 $pctLabel）"
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = if (sel) Color(0xFF2563EB) else Color(0xFFE2E8F0),
+                                                    contentColor = if (sel) Color.White else Color(0xFF0F172A)
+                                                )
+                                            ) {
+                                                Text(pctLabel, fontSize = 12.sp)
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { showFillAlphaDialog = false }) {
+                                    Text("关闭")
+                                }
+                            }
+                        )
+                    }
 
                     Box(modifier = Modifier.fillMaxSize()) {
                         CadCanvasView(
@@ -6989,64 +7202,55 @@ class MainActivity : ComponentActivity() {
                             selectedId = selectedId,
                             lockedPieceGroupIds = lockedPieceGroupIds,
                             activePieceSubMode = activePieceSubMode,
-                            onSelectPieceByTap = ::selectPieceAtTap,
-                            onSelectPiecePivotByTap = ::selectPiecePivotAtTap,
-                            onSeamAllowanceTap = ::handleSeamAllowanceTap,
-                            onDoubleTapDialogPrompt = { worldTap ->
+                            onSelectPieceByTap = { pt -> selectPieceAtTap(pt) },
+                            onSelectPiecePivotByTap = { pt, snapR -> selectPiecePivotAtTap(pt, snapR) },
+                            onSeamAllowanceTap = { pt, hitTol -> handleSeamAllowanceTap(pt, hitTol) },
+                            onDoubleTapDialogPrompt = { rawTap ->
+                                val current = model ?: return@CadCanvasView
                                 when (activeTool) {
                                     CanvasTool.PIECE_TOOL -> {
                                         when (activePieceSubMode) {
-                                            PieceToolSubMode.SELECT_PIECE -> {
+                                            PieceToolSubMode.SELECT_PIECE,
+                                            PieceToolSubMode.POINT_TO_POINT -> {
                                                 if (selectedId >= 0 || lockedPieceGroupIds.isNotEmpty()) {
-                                                    pieceMoveDistInput = ""
                                                     pieceMoveXInput = ""
                                                     pieceMoveYInput = ""
+                                                    pieceMoveDistInput = ""
                                                     showPieceMoveDialog = true
                                                 } else {
-                                                    statusText = "请先单击选中裁片"
+                                                    statusText = "请先点选裁片"
                                                 }
                                             }
                                             PieceToolSubMode.ROTATE_PIECE -> {
                                                 if (selectedId >= 0 || lockedPieceGroupIds.isNotEmpty()) {
                                                     showPieceRotateDialog = true
                                                 } else {
-                                                    statusText = "请先选中裁片"
+                                                    statusText = "请先点选裁片"
                                                 }
                                             }
                                             PieceToolSubMode.FLIP_PIECE -> {
                                                 if (selectedId >= 0 || lockedPieceGroupIds.isNotEmpty()) {
                                                     showPieceFlipDialog = true
                                                 } else {
-                                                    statusText = "请先选中裁片"
+                                                    statusText = "请先点选裁片"
                                                 }
                                             }
-                                            PieceToolSubMode.POINT_TO_POINT -> {
+                                            PieceToolSubMode.ALIGN_PIECE -> {
                                                 if (selectedId >= 0 || lockedPieceGroupIds.isNotEmpty()) {
-                                                    pieceMoveDistInput = ""
                                                     pieceMoveXInput = ""
                                                     pieceMoveYInput = ""
+                                                    pieceMoveDistInput = ""
                                                     showPieceMoveDialog = true
-                                                } else {
-                                                    statusText = "请先选中裁片"
                                                 }
-                                            }
-                                            PieceToolSubMode.SEAM_ALLOWANCE -> {
-                                                seamWidthInput = String.format(
-                                                    Locale.US,
-                                                    "%.2f",
-                                                    seamAllowanceMm / currentUnit.mmFactor
-                                                )
-                                                showSeamWidthDialog = true
                                             }
                                             PieceToolSubMode.PIECE_RECTANGLE,
                                             PieceToolSubMode.PIECE_CIRCLE,
                                             PieceToolSubMode.PIECE_POLYGON -> {
-                                                val current = model
-                                                if (current != null && isPointInsideAnyPieceOrSeam(worldTap, current.entities, 2.5f)) {
+                                                if (isPointInsideAnyPieceOrSeam(rawTap, current.entities, 2.5f)) {
                                                     statusText = "新建裁片只能在空白区域操作"
                                                 } else {
-                                                    pendingShapeAnchor = worldTap
-                                                    pendingShapeDirEnd = Pt2D(worldTap.x + 10f, worldTap.y + 10f)
+                                                    pendingShapeAnchor = rawTap
+                                                    pendingShapeDirEnd = Pt2D(rawTap.x + 100f, rawTap.y + 100f)
                                                     shapeWidthInput = ""
                                                     shapeHeightInput = ""
                                                     shapeRadiusInput = ""
@@ -7055,37 +7259,35 @@ class MainActivity : ComponentActivity() {
                                                     showShapeSizeDialog = true
                                                 }
                                             }
-                                            PieceToolSubMode.ALIGN_PIECE -> Unit
+                                            PieceToolSubMode.SEAM_ALLOWANCE -> {
+                                                seamWidthInput = String.format(Locale.US, "%.1f", seamAllowanceMm / currentUnit.mmFactor)
+                                                showSeamWidthDialog = true
+                                            }
                                         }
                                     }
                                     CanvasTool.POINT_LINE_TOOL -> {
                                         when (activeLineSubMode) {
                                             LineToolSubMode.SELECT_LINE -> {
-                                                if (selectedPolyline != null) {
-                                                    val curCnt = if (selectedPolyline.controlPoints.isNotEmpty()) {
-                                                        selectedPolyline.controlPoints.size
+                                                val targetPoly = current.entities.firstOrNull {
+                                                    it.id == selectedId && it is DxfEntity.PolylineEntity
+                                                } as? DxfEntity.PolylineEntity
+                                                if (targetPoly != null) {
+                                                    val curCnt = if (targetPoly.controlPoints.isNotEmpty()) {
+                                                        targetPoly.controlPoints.size
                                                     } else {
-                                                        selectedPolyline.points.size
+                                                        targetPoly.points.size
                                                     }
                                                     controlCountInput = curCnt.toString()
                                                     showControlCountDialog = true
-                                                }
-                                            }
-                                            LineToolSubMode.MOVE_LINE -> {
-                                                if (selectedId >= 0) {
-                                                    pointMoveDistInput = ""
-                                                    pointMoveXInput = ""
-                                                    pointMoveYInput = ""
-                                                    showPointMoveDialog = true
+                                                } else {
+                                                    statusText = "请先选中一条折线/曲线再双击设控制点数"
                                                 }
                                             }
                                             LineToolSubMode.MOVE_POINTS -> {
-                                                if (selectedPolyline != null) {
-                                                    pointMoveDistInput = ""
-                                                    pointMoveXInput = ""
-                                                    pointMoveYInput = ""
-                                                    showPointMoveDialog = true
-                                                }
+                                                pointMoveXInput = ""
+                                                pointMoveYInput = ""
+                                                pointMoveDistInput = ""
+                                                showPointMoveDialog = true
                                             }
                                             LineToolSubMode.ADD_BY_TAP -> {
                                                 addPointDistInput = ""
@@ -7100,12 +7302,11 @@ class MainActivity : ComponentActivity() {
                                             LineToolSubMode.RECTANGLE,
                                             LineToolSubMode.CIRCLE,
                                             LineToolSubMode.POLYGON -> {
-                                                val current = model
-                                                if (current == null || findContainingPieceAtPoint(worldTap, current.entities, 2.5f) == null) {
+                                                if (findContainingPieceAtPoint(rawTap, current.entities, 2.5f) == null) {
                                                     statusText = "起点必须在裁片内部"
                                                 } else {
-                                                    pendingShapeAnchor = worldTap
-                                                    pendingShapeDirEnd = Pt2D(worldTap.x + 10f, worldTap.y + 10f)
+                                                    pendingShapeAnchor = rawTap
+                                                    pendingShapeDirEnd = Pt2D(rawTap.x + 80f, rawTap.y + 80f)
                                                     shapeWidthInput = ""
                                                     shapeHeightInput = ""
                                                     shapeRadiusInput = ""
@@ -7114,28 +7315,79 @@ class MainActivity : ComponentActivity() {
                                                     showShapeSizeDialog = true
                                                 }
                                             }
-                                            LineToolSubMode.DIVIDE,
-                                            LineToolSubMode.REMOVE_BY_TAP -> Unit
+                                            else -> Unit
                                         }
                                     }
                                     CanvasTool.TEXT_TOOL -> {
-                                        pendingTextAnchor = worldTap
+                                        pendingTextAnchor = rawTap
                                         textInputContent = ""
                                         showInputTextDialog = true
                                     }
-                                    CanvasTool.MEASURE -> Unit
+                                    else -> Unit
                                 }
                             },
                             onSelectEntity = { id ->
-                                selectedId = id
-                                selectedControlIdx = null
-                                selectedPointIndices = emptySet()
                                 if (id >= 0) {
                                     val ent = model?.entities?.firstOrNull { it.id == id }
-                                    statusText = if (ent != null) {
-                                        "已选中 #${ent.id} [${ent.layer}] (${ent.lineStyle.label})"
+                                    if (activeTool == CanvasTool.POINT_LINE_TOOL && activeLineSubMode == LineToolSubMode.MOVE_LINE) {
+                                        val isPieceContour = ent != null && isOuterSolidEntity(ent)
+                                        if (isPieceContour) {
+                                            statusText = "移线仅移动线段/曲线，不能移动裁片轮廓"
+                                            return@CadCanvasView
+                                        }
+                                    }
+                                    selectedId = id
+                                    selectedControlIdx = null
+                                    selectedPointIndices = emptySet()
+                                    if (activeTool == CanvasTool.PIECE_TOOL) {
+                                        val currentM = model
+                                        if (currentM != null && ent != null) {
+                                            val outerPiece = if (ent is DxfEntity.PolylineEntity && ent.points.size >= 3 && isOuterSolidEntity(ent)) {
+                                                ent
+                                            } else {
+                                                ent.ownerPieceId?.let { oid ->
+                                                    currentM.entities.firstOrNull { it.id == oid && it is DxfEntity.PolylineEntity } as? DxfEntity.PolylineEntity
+                                                }
+                                            }
+                                            if (outerPiece != null) {
+                                                val nextOuter = if (outerPiece.id in selectedOuterPieceIds) {
+                                                    selectedOuterPieceIds - outerPiece.id
+                                                } else {
+                                                    selectedOuterPieceIds + outerPiece.id
+                                                }
+                                                rebuildPieceSelectionFromOuterIds(currentM, nextOuter)
+                                            } else {
+                                                val grp = collectPieceGroupIds(currentM.entities, ent)
+                                                lockedPieceGroupIds = grp
+                                                transformPivot = computeGroupAnchor(currentM.entities, grp)
+                                                statusText = "已锁定图元 #$id 及关联特征（共 ${grp.size} 项）"
+                                            }
+                                        }
                                     } else {
-                                        "已选中图元 #$id"
+                                        lockedPieceGroupIds = emptySet()
+                                        transformPivot = null
+                                        statusText = if (ent != null) {
+                                            "已选中 #${ent.id} (${ent.layer})"
+                                        } else {
+                                            "已选中图元 #$id"
+                                        }
+                                    }
+                                } else {
+                                    if (activeTool == CanvasTool.PIECE_TOOL) {
+                                        if (activePieceSubMode == PieceToolSubMode.SELECT_PIECE) {
+                                            selectedId = -1
+                                            selectedOuterPieceIds = emptySet()
+                                            lockedPieceGroupIds = emptySet()
+                                            transformPivot = null
+                                            statusText = "选裁片：第一次点选择，第二次点取消选择，可多选"
+                                        }
+                                    } else {
+                                        selectedId = -1
+                                        selectedControlIdx = null
+                                        selectedPointIndices = emptySet()
+                                        lockedPieceGroupIds = emptySet()
+                                        transformPivot = null
+                                        statusText = "未选中图元"
                                     }
                                 }
                             },
@@ -7144,7 +7396,7 @@ class MainActivity : ComponentActivity() {
                             pieceFillAlpha = pieceFillAlpha,
                             showEndpoints = showEndpoints,
                             snapEnabled = snapEnabled,
-                            snapRadiusPx = currentSnapRadiusPx,
+                            snapRadiusPx = snapRadiusValue.toFloat(),
                             activeTool = activeTool,
                             activeLineSubMode = activeLineSubMode,
                             shapeDragStart = shapeDragStart,
@@ -7171,12 +7423,9 @@ class MainActivity : ComponentActivity() {
                             onShapeSecondFingerPrompt = { p1, p2 ->
                                 pendingShapeAnchor = p1
                                 pendingShapeDirEnd = p2
-                                val dx = abs(p2.x - p1.x)
-                                val dy = abs(p2.y - p1.y)
-                                val r = hypot(p2.x - p1.x, p2.y - p1.y)
-                                shapeWidthInput = if (dx > 0.1f) String.format(Locale.US, "%.1f", dx) else ""
-                                shapeHeightInput = if (dy > 0.1f) String.format(Locale.US, "%.1f", dy) else ""
-                                shapeRadiusInput = if (r > 0.1f) String.format(Locale.US, "%.1f", r) else ""
+                                shapeWidthInput = ""
+                                shapeHeightInput = ""
+                                shapeRadiusInput = ""
                                 shapePerimeterInput = ""
                                 shapeSidesInput = "6"
                                 showShapeSizeDialog = true
@@ -7194,10 +7443,14 @@ class MainActivity : ComponentActivity() {
                                 } else {
                                     selectedPointIndices + idx
                                 }
-                                statusText = "移动点：已选 ${selectedPointIndices.size} 个点（单击可多选，双击输数值）"
+                                statusText = "已选 ${selectedPointIndices.size} 个点（可拖移或双击按数值移动）"
                             },
-                            onTapAddControlPoint = ::handleTapAddControlPoint,
-                            onTapRemoveControlPoint = ::handleTapRemoveControlPoint,
+                            onTapAddControlPoint = { tapWorld, hitTol ->
+                                handleTapAddControlPoint(tapWorld, hitTol)
+                            },
+                            onTapRemoveControlPoint = { tapWorld, hitR ->
+                                handleTapRemoveControlPoint(tapWorld, hitR)
+                            },
                             activeDrawColor = activeColorPreset.color,
                             activeLineThickness = activeLineThickness,
                             measureStart = measureStart,
@@ -7210,58 +7463,72 @@ class MainActivity : ComponentActivity() {
                             unitLabel = currentUnit.label,
                             onMeasurePoint = { pt, hitSnap ->
                                 snappedPoint = if (hitSnap) pt else null
-                                showMeasuredLabels = true
-                                if (measureStart == null || measureEnd != null) {
+                                if (measureStart == null || (measureStart != null && measureEnd != null)) {
                                     measureStart = pt
                                     measureEnd = null
-                                    statusText = "已选第 1 点，请点第 2 点"
+                                    statusText = "测量起点: (${String.format(Locale.US, "%.1f", pt.x)}, ${String.format(Locale.US, "%.1f", pt.y)})"
                                 } else {
+                                    val startPt = measureStart!!
                                     measureEnd = pt
-                                    val d = hypot(pt.x - measureStart!!.x, pt.y - measureStart!!.y)
-                                    statusText = String.format(Locale.US, "两点距离: %.2f %s", d, currentUnit.label)
+                                    val dist = hypot(pt.x - startPt.x, pt.y - startPt.y)
+                                    measuredSegments = measuredSegments + MeasuredSegmentRef(
+                                        entityId = -1,
+                                        segIndex = -1,
+                                        pathPoints = listOf(startPt, pt),
+                                        length = dist,
+                                        labelPrefix = ""
+                                    )
+                                    statusText = String.format(Locale.US, "两点距离: %.2f %s", dist, currentUnit.label)
                                 }
                             },
-                            onMeasureSegmentClick = { seg ->
-                                showMeasuredLabels = true
-                                val existingIdx = measuredSegments.indexOfFirst {
-                                    it.entityId == seg.entityId && it.segIndex == seg.segIndex
+                            onMeasureSegmentClick = { segRef ->
+                                val already = measuredSegments.any {
+                                    it.entityId == segRef.entityId &&
+                                        it.segIndex == segRef.segIndex &&
+                                        abs(it.length - segRef.length) < 1e-3f
                                 }
-                                if (existingIdx >= 0) {
-                                    measuredSegments = measuredSegments.toMutableList().apply { removeAt(existingIdx) }
-                                    statusText = "已取消该段显示（当前标注 ${measuredSegments.size} 段）"
+                                if (already) {
+                                    measuredSegments = measuredSegments.filterNot {
+                                        it.entityId == segRef.entityId &&
+                                            it.segIndex == segRef.segIndex &&
+                                            abs(it.length - segRef.length) < 1e-3f
+                                    }
+                                    statusText = "已取消该线长度标注"
                                 } else {
-                                    measuredSegments = measuredSegments + seg
+                                    measuredSegments = measuredSegments + segRef
                                     statusText = String.format(
                                         Locale.US,
-                                        "%s%.2f %s（已标注 ${measuredSegments.size} 段）",
-                                        seg.labelPrefix,
-                                        seg.length,
+                                        "%s%.2f %s",
+                                        segRef.labelPrefix,
+                                        segRef.length,
                                         currentUnit.label
                                     )
                                 }
                             },
                             onMeasureAreaClick = { areaRef ->
-                                showMeasuredLabels = true
-                                val existingIdx = measuredAreas.indexOfFirst { it.id == areaRef.id }
-                                if (existingIdx >= 0) {
-                                    measuredAreas = measuredAreas.toMutableList().apply { removeAt(existingIdx) }
-                                    statusText = "已取消面积标注（当前 ${measuredAreas.size} 块）"
+                                val already = measuredAreas.any { it.id == areaRef.id }
+                                if (already) {
+                                    measuredAreas = measuredAreas.filterNot { it.id == areaRef.id }
+                                    statusText = "已取消该区域面积标注"
                                 } else {
                                     measuredAreas = measuredAreas + areaRef
-                                    statusText = "${areaRef.label}（已标注 ${measuredAreas.size} 块）"
+                                    statusText = areaRef.label
                                 }
                             },
-                            onDivideSegmentClick = { seg ->
-                                pendingDivideSegment = seg
+                            onDivideSegmentClick = { segRef ->
+                                pendingDivideSegment = segRef
+                                pendingDivideTwoPtEnd = null
                                 divideCountInput = "2"
                                 showDivideDialog = true
                             },
                             onDivideTwoPointTap = { pt, hitSnap ->
                                 snappedPoint = if (hitSnap) pt else null
-                                if (divideTwoPtStart == null) {
+                                val p1 = divideTwoPtStart
+                                if (p1 == null) {
                                     divideTwoPtStart = pt
-                                    statusText = "已选第 1 点，请点第 2 点"
+                                    statusText = "等分：已选第 1 点，请点选第 2 点"
                                 } else {
+                                    pendingDivideSegment = null
                                     pendingDivideTwoPtEnd = pt
                                     divideCountInput = "2"
                                     showDivideDialog = true
@@ -7269,76 +7536,77 @@ class MainActivity : ComponentActivity() {
                             },
                             drawPoints = drawPoints,
                             onDrawPoint = { pt, hitSnap ->
-                                val current = model
-                                snappedPoint = if (hitSnap) pt else null
-
-                                val pDist = pendingPolylineDist
-                                if (drawPoints.isEmpty() && pDist != null) {
-                                    val pA = pendingPolylineStartA
-                                    if (pA == null) {
-                                        if (!hitSnap) {
-                                            statusText = "请先点击一个端点作为起点"
-                                        } else {
-                                            pendingPolylineStartA = pt
-                                            statusText = "已选起点，请点击同边另一端点确定方向"
-                                        }
-                                    } else {
-                                        val dx = pt.x - pA.x
-                                        val dy = pt.y - pA.y
-                                        val len = hypot(dx, dy)
-                                        if (len <= 1e-4f) {
-                                            statusText = "请点击另一侧端点以确定方向"
-                                        } else {
-                                            val startPt = Pt2D(pA.x + (dx / len) * pDist, pA.y + (dy / len) * pDist)
-                                            drawPoints = listOf(startPt)
-                                            pendingPolylineDist = null
-                                            pendingPolylineStartA = null
-                                            pendingPolylineStartB = null
-                                            statusText = String.format(Locale.US, "已从端点偏移 %.2f %s 生成折线起点，请继续点选或点完成", pDist, currentUnit.label)
-                                        }
-                                    }
-                                } else {
-                                    if (drawPoints.isEmpty() && (current == null || findContainingPieceAtPoint(pt, current.entities, 2.5f) == null)) {
-                                        statusText = "起点必须在裁片内部"
-                                        return@CadCanvasView
-                                    }
-                                    drawPoints = drawPoints + pt
-                                    statusText = "已选 ${drawPoints.size} 个点（双击输入尺寸，点完成保存）"
+                                val currentM = model ?: return@CadCanvasView
+                                if (drawPoints.isEmpty() && findContainingPieceAtPoint(pt, currentM.entities, 2.5f) == null) {
+                                    statusText = "起点必须在裁片内部"
+                                    return@CadCanvasView
                                 }
+                                if (drawPoints.size == 1 && pendingPolylineDist == null) {
+                                    val pA = drawPoints[0]
+                                    drawPoints = drawPoints + pt
+                                    snappedPoint = if (hitSnap) pt else null
+                                    pendingPolylineStartA = pA
+                                    pendingPolylineStartB = pt
+                                    drawLengthInput = ""
+                                    drawDxInput = ""
+                                    drawDyInput = ""
+                                    showDrawDimensionDialog = true
+                                    return@CadCanvasView
+                                }
+                                snappedPoint = if (hitSnap) pt else null
+                                drawPoints = drawPoints + pt
+                                statusText = "折线已添加点 #${drawPoints.size}（点“完成”生成）"
                             },
                             onEditDragStart = {
-                                val current = model ?: return@CadCanvasView
-                                undoStack = undoStack + current
-                                redoStack = emptyList()
+                                val currentM = model
+                                if (currentM != null) {
+                                    undoStack = undoStack + currentM
+                                    redoStack = emptyList()
+                                }
                             },
                             onEditControlSelect = { idx ->
                                 selectedControlIdx = idx
-                                statusText = "已选控制点 #${idx + 1}（拖动调位置，双击切弧点/折点）"
+                                statusText = "已选中控制点 #${idx + 1}（拖动改位置，双击变弧点）"
                             },
-                            onEditControlMove = { idx, newPt ->
-                                val current = model ?: return@CadCanvasView
-                                val updatedEntities = current.entities.map { ent ->
-                                    if (ent.id == selectedId && ent is DxfEntity.PolylineEntity) {
-                                        val baseCtrl = if (ent.controlPoints.isNotEmpty()) {
-                                            ent.controlPoints.toMutableList()
-                                        } else {
-                                            ent.points.toMutableList()
-                                        }
-                                        val baseFlags = List(baseCtrl.size) { i ->
-                                            ent.arcControlFlags.getOrElse(i) { false }
-                                        }
-                                        if (idx in baseCtrl.indices) {
-                                            baseCtrl[idx] = newPt
-                                        }
-                                        rebuildEditedPolyline(ent, baseCtrl, baseFlags)
+                            onEditControlMove = { idx, newWorldPt ->
+                                val currentM = model ?: return@CadCanvasView
+                                val targetPoly = currentM.entities.firstOrNull {
+                                    it.id == selectedId && it is DxfEntity.PolylineEntity
+                                } as? DxfEntity.PolylineEntity ?: return@CadCanvasView
+                                val baseCtrl = if (targetPoly.controlPoints.isNotEmpty()) {
+                                    targetPoly.controlPoints.toMutableList()
+                                } else {
+                                    targetPoly.points.toMutableList()
+                                }
+                                if (idx !in baseCtrl.indices) return@CadCanvasView
+                                val baseFlags = MutableList(baseCtrl.size) { i ->
+                                    targetPoly.arcControlFlags.getOrElse(i) { false }
+                                }
+                                baseCtrl[idx] = newWorldPt
+                                selectedControlIdx = idx
+                                val rebuilt = rebuildEditedPolyline(targetPoly, baseCtrl, baseFlags)
+                                val updatedEntities = currentM.entities.map {
+                                    if (it.id == targetPoly.id) rebuilt else it
+                                }
+                                model = currentM.copy(entities = updatedEntities)
+                            },
+                            onEditEntityMoveDelta = { wdx, wdy ->
+                                val currentM = model ?: return@CadCanvasView
+                                if (selectedId < 0) return@CadCanvasView
+                                val updatedEntities = currentM.entities.map { ent ->
+                                    if (ent.id == selectedId) {
+                                        transformEntity(
+                                            ent = ent,
+                                            dx = wdx,
+                                            dy = wdy,
+                                            pivot = Pt2D(0f, 0f),
+                                            angleDeg = 0f
+                                        )
                                     } else {
                                         ent
                                     }
                                 }
-                                model = current.copy(entities = updatedEntities)
-                            },
-                            onEditEntityMoveDelta = { dx, dy ->
-                                moveSelectedLineEntityByDelta(dx, dy, recordUndo = false)
+                                model = currentM.copy(entities = updatedEntities)
                             },
                             onToggleControlArcPoint = { idx ->
                                 toggleControlArcAtIndex(idx)
@@ -7347,66 +7615,107 @@ class MainActivity : ComponentActivity() {
                             transformPivot = transformPivot,
                             alignPickMode = alignPickMode,
                             alignPts = alignPts,
-                            onAlignPointPicked = { pt ->
-                                val next = alignPts + pt
-                                alignPts = next
-                                when (next.size) {
-                                    1 -> statusText = "定位：已选第 1 点（源点1）"
-                                    2 -> statusText = "定位：已选第 2 点（源点2），请点目标点 3"
-                                    3 -> statusText = "定位：已选第 3 点（目标点1），请点目标点 4"
-                                    4 -> applyTwoPointAlignment(next)
+                            onAlignPointPicked = { pickedPt ->
+                                val nextPts = alignPts + pickedPt
+                                alignPts = nextPts
+                                when (nextPts.size) {
+                                    1 -> statusText = "定位 [1/4]：已选本裁片第 1 点，请点选本裁片第 2 点"
+                                    2 -> statusText = "定位 [2/4]：已选本裁片第 2 点，请点选目标第 1 点"
+                                    3 -> statusText = "定位 [3/4]：已选目标第 1 点，请点选目标第 2 点"
+                                    4 -> {
+                                        val currentM = model
+                                        val groupIds = if (lockedPieceGroupIds.isNotEmpty()) {
+                                            lockedPieceGroupIds
+                                        } else if (selectedId >= 0) {
+                                            setOf(selectedId)
+                                        } else {
+                                            emptySet()
+                                        }
+                                        if (currentM != null && groupIds.isNotEmpty()) {
+                                            val p1 = nextPts[0]
+                                            val p2 = nextPts[1]
+                                            val t1 = nextPts[2]
+                                            val t2 = nextPts[3]
+                                            val ang1 = atan2((p2.y - p1.y).toDouble(), (p2.x - p1.x).toDouble())
+                                            val ang2 = atan2((t2.y - t1.y).toDouble(), (t2.x - t1.x).toDouble())
+                                            val rotDeg = Math.toDegrees(ang2 - ang1).toFloat()
+
+                                            val shadowed = ensureShadowSnapshotForGroup(currentM, groupIds)
+                                            val rotatedEntities = shadowed.entities.map { ent ->
+                                                if (ent.id in groupIds) {
+                                                    transformEntity(ent, 0f, 0f, p1, rotDeg)
+                                                } else {
+                                                    ent
+                                                }
+                                            }
+                                            val p1Rotated = rotatePointAround(p1, p1, rotDeg)
+                                            val dx = t1.x - p1Rotated.x
+                                            val dy = t1.y - p1Rotated.y
+                                            val finalEntities = rotatedEntities.map { ent ->
+                                                if (ent.id in groupIds) {
+                                                    transformEntity(ent, dx, dy, Pt2D(0f, 0f), 0f)
+                                                } else {
+                                                    ent
+                                                }
+                                            }
+                                            val b = computeBounds(finalEntities)
+                                            commitModelChange(
+                                                shadowed.copy(
+                                                    entities = finalEntities,
+                                                    minX = b[0],
+                                                    minY = b[1],
+                                                    maxX = b[2],
+                                                    maxY = b[3]
+                                                )
+                                            )
+                                            transformPivot = computeGroupAnchor(finalEntities, groupIds)
+                                            statusText = String.format(Locale.US, "定位完成（旋转 %.1f° 并对齐）", rotDeg)
+                                        }
+                                        alignPickMode = false
+                                        alignPts = emptyList()
+                                    }
                                 }
                             },
                             pointToPointPts = pointToPointPts,
-                            onPointToPointPicked = { pt ->
-                                val next = pointToPointPts + pt
-                                pointToPointPts = next
-                                if (next.size == 1) {
-                                    statusText = "点平移：已选起点，请点选目标位置（端点自动吸附）"
-                                } else if (next.size >= 2) {
-                                    applyPointToPointTranslation(next[0], next[1])
+                            onPointToPointPicked = { pickedPt ->
+                                val nextPts = pointToPointPts + pickedPt
+                                pointToPointPts = nextPts
+                                if (nextPts.size == 1) {
+                                    statusText = "点平移 [1/2]：已选起始点，请点选目标位置"
+                                } else if (nextPts.size >= 2) {
+                                    val pStart = nextPts[0]
+                                    val pTarget = nextPts[1]
+                                    moveGroupByDelta(pTarget.x - pStart.x, pTarget.y - pStart.y)
+                                    pointToPointPts = emptyList()
                                 }
                             },
                             onPieceDragStart = {
-                                val current = model ?: return@CadCanvasView
-                                undoStack = undoStack + current
-                                redoStack = emptyList()
-                                pieceDragRecorded = true
-                            },
-                            onPieceDragDelta = { dx, dy ->
                                 if (!pieceDragRecorded) {
-                                    val current = model
-                                    if (current != null) {
-                                        undoStack = undoStack + current
+                                    val currentM = model
+                                    if (currentM != null) {
+                                        undoStack = undoStack + currentM
                                         redoStack = emptyList()
                                         pieceDragRecorded = true
                                     }
                                 }
-                                applyPieceTransform(dx = dx, dy = dy, angleDeg = 0f, recordUndo = false)
+                            },
+                            onPieceDragDelta = { wdx, wdy ->
+                                moveGroupByDelta(wdx, wdy, recordUndo = false)
                             },
                             onPieceRotateDelta = { deltaDeg ->
-                                if (!pieceDragRecorded) {
-                                    val current = model
-                                    if (current != null) {
-                                        undoStack = undoStack + current
-                                        redoStack = emptyList()
-                                        pieceDragRecorded = true
-                                    }
-                                }
-                                applyPieceTransform(dx = 0f, dy = 0f, angleDeg = deltaDeg, recordUndo = false)
+                                rotateGroupByAngle(deltaDeg, recordUndo = false)
                             },
                             snappedPoint = snappedPoint,
-                            fitCounter = fitCounter,
-                            modifier = Modifier.fillMaxSize()
+                            fitCounter = fitCounter
                         )
 
-                        // 顶部四枚胶囊按钮栏（完全还原第2张图样式与位置）
+                        // 顶部工具栏：打开 / 单位 / 居中 / 另存
                         Column(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .fillMaxWidth()
                                 .statusBarsPadding()
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Row(
@@ -7416,102 +7725,82 @@ class MainActivity : ComponentActivity() {
                             ) {
                                 Button(
                                     onClick = {
-                                        openFileLauncher.launch(arrayOf("*/*"))
+                                        openDxfLauncher.launch(arrayOf("*/*"))
                                     },
-                                    shape = RoundedCornerShape(18.dp),
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4F46E5)),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(34.dp)
+                                    shape = RoundedCornerShape(16.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFF4F46E5),
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier.weight(1f).height(38.dp)
                                 ) {
-                                    Text("打开", fontSize = 12.sp, maxLines = 1, softWrap = false)
+                                    Text("打开", fontSize = 11.sp, maxLines = 1, softWrap = false)
                                 }
 
                                 Button(
                                     onClick = {
-                                        val nextUnit = currentUnit.next()
-                                        val current = model
-                                        if (current != null) {
-                                            val ratio = currentUnit.mmFactor / nextUnit.mmFactor
-                                            model = scaleModel(current, ratio)
-                                            undoStack = undoStack.map { scaleModel(it, ratio) }
-                                            redoStack = redoStack.map { scaleModel(it, ratio) }
-                                            allInitialEntities = scaleModel(
-                                                DxfModel(allInitialEntities.values.toList(), 0f, 0f, 100f, 100f),
-                                                ratio
-                                            ).entities.associateBy { it.id }
-                                            measuredSegments = measuredSegments.map {
-                                                it.copy(
-                                                    pathPoints = it.pathPoints.map { p -> Pt2D(p.x * ratio, p.y * ratio) },
-                                                    length = it.length * ratio
-                                                )
-                                            }
-                                            measuredAreas = measuredAreas.map {
-                                                val newArea = it.area * ratio * ratio
-                                                val dispArea = if (nextUnit == LengthUnit.CM) newArea / 100f else newArea
-                                                it.copy(
-                                                    polygonPoints = it.polygonPoints.map { p -> Pt2D(p.x * ratio, p.y * ratio) },
-                                                    area = newArea,
-                                                    label = String.format(Locale.US, "面积 %.2f %s²", dispArea, nextUnit.label)
-                                                )
-                                            }
-                                            measureStart = measureStart?.let { Pt2D(it.x * ratio, it.y * ratio) }
-                                            measureEnd = measureEnd?.let { Pt2D(it.x * ratio, it.y * ratio) }
-                                            divideTwoPtStart = divideTwoPtStart?.let { Pt2D(it.x * ratio, it.y * ratio) }
-                                            dividedMarkers = dividedMarkers.map { dm ->
-                                                dm.copy(
-                                                    p1 = dm.p1?.let { Pt2D(it.x * ratio, it.y * ratio) },
-                                                    p2 = dm.p2?.let { Pt2D(it.x * ratio, it.y * ratio) }
-                                                )
-                                            }
-                                            transformPivot = transformPivot?.let { Pt2D(it.x * ratio, it.y * ratio) }
-                                            fitCounter++
+                                        val nextU = currentUnit.next()
+                                        val ratio = currentUnit.mmFactor / nextU.mmFactor
+                                        currentUnit = nextU
+                                        model = model?.let { scaleModel(it, ratio) }
+                                        allInitialEntities = allInitialEntities.mapValues { (_, v) ->
+                                            scaleModel(DxfModel(listOf(v), 0f, 0f, 1f, 1f), ratio).entities.first()
                                         }
-                                        currentUnit = nextUnit
-                                        statusText = "已切换单位为 ${nextUnit.label} 并居中显示"
+                                        seamWidthInput = String.format(Locale.US, "%.1f", seamAllowanceMm / nextU.mmFactor)
+                                        statusText = "单位已切换为 ${nextU.label}"
                                     },
-                                    shape = RoundedCornerShape(18.dp),
-                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xCC1E293B)),
-                                    modifier = Modifier
-                                        .weight(1.1f)
-                                        .height(34.dp)
+                                    shape = RoundedCornerShape(16.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xCC1E293B),
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier.weight(1f).height(38.dp)
                                 ) {
-                                    Text("单位:${currentUnit.label}", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                                    Text(
+                                        text = "单位:${currentUnit.label}",
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
 
                                 Button(
-                                    onClick = { fitCounter++ },
+                                    onClick = {
+                                        fitCounter++
+                                        statusText = "已居中显示"
+                                    },
                                     enabled = model != null,
-                                    shape = RoundedCornerShape(18.dp),
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                    shape = RoundedCornerShape(16.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                                     colors = ButtonDefaults.buttonColors(
-                                        containerColor = Color(0xFF7C3AED),
-                                        disabledContainerColor = Color(0x881E293B)
+                                        containerColor = Color(0xCC1E293B),
+                                        contentColor = Color.White,
+                                        disabledContainerColor = Color(0x881E293B),
+                                        disabledContentColor = Color(0xFF64748B)
                                     ),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(34.dp)
+                                    modifier = Modifier.weight(1f).height(38.dp)
                                 ) {
-                                    Text("居中", fontSize = 12.sp, maxLines = 1, softWrap = false)
+                                    Text("居中", fontSize = 11.sp, maxLines = 1, softWrap = false)
                                 }
 
                                 Box(modifier = Modifier.weight(1f)) {
                                     Button(
                                         onClick = { saveAsMenuExpanded = true },
                                         enabled = model != null,
-                                        shape = RoundedCornerShape(18.dp),
-                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                        shape = RoundedCornerShape(16.dp),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                                         colors = ButtonDefaults.buttonColors(
-                                            containerColor = Color(0xFF0284C7),
-                                            disabledContainerColor = Color(0x881E293B)
+                                            containerColor = Color(0xCC1E293B),
+                                            contentColor = Color.White,
+                                            disabledContainerColor = Color(0x881E293B),
+                                            disabledContentColor = Color(0xFF64748B)
                                         ),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(34.dp)
+                                        modifier = Modifier.fillMaxWidth().height(38.dp)
                                     ) {
-                                        Text("另存", fontSize = 12.sp, maxLines = 1, softWrap = false)
+                                        Text("另存", fontSize = 11.sp, maxLines = 1, softWrap = false)
                                     }
 
                                     DropdownMenu(
@@ -7519,24 +7808,24 @@ class MainActivity : ComponentActivity() {
                                         onDismissRequest = { saveAsMenuExpanded = false }
                                     ) {
                                         DropdownMenuItem(
-                                            text = { Text("另存为 DXF (1:1)") },
+                                            text = { Text("另存为 DXF") },
                                             onClick = {
                                                 saveAsMenuExpanded = false
-                                                saveDxfLauncher.launch("${currentBaseFileName}_edited.dxf")
+                                                exportDxfLauncher.launch("${currentBaseFileName}_edited.dxf")
                                             }
                                         )
                                         DropdownMenuItem(
-                                            text = { Text("另存为 GERBER ZIP") },
+                                            text = { Text("另存为 Gerber ZIP") },
                                             onClick = {
                                                 saveAsMenuExpanded = false
-                                                saveZipLauncher.launch("${currentBaseFileName}_gerber.zip")
+                                                exportZipLauncher.launch("${currentBaseFileName}_edited.zip")
                                             }
                                         )
                                         DropdownMenuItem(
-                                            text = { Text("导出 1:1 比例 PDF") },
+                                            text = { Text("另存为 PDF (1:1)") },
                                             onClick = {
                                                 saveAsMenuExpanded = false
-                                                savePdfLauncher.launch("${currentBaseFileName}_1to1.pdf")
+                                                exportPdfLauncher.launch("${currentBaseFileName}_1to1.pdf")
                                             }
                                         )
                                     }
@@ -7545,436 +7834,491 @@ class MainActivity : ComponentActivity() {
 
                             Text(
                                 text = statusText,
-                                color = Color(0xFFE2E8F0),
+                                color = Color(0xFFCBD5E1),
                                 fontSize = 11.sp,
-                                maxLines = 1,
+                                maxLines = 2,
+                                softWrap = true,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 6.dp)
+                                modifier = Modifier.padding(horizontal = 4.dp)
                             )
                         }
 
-                        // 左侧浮动工具列（还原第2张图：裁片工具、点线工具、测量、文字 + 点线展开属性）
+                        // 左侧主工具栏 + 颜色/线粗 + 虚线/实线/波浪线/箭头线（在颜色选择工具下面）
                         Column(
                             modifier = Modifier
                                 .align(Alignment.CenterStart)
-                                .padding(start = 8.dp)
-                                .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                                .padding(start = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                            horizontalAlignment = Alignment.Start
                         ) {
-                            FloatingToolButton(
-                                label = "裁片工具",
-                                active = activeTool == CanvasTool.PIECE_TOOL,
-                                activeColor = Color(0xFF0284C7)
-                            ) {
-                                finishCurrentDrawing()
-                                activeTool = CanvasTool.PIECE_TOOL
-                                activePieceSubMode = PieceToolSubMode.SELECT_PIECE
-                                alignPickMode = false
-                                alignPts = emptyList()
-                                pointToPointPts = emptyList()
-                                pieceDragRecorded = false
-                                val current = model
-                                if (current != null && selectedId >= 0 && selectedOuterPieceIds.isEmpty()) {
-                                    val anchor = current.entities.firstOrNull { it.id == selectedId }
-                                    if (anchor != null && isOuterSolidEntity(anchor)) {
-                                        rebuildPieceSelectionFromOuterIds(current, setOf(anchor.id))
-                                    }
+                            CanvasTool.entries.forEach { tool ->
+                                val label = when (tool) {
+                                    CanvasTool.PIECE_TOOL -> "裁片工具"
+                                    CanvasTool.POINT_LINE_TOOL -> "点线工具"
+                                    CanvasTool.MEASURE -> "测量"
+                                    CanvasTool.TEXT_TOOL -> "文字"
                                 }
-                                statusText = "裁片工具：第一次点选择，第二次点取消选择，可多选"
-                            }
-
-                            FloatingToolButton(
-                                label = "点线工具",
-                                active = activeTool == CanvasTool.POINT_LINE_TOOL,
-                                activeColor = Color(0xFF0284C7)
-                            ) {
-                                activeTool = CanvasTool.POINT_LINE_TOOL
-                                activeLineSubMode = LineToolSubMode.SELECT_LINE
-                                lockedPieceGroupIds = emptySet()
-                                alignPickMode = false
-                                alignPts = emptyList()
-                                pointToPointPts = emptyList()
-                                statusText = "点线工具：可选择并编辑单条线段与控制点"
-                            }
-
-                            FloatingToolButton(
-                                label = "测量",
-                                active = activeTool == CanvasTool.MEASURE,
-                                activeColor = Color(0xFF059669)
-                            ) {
-                                finishCurrentDrawing()
-                                activeTool = CanvasTool.MEASURE
-                                showMeasuredLabels = true
-                                measureStart = null
-                                measureEnd = null
-                                statusText = "测量：选择两点测量、线测量或测量面积"
-                            }
-
-                            FloatingToolButton(
-                                label = "文字",
-                                active = activeTool == CanvasTool.TEXT_TOOL,
-                                activeColor = Color(0xFF0284C7)
-                            ) {
-                                finishCurrentDrawing()
-                                activeTool = CanvasTool.TEXT_TOOL
-                                showTexts = true
-                                statusText = "文字工具：已显示所有文字（双击画布输入新增文字）"
-                            }
-
-                            if (activeTool == CanvasTool.POINT_LINE_TOOL) {
                                 FloatingToolButton(
-                                    label = activeLineThickness.label,
-                                    active = false,
-                                    activeColor = Color(0xFF0284C7)
-                                ) {
-                                    applyLineThicknessToSelectedOrActive(activeLineThickness.next())
-                                }
-
-                                FloatingToolButton(
-                                    label = "●${activeColorPreset.label}",
-                                    active = false,
-                                    activeColor = Color(0xFF0284C7)
-                                ) {
-                                    showColorPaletteDialog = true
-                                }
-
-                                PolylineLineStyle.entries.forEach { style ->
-                                    FloatingToolButton(
-                                        label = style.label,
-                                        active = activePolylineLineStyle == style,
-                                        activeColor = Color(0xFF0284C7)
-                                    ) {
-                                        applyLineStyleToSelectedEntity(style)
-                                    }
-                                }
-                            }
-                        }
-
-                        // 右侧浮动子工具列（还原第2张图样式，并补齐测量右侧子工具栏）
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.CenterEnd)
-                                .padding(end = 8.dp)
-                                .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            when (activeTool) {
-                                CanvasTool.PIECE_TOOL -> {
-                                    FloatingToolButton(
-                                        label = "完成",
-                                        active = true,
-                                        activeColor = Color(0xFF16A34A)
-                                    ) {
-                                        selectedId = -1
-                                        selectedOuterPieceIds = emptySet()
-                                        lockedPieceGroupIds = emptySet()
-                                        transformPivot = null
+                                    label = label,
+                                    active = activeTool == tool,
+                                    activeColor = Color(0xFF0284C7),
+                                    onClick = {
+                                        activeTool = tool
                                         alignPickMode = false
                                         alignPts = emptyList()
                                         pointToPointPts = emptyList()
-                                        shapeDragStart = null
-                                        shapeDragCurrent = null
-                                        activePieceSubMode = PieceToolSubMode.SELECT_PIECE
-                                        statusText = "已完成当前裁片操作"
-                                    }
-
-                                    PieceToolSubMode.entries.forEach { pMode ->
-                                        val isSubActive = activePieceSubMode == pMode
-                                        val needsSelection = pMode == PieceToolSubMode.ROTATE_PIECE ||
-                                            pMode == PieceToolSubMode.FLIP_PIECE ||
-                                            pMode == PieceToolSubMode.POINT_TO_POINT ||
-                                            pMode == PieceToolSubMode.ALIGN_PIECE
-                                        FloatingToolButton(
-                                            label = pMode.label,
-                                            active = isSubActive,
-                                            activeColor = Color(0xFF0284C7),
-                                            enabled = !needsSelection || hasSelectedPiece
-                                        ) {
-                                            activePieceSubMode = pMode
-                                            alignPickMode = (pMode == PieceToolSubMode.ALIGN_PIECE)
-                                            alignPts = emptyList()
-                                            pointToPointPts = emptyList()
-                                            shapeDragStart = null
-                                            shapeDragCurrent = null
-                                            statusText = when (pMode) {
-                                                PieceToolSubMode.SELECT_PIECE ->
-                                                    "选裁片：第一次点选择，第二次点取消选择，可多选"
-                                                PieceToolSubMode.ROTATE_PIECE ->
-                                                    "旋转：单指拖动旋转，点击设中心点，双击选角度"
-                                                PieceToolSubMode.FLIP_PIECE ->
-                                                    "翻转：点击裁片或双击选择水平/垂直翻转"
-                                                PieceToolSubMode.POINT_TO_POINT ->
-                                                    "点平移：依次点击起点和目标点（端点自动吸附）"
-                                                PieceToolSubMode.ALIGN_PIECE ->
-                                                    "定位：依次点选源点1、源点2、目标点3、目标点4"
-                                                PieceToolSubMode.PIECE_RECTANGLE ->
-                                                    "矩形裁片：空白处单指拖拉，第二指或双击输长宽"
-                                                PieceToolSubMode.PIECE_CIRCLE ->
-                                                    "圆形裁片：空白处单指拖拉，第二指或双击输半径"
-                                                PieceToolSubMode.PIECE_POLYGON ->
-                                                    "多边形裁片：空白处单指拖拉，第二指或双击输边数与半径"
-                                                PieceToolSubMode.SEAM_ALLOWANCE ->
-                                                    String.format(
-                                                        Locale.US,
-                                                        "缝份(%.1f%s)：点单边加无缝对接缝，点中心加四周缝，双击改缝宽",
-                                                        seamAllowanceMm / currentUnit.mmFactor,
-                                                        currentUnit.label
-                                                    )
-                                            }
-                                        }
-                                    }
-
-                                    FloatingToolButton(
-                                        label = "删裁片",
-                                        active = false,
-                                        activeColor = Color(0xFFDC2626),
-                                        enabled = hasSelectedPiece
-                                    ) {
-                                        deleteSelectedPieces()
-                                    }
-                                }
-
-                                CanvasTool.POINT_LINE_TOOL -> {
-                                    FloatingToolButton(
-                                        label = "完成",
-                                        active = true,
-                                        activeColor = Color(0xFF16A34A)
-                                    ) {
-                                        finishCurrentDrawing()
-                                        shapeDragStart = null
-                                        shapeDragCurrent = null
                                         divideTwoPtStart = null
                                         pendingDivideTwoPtEnd = null
-                                        pendingAddPointDist = null
-                                        pendingAddPointEndpoint = null
-                                        pendingPolylineDist = null
-                                        pendingPolylineStartA = null
-                                        pendingPolylineStartB = null
-                                        activeLineSubMode = LineToolSubMode.SELECT_LINE
-                                        statusText = "已完成点线操作"
-                                    }
-
-                                    LineToolSubMode.entries.forEach { lMode ->
-                                        val isSubActive = activeLineSubMode == lMode
-                                        val requiresPoly = lMode == LineToolSubMode.REMOVE_BY_TAP || lMode == LineToolSubMode.MOVE_POINTS
-                                        val requiresAnySel = lMode == LineToolSubMode.MOVE_LINE
-                                        val isEnabled = when {
-                                            requiresPoly -> selectedPolyline != null
-                                            requiresAnySel -> selectedId >= 0
-                                            else -> true
-                                        }
-                                        FloatingToolButton(
-                                            label = lMode.label,
-                                            active = isSubActive,
-                                            activeColor = Color(0xFF0284C7),
-                                            enabled = isEnabled
-                                        ) {
-                                            if (lMode != LineToolSubMode.POLYLINE) {
-                                                finishCurrentDrawing()
+                                        when (tool) {
+                                            CanvasTool.PIECE_TOOL -> {
+                                                activePieceSubMode = PieceToolSubMode.SELECT_PIECE
+                                                if (selectedId >= 0) {
+                                                    val currentM = model
+                                                    val ent = currentM?.entities?.firstOrNull { it.id == selectedId }
+                                                    if (currentM != null && ent != null) {
+                                                        val outerPiece = if (ent is DxfEntity.PolylineEntity && ent.points.size >= 3 && isOuterSolidEntity(ent)) {
+                                                            ent
+                                                        } else {
+                                                            ent.ownerPieceId?.let { oid ->
+                                                                currentM.entities.firstOrNull { it.id == oid && it is DxfEntity.PolylineEntity } as? DxfEntity.PolylineEntity
+                                                            }
+                                                        }
+                                                        if (outerPiece != null) {
+                                                            rebuildPieceSelectionFromOuterIds(currentM, setOf(outerPiece.id))
+                                                        } else {
+                                                            val grp = collectPieceGroupIds(currentM.entities, ent)
+                                                            lockedPieceGroupIds = grp
+                                                            transformPivot = computeGroupAnchor(currentM.entities, grp)
+                                                        }
+                                                    }
+                                                }
+                                                statusText = "选裁片：第一次点选择，第二次点取消选择，可多选"
                                             }
-                                            activeLineSubMode = lMode
-                                            shapeDragStart = null
-                                            shapeDragCurrent = null
-                                            divideTwoPtStart = null
-                                            pendingDivideTwoPtEnd = null
-                                            pendingAddPointDist = null
-                                            pendingAddPointEndpoint = null
-                                            pendingPolylineDist = null
-                                            pendingPolylineStartA = null
-                                            pendingPolylineStartB = null
-                                            if (lMode != LineToolSubMode.MOVE_POINTS) {
-                                                selectedPointIndices = emptySet()
+                                            CanvasTool.POINT_LINE_TOOL -> {
+                                                lockedPieceGroupIds = emptySet()
+                                                transformPivot = null
+                                                activeLineSubMode = LineToolSubMode.SELECT_LINE
+                                                statusText = "点线工具：选择线 / 移线 / 折线 / 圆 / 矩形 / 多边形 / 等分 / 移动点 / 加减点"
                                             }
-                                            statusText = when (lMode) {
-                                                LineToolSubMode.SELECT_LINE ->
-                                                    "选择线：点选线条，拖动控制点，双击改点数或转弧点"
-                                                LineToolSubMode.MOVE_LINE ->
-                                                    "移线：单指拖动整条线，或双击输入移动距离"
-                                                LineToolSubMode.POLYLINE ->
-                                                    "折线：裁片内点选折点，双击输距离，点完成结束"
-                                                LineToolSubMode.CIRCLE ->
-                                                    "圆：裁片内单指拖拉，第二指或双击输半径"
-                                                LineToolSubMode.RECTANGLE ->
-                                                    "矩形：裁片内单指拖拉，第二指或双击输长宽"
-                                                LineToolSubMode.POLYGON ->
-                                                    "多边形：裁片内单指拖拉，第二指或双击输边数/周长"
-                                                LineToolSubMode.DIVIDE ->
-                                                    "等分：切换线上等分或两点等分"
-                                                LineToolSubMode.MOVE_POINTS ->
-                                                    "移动点：单击多选控制点，拖动或双击输距离"
-                                                LineToolSubMode.ADD_BY_TAP ->
-                                                    "增加点：点击线条加点，双击输入距端点距离"
-                                                LineToolSubMode.REMOVE_BY_TAP ->
-                                                    "删除点：直接点选控制点删除"
+                                            CanvasTool.MEASURE -> {
+                                                lockedPieceGroupIds = emptySet()
+                                                transformPivot = null
+                                                showMeasuredLabels = true
+                                                measureSubMode = MeasureSubMode.TWO_POINTS
+                                                statusText = "测量：点选两点测距，或切线长/面积"
+                                            }
+                                            CanvasTool.TEXT_TOOL -> {
+                                                lockedPieceGroupIds = emptySet()
+                                                transformPivot = null
+                                                showTexts = true
+                                                statusText = "文字：单击或双击画布输入文字"
                                             }
                                         }
                                     }
+                                )
+                            }
 
-                                    if (activeLineSubMode == LineToolSubMode.DIVIDE) {
-                                        FloatingToolButton(
-                                            label = "线上等分",
-                                            active = divideSubMode == DivideSubMode.ON_LINE,
-                                            activeColor = Color(0xFFEA580C)
-                                        ) {
-                                            divideSubMode = DivideSubMode.ON_LINE
-                                            divideTwoPtStart = null
-                                            statusText = "线上等分：请直接点选需要等分的线条"
-                                        }
-                                        FloatingToolButton(
-                                            label = "两点等分",
-                                            active = divideSubMode == DivideSubMode.TWO_POINTS,
-                                            activeColor = Color(0xFFEA580C)
-                                        ) {
-                                            divideSubMode = DivideSubMode.TWO_POINTS
-                                            divideTwoPtStart = null
-                                            statusText = "两点等分：请依次点选第 1 点和第 2 点"
+                            // 颜色选择按钮
+                            Button(
+                                onClick = { showColorPaletteDialog = true },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xCC1E293B),
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier
+                                    .width(58.dp)
+                                    .height(34.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(activeColorPreset.color)
+                                            .border(1.dp, Color.White, CircleShape)
+                                    )
+                                    Text(
+                                        text = activeColorPreset.label,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+
+                            // 虚线 / 实线 / 波浪线 / 箭头线（移到颜色选择工具下面）
+                            PolylineLineStyle.entries.forEach { style ->
+                                FloatingToolButton(
+                                    label = style.label,
+                                    active = activePolylineLineStyle == style,
+                                    activeColor = Color(0xFF0D9488),
+                                    onClick = { applyLineStyleToSelectedEntity(style) }
+                                )
+                            }
+                        }
+
+                        // 右侧上下文子工具栏
+                        if (activeTool == CanvasTool.PIECE_TOOL) {
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .padding(end = 8.dp)
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                horizontalAlignment = Alignment.End
+                            ) {
+                                val hasPieceSelected = selectedId >= 0 || lockedPieceGroupIds.isNotEmpty()
+                                val hasFinishedAction = undoStack.isNotEmpty()
+                                FloatingToolButton(
+                                    label = "完成",
+                                    active = hasFinishedAction,
+                                    activeColor = Color(0xFF16A34A),
+                                    enabled = hasPieceSelected || hasFinishedAction,
+                                    onClick = {
+                                        if (alignPickMode || alignPts.isNotEmpty()) {
+                                            alignPickMode = false
+                                            alignPts = emptyList()
+                                            statusText = "已退出定位选点"
+                                        } else if (pointToPointPts.isNotEmpty()) {
+                                            pointToPointPts = emptyList()
+                                            statusText = "已取消点平移选点"
+                                        } else if (hasPieceSelected) {
+                                            selectedId = -1
+                                            selectedOuterPieceIds = emptySet()
+                                            lockedPieceGroupIds = emptySet()
+                                            transformPivot = null
+                                            activePieceSubMode = PieceToolSubMode.SELECT_PIECE
+                                            statusText = "已完成裁片操作并取消选中"
+                                        } else {
+                                            statusText = "当前操作已完成"
                                         }
                                     }
+                                )
 
+                                PieceToolSubMode.entries.forEach { sub ->
                                     FloatingToolButton(
-                                        label = "删线",
-                                        active = false,
-                                        activeColor = Color(0xFFDC2626),
-                                        enabled = selectedId >= 0
-                                    ) {
-                                        deleteSelectedEditedLine()
-                                    }
+                                        label = sub.label,
+                                        active = activePieceSubMode == sub,
+                                        activeColor = Color(0xFF0284C7),
+                                        onClick = {
+                                            activePieceSubMode = sub
+                                            when (sub) {
+                                                PieceToolSubMode.SELECT_PIECE -> {
+                                                    alignPickMode = false
+                                                    alignPts = emptyList()
+                                                    pointToPointPts = emptyList()
+                                                    statusText = "选裁片：第一次点选择，第二次点取消选择，可多选"
+                                                }
+                                                PieceToolSubMode.ROTATE_PIECE -> {
+                                                    alignPickMode = false
+                                                    alignPts = emptyList()
+                                                    pointToPointPts = emptyList()
+                                                    if (selectedId >= 0 || lockedPieceGroupIds.isNotEmpty()) {
+                                                        val grp = if (lockedPieceGroupIds.isNotEmpty()) lockedPieceGroupIds else setOf(selectedId)
+                                                        val curM = model
+                                                        if (curM != null && transformPivot == null) {
+                                                            transformPivot = computeGroupAnchor(curM.entities, grp)
+                                                        }
+                                                        statusText = "旋转：点选中心(可吸附端点)，单指拖动旋转或双击选角度"
+                                                    } else {
+                                                        statusText = "请先选裁片再旋转"
+                                                    }
+                                                }
+                                                PieceToolSubMode.FLIP_PIECE -> {
+                                                    alignPickMode = false
+                                                    alignPts = emptyList()
+                                                    pointToPointPts = emptyList()
+                                                    if (selectedId >= 0 || lockedPieceGroupIds.isNotEmpty()) {
+                                                        showPieceFlipDialog = true
+                                                    } else {
+                                                        statusText = "请先选裁片再翻转"
+                                                    }
+                                                }
+                                                PieceToolSubMode.POINT_TO_POINT -> {
+                                                    alignPickMode = false
+                                                    alignPts = emptyList()
+                                                    pointToPointPts = emptyList()
+                                                    statusText = if (selectedId >= 0 || lockedPieceGroupIds.isNotEmpty()) {
+                                                        "点平移：依次点选起始点与目标点（可吸附端点）"
+                                                    } else {
+                                                        "请先选裁片再使用点平移"
+                                                    }
+                                                }
+                                                PieceToolSubMode.ALIGN_PIECE -> {
+                                                    pointToPointPts = emptyList()
+                                                    if (selectedId >= 0 || lockedPieceGroupIds.isNotEmpty()) {
+                                                        alignPickMode = true
+                                                        alignPts = emptyList()
+                                                        statusText = "定位 [1/4]：请点选本裁片第 1 点"
+                                                    } else {
+                                                        statusText = "请先选裁片再定位"
+                                                    }
+                                                }
+                                                PieceToolSubMode.PIECE_RECTANGLE,
+                                                PieceToolSubMode.PIECE_CIRCLE,
+                                                PieceToolSubMode.PIECE_POLYGON -> {
+                                                    alignPickMode = false
+                                                    alignPts = emptyList()
+                                                    pointToPointPts = emptyList()
+                                                    statusText = "新建裁片-${sub.label}：空白处单指拖画，或双指/双击输尺寸"
+                                                }
+                                                PieceToolSubMode.SEAM_ALLOWANCE -> {
+                                                    alignPickMode = false
+                                                    alignPts = emptyList()
+                                                    pointToPointPts = emptyList()
+                                                    val wDisplay = seamAllowanceMm / currentUnit.mmFactor
+                                                    statusText = String.format(
+                                                        Locale.US,
+                                                        "缝份(%.1f%s)：点边加单边对接缝(≥1.5cm反折角)，点中心加四周缝，双击改缝宽",
+                                                        wDisplay,
+                                                        currentUnit.label
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    )
                                 }
 
-                                CanvasTool.MEASURE -> {
-                                    FloatingToolButton(
-                                        label = "完成",
-                                        active = true,
-                                        activeColor = Color(0xFF16A34A)
-                                    ) {
-                                        activeTool = CanvasTool.PIECE_TOOL
-                                        activePieceSubMode = PieceToolSubMode.SELECT_PIECE
-                                        measureStart = null
-                                        measureEnd = null
-                                        statusText = "已退出测量模式"
+                                FloatingToolButton(
+                                    label = "删裁片",
+                                    active = false,
+                                    activeColor = Color(0xFFDC2626),
+                                    enabled = selectedId >= 0 || lockedPieceGroupIds.isNotEmpty(),
+                                    onClick = { deleteSelectedPieces() }
+                                )
+                            }
+                        } else if (activeTool == CanvasTool.POINT_LINE_TOOL) {
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .padding(end = 8.dp)
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                horizontalAlignment = Alignment.End
+                            ) {
+                                val hasPendingDrawOrSelect = drawPoints.isNotEmpty() || selectedId >= 0
+                                FloatingToolButton(
+                                    label = "完成",
+                                    active = hasPendingDrawOrSelect,
+                                    activeColor = Color(0xFF16A34A),
+                                    enabled = hasPendingDrawOrSelect,
+                                    onClick = {
+                                        if (drawPoints.isNotEmpty()) {
+                                            finishCurrentDrawing()
+                                        } else if (selectedId >= 0) {
+                                            selectedId = -1
+                                            selectedControlIdx = null
+                                            selectedPointIndices = emptySet()
+                                            activeLineSubMode = LineToolSubMode.SELECT_LINE
+                                            statusText = "已取消线选择"
+                                        }
                                     }
+                                )
 
+                                LineToolSubMode.entries.forEach { sub ->
                                     FloatingToolButton(
-                                        label = "两点测量",
-                                        active = measureSubMode == MeasureSubMode.TWO_POINTS,
-                                        activeColor = Color(0xFF059669)
-                                    ) {
+                                        label = sub.label,
+                                        active = activeLineSubMode == sub,
+                                        activeColor = Color(0xFF0284C7),
+                                        onClick = {
+                                            activeLineSubMode = sub
+                                            if (sub == LineToolSubMode.POLYLINE) {
+                                                drawPoints = emptyList()
+                                                pendingPolylineStartA = null
+                                                pendingPolylineStartB = null
+                                                pendingPolylineDist = null
+                                                statusText = "折线：单击画点，第2点弹窗输尺寸，点“完成”生成"
+                                            } else {
+                                                drawPoints = emptyList()
+                                                pendingPolylineStartA = null
+                                                pendingPolylineStartB = null
+                                                pendingPolylineDist = null
+                                                when (sub) {
+                                                    LineToolSubMode.SELECT_LINE -> statusText = "选择线：点选线条，拖控制点，双击控点变弧点，双击空白设点数"
+                                                    LineToolSubMode.MOVE_LINE -> statusText = "移线：点选线或曲线，单指拖移（裁片轮廓不可移）"
+                                                    LineToolSubMode.CIRCLE -> statusText = "圆：裁片内拖画或双指/双击输半径"
+                                                    LineToolSubMode.RECTANGLE -> statusText = "矩形：裁片内拖画或双指/双击输长宽"
+                                                    LineToolSubMode.POLYGON -> statusText = "多边形：裁片内拖画或双指/双击输边数与半径/周长"
+                                                    LineToolSubMode.DIVIDE -> {
+                                                        divideTwoPtStart = null
+                                                        pendingDivideTwoPtEnd = null
+                                                        statusText = "等分：点选线上等分，或点“两点等分”后点选两点"
+                                                    }
+                                                    LineToolSubMode.MOVE_POINTS -> {
+                                                        selectedPointIndices = emptySet()
+                                                        statusText = "移动点：点选控制点（可多选），单指拖移或双击输距离/XY"
+                                                    }
+                                                    LineToolSubMode.ADD_BY_TAP -> {
+                                                        pendingAddPointDist = null
+                                                        pendingAddPointEndpoint = null
+                                                        statusText = "增加点：单击线条加点，或双击输入距离"
+                                                    }
+                                                    LineToolSubMode.REMOVE_BY_TAP -> {
+                                                        statusText = "删除点：单击控制点即可删除"
+                                                    }
+                                                    else -> Unit
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+
+                                if (activeLineSubMode == LineToolSubMode.DIVIDE) {
+                                    FloatingToolButton(
+                                        label = "两点等分",
+                                        active = divideSubMode == DivideSubMode.TWO_POINTS,
+                                        activeColor = Color(0xFFEA580C),
+                                        onClick = {
+                                            divideSubMode = if (divideSubMode == DivideSubMode.TWO_POINTS) {
+                                                DivideSubMode.ON_LINE
+                                            } else {
+                                                DivideSubMode.TWO_POINTS
+                                            }
+                                            divideTwoPtStart = null
+                                            pendingDivideTwoPtEnd = null
+                                            statusText = if (divideSubMode == DivideSubMode.TWO_POINTS) {
+                                                "两点等分：请依次点选第 1 点与第 2 点"
+                                            } else {
+                                                "线上等分：请点选需要等分的线"
+                                            }
+                                        }
+                                    )
+                                }
+
+                                FloatingToolButton(
+                                    label = "删线",
+                                    active = false,
+                                    activeColor = Color(0xFFDC2626),
+                                    enabled = selectedId >= 0,
+                                    onClick = { deleteSelectedEditedLine() }
+                                )
+                            }
+                        } else if (activeTool == CanvasTool.MEASURE) {
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .padding(end = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                                horizontalAlignment = Alignment.End
+                            ) {
+                                FloatingToolButton(
+                                    label = "两点",
+                                    active = measureSubMode == MeasureSubMode.TWO_POINTS,
+                                    activeColor = Color(0xFF0284C7),
+                                    onClick = {
                                         measureSubMode = MeasureSubMode.TWO_POINTS
-                                        showMeasuredLabels = true
                                         measureStart = null
                                         measureEnd = null
-                                        statusText = "两点测量：点选第 1 点和第 2 点测量直线距离"
+                                        statusText = "两点测距：依次点选两个位置"
                                     }
-
-                                    FloatingToolButton(
-                                        label = "线测量",
-                                        active = measureSubMode == MeasureSubMode.LINE,
-                                        activeColor = Color(0xFF059669)
-                                    ) {
+                                )
+                                FloatingToolButton(
+                                    label = "线长",
+                                    active = measureSubMode == MeasureSubMode.LINE,
+                                    activeColor = Color(0xFF0284C7),
+                                    onClick = {
                                         measureSubMode = MeasureSubMode.LINE
-                                        showMeasuredLabels = true
-                                        statusText = "线测量：点选任意线段/弧线测量长度（再次点击取消）"
+                                        statusText = "测线长：点选直线、折线、圆弧或封闭轮廓"
                                     }
-
-                                    FloatingToolButton(
-                                        label = "测量面积",
-                                        active = measureSubMode == MeasureSubMode.AREA,
-                                        activeColor = Color(0xFF059669)
-                                    ) {
+                                )
+                                FloatingToolButton(
+                                    label = "面积",
+                                    active = measureSubMode == MeasureSubMode.AREA,
+                                    activeColor = Color(0xFF0284C7),
+                                    onClick = {
                                         measureSubMode = MeasureSubMode.AREA
-                                        showMeasuredLabels = true
-                                        statusText = "测量面积：点选闭合裁片或圆形测量面积（再次点击取消）"
+                                        statusText = "测面积：点选封闭裁片或封闭区域"
                                     }
-
-                                    FloatingToolButton(
-                                        label = if (showMeasuredLabels) "隐藏标注" else "显示标注",
-                                        active = showMeasuredLabels,
-                                        activeColor = Color(0xFF0284C7)
-                                    ) {
+                                )
+                                FloatingToolButton(
+                                    label = if (showMeasuredLabels) "显关" else "显开",
+                                    active = showMeasuredLabels,
+                                    activeColor = Color(0xFF16A34A),
+                                    onClick = {
                                         showMeasuredLabels = !showMeasuredLabels
                                         statusText = if (showMeasuredLabels) "已显示测量标注" else "已隐藏测量标注"
                                     }
-
-                                    FloatingToolButton(
-                                        label = "清除标注",
-                                        active = false,
-                                        activeColor = Color(0xFFDC2626),
-                                        enabled = measureStart != null || measuredSegments.isNotEmpty() || measuredAreas.isNotEmpty()
-                                    ) {
+                                )
+                                FloatingToolButton(
+                                    label = "清除",
+                                    active = false,
+                                    activeColor = Color(0xFFDC2626),
+                                    onClick = {
                                         measureStart = null
                                         measureEnd = null
                                         measuredSegments = emptyList()
                                         measuredAreas = emptyList()
-                                        statusText = "已清除全部测量标注"
+                                        dividedMarkers = emptyList()
+                                        divideTwoPtStart = null
+                                        pendingDivideTwoPtEnd = null
+                                        statusText = "已清除测量与等分标注"
                                     }
-                                }
-
-                                CanvasTool.TEXT_TOOL -> {
-                                    FloatingToolButton(
-                                        label = "新增文字",
-                                        active = true,
-                                        activeColor = Color(0xFF0284C7)
-                                    ) {
-                                        val centerPt = model?.let {
-                                            Pt2D((it.minX + it.maxX) * 0.5f, (it.minY + it.maxY) * 0.5f)
+                                )
+                            }
+                        } else if (activeTool == CanvasTool.TEXT_TOOL) {
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .padding(end = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                                horizontalAlignment = Alignment.End
+                            ) {
+                                FloatingToolButton(
+                                    label = if (showTexts) "字显" else "字隐",
+                                    active = showTexts,
+                                    activeColor = Color(0xFF16A34A),
+                                    onClick = {
+                                        showTexts = !showTexts
+                                        statusText = if (showTexts) "文字显示已开" else "文字显示已关"
+                                    }
+                                )
+                                FloatingToolButton(
+                                    label = "输入字",
+                                    active = false,
+                                    activeColor = Color(0xFF0284C7),
+                                    onClick = {
+                                        val currentM = model
+                                        val anchor = currentM?.let {
+                                            val b = computeBounds(it.entities, includeTexts = false)
+                                            Pt2D((b[0] + b[2]) * 0.5f, (b[1] + b[3]) * 0.5f)
                                         } ?: Pt2D(0f, 0f)
-                                        pendingTextAnchor = centerPt
+                                        pendingTextAnchor = anchor
                                         textInputContent = ""
                                         showInputTextDialog = true
                                     }
-                                    FloatingToolButton(
-                                        label = "删文字",
-                                        active = false,
-                                        activeColor = Color(0xFFDC2626),
-                                        enabled = model?.entities?.any { it.id == selectedId && it is DxfEntity.TextEntity } == true
-                                    ) {
-                                        val current = model ?: return@FloatingToolButton
-                                        val updated = current.entities.filterNot { it.id == selectedId && it is DxfEntity.TextEntity }
-                                        if (updated.size != current.entities.size) {
-                                            commitModelChange(current.copy(entities = updated))
-                                            selectedId = -1
-                                            statusText = "已删除选中文字"
-                                        }
-                                    }
-                                    FloatingToolButton(
-                                        label = "完成",
-                                        active = true,
-                                        activeColor = Color(0xFF16A34A)
-                                    ) {
-                                        activeTool = CanvasTool.PIECE_TOOL
-                                        activePieceSubMode = PieceToolSubMode.SELECT_PIECE
-                                        statusText = "已完成文字操作"
-                                    }
-                                }
+                                )
                             }
                         }
 
-                        // 底部操作栏（还原第2张图位置与风格，并在端点旁加入可双击切换值的吸附按钮）
+                        // 底部状态工具栏
                         Row(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .fillMaxWidth()
                                 .navigationBarsPadding()
-                                .padding(horizontal = 8.dp, vertical = 10.dp),
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             BottomActionChip(
                                 label = if (showPieceColorFill) "填色开" else "填色关",
                                 active = showPieceColorFill,
-                                activeColor = Color(0xFF0284C7),
+                                activeColor = Color(0xFF2563EB),
                                 modifier = Modifier.weight(1f),
                                 onClick = {
                                     showPieceColorFill = !showPieceColorFill
                                     statusText = if (showPieceColorFill) {
-                                        "裁片填色已打开（透明度 ${(pieceFillAlpha * 100).toInt()}%，双击调透明度）"
+                                        "裁片填色开（透明度 ${(pieceFillAlpha * 100).toInt()}%）"
                                     } else {
-                                        "裁片填色已关闭"
+                                        "裁片填色关"
                                     }
                                 },
-                                onDoubleClick = {
-                                    showFillAlphaDialog = true
-                                }
+                                onDoubleClick = { showFillAlphaDialog = true }
                             )
 
                             BottomActionChip(
@@ -7982,19 +8326,17 @@ class MainActivity : ComponentActivity() {
                                 active = shadowToggleEnabled,
                                 activeColor = Color(0xFF7C3AED),
                                 modifier = Modifier.weight(1f),
-                                onClick = {
-                                    toggleGlobalShadowDisplay()
-                                }
+                                onClick = { toggleGlobalShadowDisplay() }
                             )
 
                             BottomActionChip(
-                                label = if (showEndpoints) "端点" else "端点关",
+                                label = if (showEndpoints) "端点" else "无端点",
                                 active = showEndpoints,
                                 activeColor = Color(0xFFEA580C),
-                                modifier = Modifier.weight(0.9f),
+                                modifier = Modifier.weight(1f),
                                 onClick = {
                                     showEndpoints = !showEndpoints
-                                    statusText = if (showEndpoints) "端点标记已打开" else "端点标记已关闭"
+                                    statusText = if (showEndpoints) "端点显示已开" else "端点显示已关"
                                 }
                             )
 
@@ -8002,57 +8344,29 @@ class MainActivity : ComponentActivity() {
                                 label = if (snapEnabled) "吸附:$snapRadiusValue" else "吸附关",
                                 active = snapEnabled,
                                 activeColor = Color(0xFF059669),
-                                modifier = Modifier.weight(1.1f),
+                                modifier = Modifier.weight(1f),
                                 onClick = {
                                     snapEnabled = !snapEnabled
-                                    if (!snapEnabled) snappedPoint = null
-                                    statusText = if (snapEnabled) {
-                                        "吸附已开启（半径 $snapRadiusValue，双击切换 5/10/20）"
-                                    } else {
-                                        "吸附已关闭"
-                                    }
-                                },
-                                onDoubleClick = {
-                                    snapRadiusValue = when (snapRadiusValue) {
-                                        5 -> 10
-                                        10 -> 20
-                                        else -> 5
-                                    }
-                                    snapEnabled = true
-                                    statusText = "吸附半径已切换为 $snapRadiusValue"
+                                    statusText = if (snapEnabled) "吸附已开 (半径 $snapRadiusValue)" else "吸附已关"
                                 }
                             )
 
                             BottomActionChip(
                                 label = "撤销",
                                 active = false,
-                                activeColor = Color(0xFF4F46E5),
+                                activeColor = Color(0xFF0284C7),
                                 enabled = undoStack.isNotEmpty(),
-                                modifier = Modifier.weight(0.9f),
-                                onClick = {
-                                    val prev = undoStack.lastOrNull() ?: return@BottomActionChip
-                                    val current = model ?: return@BottomActionChip
-                                    redoStack = redoStack + current
-                                    undoStack = undoStack.dropLast(1)
-                                    model = prev
-                                    statusText = "已撤销上一步操作"
-                                }
+                                modifier = Modifier.weight(1f),
+                                onClick = { performUndo() }
                             )
 
                             BottomActionChip(
                                 label = "恢复",
                                 active = false,
-                                activeColor = Color(0xFF4F46E5),
+                                activeColor = Color(0xFF0284C7),
                                 enabled = redoStack.isNotEmpty(),
-                                modifier = Modifier.weight(0.9f),
-                                onClick = {
-                                    val next = redoStack.lastOrNull() ?: return@BottomActionChip
-                                    val current = model ?: return@BottomActionChip
-                                    undoStack = undoStack + current
-                                    redoStack = redoStack.dropLast(1)
-                                    model = next
-                                    statusText = "已恢复操作"
-                                }
+                                modifier = Modifier.weight(1f),
+                                onClick = { performRedo() }
                             )
                         }
                     }
