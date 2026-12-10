@@ -5833,6 +5833,22 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    fun nextIndicesById(list: List<DxfEntity>, id: Int): Int =
+                        list.indexOfFirst { it.id == id }
+
+                    fun nextIndicesOf(src: List<DxfEntity>, working: List<DxfEntity>, pieceId: Int): Int {
+                        val target = src.indexOfFirst {
+                            it is DxfEntity.PolylineEntity && it.ownerPieceId == pieceId &&
+                                it.layer.startsWith("PIECE_SEAM_DASH")
+                        }
+                        if (target >= 0) return target
+                        val alt = src.indexOfFirst {
+                            it is DxfEntity.PolylineEntity && it.ownerPieceId == pieceId && isSeamEntity(it)
+                        }
+                        if (alt < 0) return -1
+                        return working.indexOfFirst { it.id == src[alt].id }
+                    }
+
                     /**
                      * 缝份交换：把裁片的外轮廓实线与内部缝份虚线的几何互换。
                      * 交换后原缝线位置变成裁片轮廓，原轮廓变成缝份虚线；
@@ -5916,22 +5932,6 @@ class MainActivity : ComponentActivity() {
                         seamPickEdgeIdx = -1
                         val tail = if (missing.isEmpty()) "" else "，${missing.size} 个无缝份已跳过"
                         statusText = "已交换 $swapped 个裁片的实线与虚线$tail"
-                    }
-
-                    fun nextIndicesById(list: List<DxfEntity>, id: Int): Int =
-                        list.indexOfFirst { it.id == id }
-
-                    fun nextIndicesOf(src: List<DxfEntity>, working: List<DxfEntity>, pieceId: Int): Int {
-                        val target = src.indexOfFirst {
-                            it is DxfEntity.PolylineEntity && it.ownerPieceId == pieceId &&
-                                it.layer.startsWith("PIECE_SEAM_DASH")
-                        }
-                        if (target >= 0) return target
-                        val alt = src.indexOfFirst {
-                            it is DxfEntity.PolylineEntity && it.ownerPieceId == pieceId && isSeamEntity(it)
-                        }
-                        if (alt < 0) return -1
-                        return working.indexOfFirst { it.id == src[alt].id }
                     }
 
                     fun selectedTextEntity(): DxfEntity.TextEntity? {
@@ -8140,6 +8140,10 @@ class MainActivity : ComponentActivity() {
                                             PieceToolSubMode.SEAM_ALLOWANCE -> {
                                                 seamWidthInput = String.format(Locale.US, "%.1f", seamAllowanceMm / currentUnit.mmFactor)
                                                 showSeamWidthDialog = true
+                                            }
+                                            PieceToolSubMode.SEAM_SWAP -> {
+                                                    // 动作型：双击直接执行一次实线与缝份虚线互换
+                                                    swapSeamWithOutlineForTargets()
                                             }
                                         }
                                     }
