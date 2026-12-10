@@ -1964,6 +1964,45 @@ private fun buildRegularPolygonPoints(center: Pt2D, radius: Float, sides: Int, s
     }
 }
 
+
+/** 裁片折边换算：缝宽超过 1.5cm 视为折边（袖口 / 下摆一类），裁片下线需含反折量 */
+private fun seamCutWidthsMm(widthsMm: List<Float>): List<Float> =
+    widthsMm.map { w -> if (w > SEAM_FOLDBACK_MM) w + w else w }
+
+private fun seamFoldBackWidthsMm(widthsMm: List<Float>): List<Float> =
+    widthsMm.map { w -> if (w > SEAM_FOLDBACK_MM) w else 0f }
+
+/**
+ * 角点识别：转角超过阈值(约 28 度)的顶点视为「角」。
+ * 用于「端点」显示——矩形 / 多边形 / 折边角都会亮出角点，
+ * 曲线密采样的平滑段不会出现满屏端点；开折线额外包含首尾两点。
+ */
+private fun cornerIndices(poly: List<Pt2D>, closed: Boolean): List<Int> {
+    val n = poly.size
+    if (n < 3) return if (closed) emptyList() else List(n) { it }
+    val cosLimit = 0.88f
+    val out = ArrayList<Int>()
+    for (i in 0 until n) {
+        val a = if (closed) poly[(i - 1 + n) % n] else poly[if (i == 0) 1 else i - 1]
+        val c = if (closed) poly[(i + 1) % n] else poly[if (i == n - 1) n - 2 else i + 1]
+        val b = poly[i]
+        var v1x = b.x - a.x
+        var v1y = b.y - a.y
+        var v2x = c.x - b.x
+        var v2y = c.y - b.y
+        val l1 = hypot(v1x, v1y)
+        val l2 = hypot(v2x, v2y)
+        if (l1 < 1e-5f || l2 < 1e-5f) continue
+        v1x /= l1; v1y /= l1; v2x /= l2; v2y /= l2
+        if (v1x * v2x + v1y * v2y < cosLimit) out.add(i)
+    }
+    if (!closed) {
+        out.add(0)
+        out.add(n - 1)
+    }
+    return out.distinct().sorted()
+}
+
 private fun radiusFromPolygonPerimeter(perimeter: Float, sides: Int): Float {
     val n = sides.coerceIn(3, 64)
     val sinTerm = sin(PI / n.toDouble()).toFloat()
@@ -3934,6 +3973,8 @@ fun CadCanvasView(
     showPieceColorFill: Boolean,
     pieceFillAlpha: Float,
     showEndpoints: Boolean,
+    showSeamAllowance: Boolean,
+    seamStyleSwappedIds: Set<Int>,
     snapEnabled: Boolean,
     snapRadiusPx: Float,
     activeTool: CanvasTool,
@@ -4658,6 +4699,14 @@ fun CadCanvasView(
                 emptySet()
             }
 
+            // 缝份虚线上的角点：随后把周边实线对应顶点也补出端点，保证虚线/实线端点成对
+            val seamCornerMarks: List<Pt2D> = if (showEndpoints) {
+                currentModel.entities.filterIsInstance<DxfEntity.PolylineEntity>()
+                    .filter { isSeamEntity(it) && it.points.size >= 3 }
+                    .flatMap { pe -> cornerIndices(pe.points, pe.closed).map { pe.points[it] } }
+            } else {
+                emptyList()
+            }
             if (showPieceColorFill) {
                 var pieceColorIndex = 0
                 for (ent in currentModel.entities) {
@@ -4678,6 +4727,7 @@ fun CadCanvasView(
             }
 
             for (ent in currentModel.entities) {
+                if (!showSeamAllowance && isSeamEntity(ent)) continue
                 val isSelected = ent.id == selectedId || (activeTool == CanvasTool.PIECE_TOOL && ent.id in activePieceIds)
                 val customColor = ent.colorArgb?.let { Color(it) }
 
@@ -4688,8 +4738,16 @@ fun CadCanvasView(
                 }
                 val baseW = ent.strokeWidthPx ?: if (customColor != null) 3.2f else 2.2f
                 val strokeWidth = if (isSelected) max(baseW + 1.8f, 4.5f) else baseW
-                val effectiveStyle = if (isSeamEntity(ent)) PolylineLineStyle.DASHED else ent.lineStyle
-                val fallbackDash: PathEffect? = if (ent.isInternal && (customColor == null || isSelected)) dashedEffect else null
+                val styleFlipped = ent.id in seamStyleSwappedIds
+                val effectiveStyle = when {
+                    styleFlipped && isSeamEntity(ent) -> PolylineLineStyle.SOLID
+                    styleFlipped -> PolylineLineStyle.DASHED
+                    isSeamEntity(ent) -> PolylineLineStyle.DASHED
+                    else -> ent.lineStyle
+                }
+                val fallbackDash: PathEffect? = if (styleFlipped) {
+                    if (effectiveStyle == PolylineLineStyle.DASHED) dashedEffect else null
+                } else if (ent.isInternal && (customColor == null || isSelected)) dashedEffect else null
 
                 if (ent is DxfEntity.PolylineEntity && ent.showShadow && ent.shadowPoints.size >= 2) {
                     val sPath = Path()
@@ -4744,8 +4802,22 @@ fun CadCanvasView(
                             dashedEffect = dashedEffect
                         )
                         if (showEndpoints) {
-                            val epList = if (ent.closed) listOf(screenPts.first()) else listOf(screenPts.first(), screenPts.last())
-                            epList.forEach { ep ->
+                            val worldPts = ent.points
+                            val marks = ArrayList<Pt2D>()
+                            cornerIndices(worldPts, ent.closed).forEach { idx -> marks.add(worldPts[idx]) }
+                            if (!isSeamEntity(ent) && seamCornerMarks.isNotEmpty()) {
+                                // 虚线缝份有端点(角)处，周边实线同位置也补出端点
+                                val ownTol = max(polyDiagonal(worldPts) * 0.06f, 1e-4f)
+                                for (mk in seamCornerMarks) {
+                                    val near = worldPts.minByOrNull { hypot(it.x - mk.x, it.y - mk.y) } ?: continue
+                                    if (hypot(near.x - mk.x, near.y - mk.y) <= ownTol &&
+                                        marks.none { hypot(it.x - near.x, it.y - near.y) <= ownTol * 0.5f }) {
+                                        marks.add(near)
+                                    }
+                                }
+                            }
+                            marks.forEach { mp ->
+                                val ep = worldToScreen(mp)
                                 drawCircle(color = Color(0xFFF97316), radius = 5.5f, center = ep)
                                 drawCircle(color = Color.White, radius = 5.5f, center = ep, style = Stroke(width = 1.5f))
                             }
@@ -5337,6 +5409,12 @@ class MainActivity : ComponentActivity() {
                     var pieceEdgeSeamsMm by remember { mutableStateOf<Map<Int, List<Float>>>(emptyMap()) }
                     val seamSwapUndo = remember { mutableMapOf<Int, Pair<List<Pt2D>, List<Pt2D>>>() }
                     val seamSwapEdgeUndo = remember { mutableMapOf<Int, List<Float>>() }
+                    // 线型互换（DXF 导入的虚线 <-> 实线）已生效的实体 id：点一次互换，再点换回
+                    var seamStyleSwappedIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
+                    // 实线轮廓被改动后待重算缝份的裁片 id
+                    var seamDirtyPieceIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
+                    // 缝份显示开关：默认显示；隐藏后不绘制，但仍参与计算与另存
+                    var showSeamAllowance by remember { mutableStateOf(true) }
                     var showSeamWidthDialog by remember { mutableStateOf(false) }
                     var seamWidthInput by remember { mutableStateOf("10") }
 
@@ -5421,11 +5499,34 @@ class MainActivity : ComponentActivity() {
 
                     var shadowToggleEnabled by remember { mutableStateOf(true) }
 
-                    fun commitModelChange(nextModel: DxfModel) {
+                    fun commitModelChange(nextModel: DxfModel, pushUndo: Boolean = true) {
                         val current = model ?: return
-                        undoStack = undoStack + current
-                        redoStack = emptyList()
+                        if (pushUndo) {
+                            undoStack = undoStack + current
+                            redoStack = emptyList()
+                        }
                         model = nextModel
+                        // 缝份跟随实线：被记录过边宽的裁片轮廓一旦改动就标脏，
+                        // 由缝份同步逻辑静默重算，不需要再点一次「缝份」
+                        if (pieceEdgeSeamsMm.isNotEmpty()) {
+                            val tracked = pieceEdgeSeamsMm.keys
+                            fun outlineMap(m: DxfModel): Map<Int, List<Pt2D>> =
+                                m.entities.filterIsInstance<DxfEntity.PolylineEntity>()
+                                    .filter { it.id in tracked }
+                                    .associate { it.id to it.points }
+                            val oldOut = outlineMap(current)
+                            val newOut = outlineMap(nextModel)
+                            if (oldOut != newOut) {
+                                val next = seamDirtyPieceIds.toMutableSet()
+                                for ((pid, pts) in oldOut) {
+                                    if (newOut[pid] != pts) next.add(pid)
+                                }
+                                for (pid in newOut.keys) {
+                                    if (pid !in oldOut) next.add(pid)
+                                }
+                                seamDirtyPieceIds = next
+                            }
+                        }
                     }
 
                     fun ensureShadowSnapshotForGroup(current: DxfModel, targetGroupIds: Set<Int>): DxfModel {
@@ -5581,7 +5682,8 @@ class MainActivity : ComponentActivity() {
                     fun rebuildUnifiedConnectedSeamForPiece(
                         piece: DxfEntity.PolylineEntity,
                         perSegMm: List<Float>,
-                        statusMsg: String
+                        statusMsg: String,
+                        silent: Boolean = false
                     ) {
                         val current = model ?: return
                         val cleanPoly = seamCanonicalPoly(piece.points)
@@ -5589,13 +5691,14 @@ class MainActivity : ComponentActivity() {
                         val n = cleanPoly.size
                         // 保留符号：正=向外加缝，负=向内缩缝
                         val widthsMm = List(n) { idx -> perSegMm.getOrElse(idx) { 0f } }
-                                                val foldExtraMm = 2f
-                        // 缝宽绝对值超过 SEAM_FOLDBACK_MM(1.5cm) 视为折边：外扩方向
-                        // 自动追加折转余量，保证扣倒后边缘齐平；内缩方向不加大以免塌缩。
-                        val seamOutMm = widthsMm.map { w ->
-                            if (w > SEAM_FOLDBACK_MM) w + foldExtraMm else w
-                        }
+                        // 折边判定：缝宽超过 SEAM_FOLDBACK_MM(1.5cm) 视为折边，按「反折量 = 缝宽」
+                        // 再加一次折转宽度，裁片下线取 2 倍缝宽，并在 1 倍处留一条折转线作压折参考；
+                        // 折角取方角斜接（见 offsetClosedPolygonSigned），扣倒后角部才平整。
+                        val seamOutMm = seamCutWidthsMm(widthsMm)
+                        val foldGuideMm = seamFoldBackWidthsMm(widthsMm)
+                        val hasFoldBack = foldGuideMm.any { it > 0.05f }
                         val offsetsUnit = List(n) { idx -> seamOutMm[idx] / currentUnit.mmFactor }
+                        val guideUnit = List(n) { idx -> foldGuideMm[idx] / currentUnit.mmFactor }
                         val foldThresholdUnit = SEAM_FOLDBACK_MM / currentUnit.mmFactor
                         val maxInward = inwardOffsetLimitUnit(cleanPoly)
                         val unifiedSeamPts = offsetClosedPolygonSigned(
@@ -5604,43 +5707,54 @@ class MainActivity : ComponentActivity() {
                             foldBackThresholdUnit = foldThresholdUnit,
                             maxInwardUnit = maxInward
                         )
+                        val foldGuidePts = if (hasFoldBack) offsetClosedPolygonSigned(
+                            poly = cleanPoly,
+                            signedOffsetsUnit = guideUnit,
+                            foldBackThresholdUnit = foldThresholdUnit,
+                            maxInwardUnit = maxInward
+                        ) else emptyList()
 
                         val primarySeam = (current.entities.firstOrNull {
                             it is DxfEntity.PolylineEntity && it.ownerPieceId == piece.id &&
                                 it.layer.startsWith("PIECE_SEAM_DASH")
                         } ?: current.entities.firstOrNull {
-                            it is DxfEntity.PolylineEntity && it.ownerPieceId == piece.id && isSeamEntity(it)
+                            it is DxfEntity.PolylineEntity && it.ownerPieceId == piece.id &&
+                                isSeamEntity(it) && !it.layer.startsWith("PIECE_SEAM_FOLD")
                         }) as? DxfEntity.PolylineEntity
 
                         val primaryId = primarySeam?.id
-                        // 清掉本裁片的历史缝份线，以及本工具生成的悬空缝份（原裁片已被删除/重建），
+                        // 清掉本裁片的历史缝份线（含折转线），以及本工具生成的悬空缝份，
                         // 否则每次点缝份都会叠加出一条新线，越点越乱
                         val kept = current.entities.filterNot { ent ->
                             if (ent.id == primaryId) return@filterNot false
                             if (!isSeamEntity(ent)) return@filterNot false
                             ent.ownerPieceId == piece.id ||
                                 ent.layer.startsWith("PIECE_SEAM_DASH") ||
+                                ent.layer.startsWith("PIECE_SEAM_FOLD") ||
                                 ent.layer.startsWith("NEW_PIECE_SEAM_DASH")
                         }
 
                         if (unifiedSeamPts.size < 3) {
-                            val bZero = computeBounds(kept)
+                            val keptZero = kept.filterNot { it.id == primaryId }
+                            val bZero = computeBounds(keptZero)
                             val zeroModel = current.copy(
-                                entities = kept,
+                                entities = keptZero,
                                 minX = bZero[0],
                                 minY = bZero[1],
                                 maxX = bZero[2],
                                 maxY = bZero[3]
                             )
                             pieceEdgeSeamsMm = pieceEdgeSeamsMm - piece.id
-                            commitModelChange(zeroModel)
-                            rebuildPieceSelectionFromOuterIds(zeroModel, selectedOuterPieceIds + piece.id)
-                            statusText = "该裁片缝份宽度为 0，已移除缝份线"
+                            commitModelChange(zeroModel, pushUndo = !silent)
+                            if (!silent) {
+                                rebuildPieceSelectionFromOuterIds(zeroModel, selectedOuterPieceIds + piece.id)
+                                statusText = "该裁片缝份宽度为 0，已移除缝份线"
+                            }
                             return
                         }
 
                         val defaultZipEntry = zipSession?.entries?.firstOrNull { it.parsedAsText }?.name
-                        val updatedEntities = if (primarySeam != null) {
+                        val seamBase = if (primarySeam != null) {
                             kept.map { ent ->
                                 if (ent.id == primarySeam.id) {
                                     primarySeam.copy(
@@ -5674,6 +5788,26 @@ class MainActivity : ComponentActivity() {
                             )
                             kept + seamEnt
                         }
+                        // 反折量对应的折转线：只在缝宽超过 1.5cm 时生成，压折时对齐这条线
+                        val updatedEntities = if (foldGuidePts.size >= 3) {
+                            seamBase + DxfEntity.PolylineEntity(
+                                id = nextEntityId++,
+                                layer = "PIECE_SEAM_FOLD",
+                                points = foldGuidePts,
+                                closed = true,
+                                isInternal = true,
+                                colorArgb = piece.colorArgb ?: DrawColorPreset.CYAN.color.toArgb(),
+                                dxfColorIndex = piece.dxfColorIndex ?: DrawColorPreset.CYAN.dxfColorIndex,
+                                controlPoints = foldGuidePts,
+                                arcControlFlags = List(foldGuidePts.size) { false },
+                                sourceZipEntry = defaultZipEntry,
+                                lineStyle = PolylineLineStyle.DASHED,
+                                strokeWidthPx = activeLineThickness.pxWidth,
+                                ownerPieceId = piece.id
+                            )
+                        } else {
+                            seamBase
+                        }
 
                         pieceEdgeSeamsMm = pieceEdgeSeamsMm + (piece.id to widthsMm)
                         val b = computeBounds(updatedEntities)
@@ -5684,9 +5818,11 @@ class MainActivity : ComponentActivity() {
                             maxX = b[2],
                             maxY = b[3]
                         )
-                        commitModelChange(nextModel)
-                        rebuildPieceSelectionFromOuterIds(nextModel, selectedOuterPieceIds + piece.id)
-                        statusText = statusMsg
+                        commitModelChange(nextModel, pushUndo = !silent)
+                        if (!silent) {
+                            rebuildPieceSelectionFromOuterIds(nextModel, selectedOuterPieceIds + piece.id)
+                            statusText = statusMsg
+                        }
                     }
 
                     fun applySeamAllowanceToPiece(piece: DxfEntity.PolylineEntity, seamWidthMmVal: Float) {
@@ -5715,6 +5851,18 @@ class MainActivity : ComponentActivity() {
                                 Locale.US,
                                 "已四周向内缩 %.2f %s（轮廓内移）",
                                 abs(dVal),
+                                currentUnit.label
+                            )
+                        } else if (abs(seamWidthMmVal) > SEAM_FOLDBACK_MM) {
+                            val fbD = seamWidthMmVal * 2f / currentUnit.mmFactor
+                            String.format(
+                                Locale.US,
+                                "已加四周折边 %.2f %s，含反折量 %.2f %s（裁片下线 %.2f %s，折角取方角）",
+                                dVal,
+                                currentUnit.label,
+                                dVal,
+                                currentUnit.label,
+                                abs(fbD),
                                 currentUnit.label
                             )
                         } else {
@@ -5968,20 +6116,76 @@ class MainActivity : ComponentActivity() {
                                 swapped++
                             }
                         }
-                        if (swapped == 0) {
-                            statusText = "这些裁片还没有缝份线，先加缝份再交换"
+                        // 没有缝份虚线的裁片（DXF 直接导入的片子）：改为线型互换——
+                        // 该片相关的虚线按实线绘制、轮廓实线按虚线绘制，只动线型不动几何
+                        var flippedGroups = 0
+                        if (missing.isNotEmpty()) {
+                            val byId = HashMap<Int, DxfEntity.PolylineEntity>()
+                            current.entities.filterIsInstance<DxfEntity.PolylineEntity>()
+                                .forEach { pe -> byId[pe.id] = pe }
+                            val nextSwapped = seamStyleSwappedIds.toMutableSet()
+                            for (pid in missing) {
+                                val outline = byId[pid] ?: continue
+                                val outlinePoly = cleanClosedPolygonVertices(outline.points)
+                                if (outlinePoly.size < 3) continue
+                                val group = ArrayList<Int>()
+                                group.add(pid)
+                                current.entities.filterIsInstance<DxfEntity.PolylineEntity>().forEach { pe ->
+                                    if (pe.id == pid) return@forEach
+                                    val dashedish = pe.lineStyle == PolylineLineStyle.DASHED || isSeamEntity(pe)
+                                    if (!dashedish) return@forEach
+                                    val owned = pe.ownerPieceId == pid
+                                    val inside = pe.points.firstOrNull()
+                                        ?.let { isPointInsidePolygon(it, outlinePoly) } == true
+                                    if (owned || inside) group.add(pe.id)
+                                }
+                                if (group.all { it in nextSwapped }) {
+                                    nextSwapped.removeAll(group)
+                                } else {
+                                    nextSwapped.addAll(group)
+                                }
+                                flippedGroups++
+                            }
+                            seamStyleSwappedIds = nextSwapped
+                        }
+                        if (swapped == 0 && flippedGroups == 0) {
+                            statusText = "当前没有可交换的裁片，先用「选裁片」选中再点「缝份交换」"
                             return
                         }
-                        val b = computeBounds(nextEntities)
-                        val nextModel = current.copy(
-                            entities = nextEntities.toList(),
-                            minX = b[0], minY = b[1], maxX = b[2], maxY = b[3]
-                        )
-                        commitModelChange(nextModel)
-                        seamPickPieceId = -1
-                        seamPickEdgeIdx = -1
-                        val tail = if (missing.isEmpty()) "" else "，${missing.size} 个无缝份已跳过"
-                        statusText = "已交换 $swapped 个裁片的实线与虚线$tail"
+                        if (swapped > 0) {
+                            val b = computeBounds(nextEntities)
+                            val nextModel = current.copy(
+                                entities = nextEntities.toList(),
+                                minX = b[0], minY = b[1], maxX = b[2], maxY = b[3]
+                            )
+                            commitModelChange(nextModel)
+                            seamPickPieceId = -1
+                            seamPickEdgeIdx = -1
+                        }
+                        val msgParts = ArrayList<String>()
+                        if (swapped > 0) msgParts.add("已互换 $swapped 个裁片的轮廓线与缝份线")
+                        if (flippedGroups > 0) msgParts.add("已互换 $flippedGroups 个裁片的实线与虚线线型")
+                        statusText = msgParts.joinToString("；") + "；再点一次可换回"
+                    }
+
+                    // 缝份跟随实线：实线轮廓被拖动/加减点后，自动按当前轮廓重算缝份，
+                    // 静默提交（不额外压撤销栈），一次撤销即可回到改动前状态
+                    LaunchedEffect(seamDirtyPieceIds) {
+                        val ids = seamDirtyPieceIds
+                        if (ids.isEmpty()) return@LaunchedEffect
+                        seamDirtyPieceIds = emptySet()
+                        for (pid in ids) {
+                            val cur = model
+                            if (cur == null) break
+                            val piece = cur.entities.firstOrNull { it.id == pid }
+                                as? DxfEntity.PolylineEntity ?: continue
+                            val widths = pieceEdgeSeamsMm[pid] ?: continue
+                            val n = seamCanonicalPoly(piece.points).size
+                            if (n < 3) continue
+                            val synced = if (widths.size == n) widths else resamplePerEdgeWidths(widths, n)
+                            pieceEdgeSeamsMm = pieceEdgeSeamsMm + (pid to synced)
+                            rebuildUnifiedConnectedSeamForPiece(piece, synced, "", silent = true)
+                        }
                     }
 
                     fun selectedTextEntity(): DxfEntity.TextEntity? {
@@ -8338,6 +8542,8 @@ class MainActivity : ComponentActivity() {
                             showPieceColorFill = showPieceColorFill,
                             pieceFillAlpha = pieceFillAlpha,
                             showEndpoints = showEndpoints,
+                            showSeamAllowance = showSeamAllowance,
+                            seamStyleSwappedIds = seamStyleSwappedIds,
                             snapEnabled = snapEnabled,
                             snapRadiusPx = snapRadiusValue.toFloat(),
                             activeTool = activeTool,
@@ -8904,6 +9110,21 @@ class MainActivity : ComponentActivity() {
                                     onClick = { applyLineStyleToSelectedEntity(style) }
                                 )
                             }
+
+                            FloatingToolButton(
+                                label = if (showSeamAllowance) "缝份显" else "缝份隐",
+                                active = showSeamAllowance,
+                                activeColor = Color(0xFF0D9488),
+                                enabled = model != null,
+                                onClick = {
+                                    showSeamAllowance = !showSeamAllowance
+                                    statusText = if (showSeamAllowance) {
+                                        "缝份已显示"
+                                    } else {
+                                        "缝份已隐藏（仍参与计算与另存，仅不显示）"
+                                    }
+                                }
+                            )
                         }
 
                         // 右侧上下文子工具栏
