@@ -1,3 +1,19 @@
+// [FIX ROUND 3]
+// 1) 归位按钮位于右侧裁片工具栏第一位（已完成，本轮保留并支持只归位选中裁片）。
+// 2) 单位切换后自动居中（fitCounter++）。
+// 3) 缝份修复：
+//    - 单边失效根因：贴边判定用"到中心距离"反推，细长裁片永远判成四周缝 -> 改为按
+//      所属裁片自身比例的绝对贴边距离判定，点边=单边，点内部=四周。
+//    - 负数不内缩根因：widthsMm 被 coerceAtLeast(0f)、偏移量被 abs()、对话框要求 v>0
+//      三处把负号吞掉 -> 新增 offsetClosedPolygonSigned 带符号偏移（正外扩/负内缩），
+//      内缩量按最短边与近似内切半径限幅，避免自交翻转；对话框允许负数与 0 并加"外扩/内缩"快捷胶囊。
+//    - 单边时其余边严格沿用原宽度；反推缝宽圆整到 0.1mm，等宽时统一为中位数，避免整圈抖动。
+// 4) 弹窗：新增 AppDialog（贴屏幕上部、最大宽 330dp、深色配色 #111827/#334155）与 AppChip，
+//    全部 15 处 AlertDialog 就地替换，浅色文字色统一换成深色主题可读色。
+// 5) 文字：新增/编辑后 showTexts=true 且自动居中保证可见；渲染改为按实体 height*scale 取字号、
+//    按 colorArgb 取颜色、支持 rotationDeg，选中画选框；双击文字打开样式弹窗（颜色/字高/旋转/删除）；
+//    文字工具右侧新增 编辑字 / 字样式 / 删字 按钮，均走 commitModelChange 可撤销。
+
 package com.example.dxfview
 
 import android.content.Context
@@ -16,6 +32,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -40,12 +57,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -53,6 +73,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -350,6 +371,128 @@ private val PIECE_FILL_PALETTE_BASE = listOf(
     Color(0xFFF97316),
     Color(0xFF6366F1)
 )
+
+private val AppDialogColorScheme by lazy {
+    darkColorScheme(
+        primary = Color(0xFF3B82F6),
+        onPrimary = Color.White,
+        surface = Color(0xFF111827),
+        onSurface = Color(0xFFE5E7EB),
+        surfaceVariant = Color(0xFF1F2937),
+        onSurfaceVariant = Color(0xFF94A3B8),
+        background = Color(0xFF0B1220),
+        onBackground = Color(0xFFE5E7EB),
+        outline = Color(0xFF334155),
+        primaryContainer = Color(0xFF1E3A8A),
+        onPrimaryContainer = Color(0xFFDBEAFE)
+    )
+}
+
+/**
+ * 统一风格弹窗：贴屏幕上部显示（不占屏幕中心）、宽度受控、深色配色与画布一致。
+ * 参数与 AlertDialog 兼容，便于就地替换。
+ */
+@Composable
+private fun AppDialog(
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    title: (@Composable () -> Unit)? = null,
+    text: (@Composable () -> Unit)? = null,
+    confirmButton: (@Composable () -> Unit)? = null,
+    dismissButton: (@Composable () -> Unit)? = null
+) {
+    Dialog(
+        onDismissRequest = onDismissRequest,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .imePadding(),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Surface(
+                modifier = modifier
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp, top = 10.dp),
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xFF111827),
+                border = BorderStroke(1.dp, Color(0xFF334155)),
+                shadowElevation = 6.dp
+            ) {
+                MaterialTheme(colorScheme = AppDialogColorScheme) {
+                    Column(
+                        modifier = Modifier
+                            .widthIn(max = 330.dp)
+                            .padding(horizontal = 15.dp, vertical = 13.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        title?.let {
+                            Column(modifier = Modifier.fillMaxWidth()) { it() }
+                        }
+                        text?.let {
+                            Column(modifier = Modifier.fillMaxWidth()) { it() }
+                        }
+                        if (confirmButton != null || dismissButton != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                dismissButton?.let {
+                                    Column { it() }
+                                }
+                                confirmButton?.let {
+                                    Column(modifier = Modifier.padding(start = 4.dp)) { it() }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 深色小胶囊按钮，用于弹窗内的快捷切换（外扩/内缩、颜色选择等） */
+@Composable
+private fun AppChip(
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+    activeColor: Color = Color(0xFF2563EB),
+    dotColor: Color? = null
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (active) activeColor else Color(0xFF1F2937))
+            .border(
+                1.dp,
+                if (active) activeColor else Color(0xFF334155),
+                RoundedCornerShape(10.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            if (dotColor != null) {
+                Box(
+                    modifier = Modifier
+                        .size(11.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+            }
+            Text(
+                label,
+                fontSize = 12.sp,
+                color = if (active) Color.White else Color(0xFFCBD5E1)
+            )
+        }
+    }
+}
 
 private fun isSeamEntity(ent: DxfEntity): Boolean =
     ent.layer.contains("SEAM", ignoreCase = true) || ent.layer.contains("缝份")
@@ -695,8 +838,10 @@ private fun inferPerEdgeWidthsMm(poly: List<Pt2D>, seamPoly: List<Pt2D>, mmPerUn
             0f
         } else {
             samples.sort()
-            val mid = samples[samples.size / 2] * mmPerUnit
-            if (mid < 0.06f) 0f else mid
+            val raw = samples[samples.size / 2] * mmPerUnit
+            // 圆整到 0.1mm，避免反推抖动把整圈缝宽都改掉
+            val mid = kotlin.math.round(raw * 10f) / 10f
+            if (mid < 0.05f) 0f else mid
         }
     }
 }
@@ -800,6 +945,132 @@ private fun offsetClosedPolygonOutward(
     if (clean.size < 3 || abs(offsetDist) <= 1e-5f) return poly
     val uniformOffsets = List(clean.size) { offsetDist }
     return offsetClosedPolygonWithVariableSeams(clean, uniformOffsets, foldBackThresholdUnit)
+}
+
+/**
+ * 带符号等距偏移：正值沿外法线外扩（加缝），负值沿内法线内缩（减缝/缩缝）。
+ * 外扩尖角仍用圆弧过渡；内缩不会产生长刺，直接用角平分线交点并按 |offset|*3 限长。
+ */
+private fun offsetClosedPolygonSigned(
+    poly: List<Pt2D>,
+    signedOffsetsUnit: List<Float>,
+    foldBackThresholdUnit: Float,
+    maxInwardUnit: Float
+): List<Pt2D> {
+    var clean = cleanClosedPolygonVertices(poly)
+    if (clean.size < 3) return poly
+
+    val diag = polyDiagonal(clean)
+    val eps = max(diag * 2e-4f, 1e-6f)
+    clean = dedupeClosedPoly(clean, eps)
+    val n = clean.size
+    if (n < 3) return poly
+
+    val offsets = FloatArray(n) { i ->
+        var o = signedOffsetsUnit.getOrElse(i) { 0f }
+        if (o < 0f) o = max(o, -maxInwardUnit)
+        o
+    }
+    if (offsets.all { abs(it) <= 1e-5f }) return emptyList()
+
+    val isCcw = isPolygonCounterClockwise(clean)
+
+    val tangents = Array(n) { Pt2D(0f, 0f) }
+    val normals = Array(n) { Pt2D(0f, 0f) }
+    for (i in 0 until n) {
+        val a = clean[i]
+        val b = clean[(i + 1) % n]
+        val dx = b.x - a.x
+        val dy = b.y - a.y
+        val len = hypot(dx, dy)
+        if (len > eps) {
+            tangents[i] = Pt2D(dx / len, dy / len)
+            normals[i] = if (isCcw) Pt2D(dy / len, -dx / len) else Pt2D(-dy / len, dx / len)
+        }
+    }
+    for (i in 0 until n) {
+        if (hypot(tangents[i].x, tangents[i].y) > 1e-5f) continue
+        var j = (i - 1 + n) % n
+        var guard = 0
+        while (guard < n && hypot(tangents[j].x, tangents[j].y) <= 1e-5f) {
+            j = (j - 1 + n) % n
+            guard++
+        }
+        tangents[i] = tangents[j]
+        normals[i] = normals[j]
+    }
+
+    val result = ArrayList<Pt2D>(n * 2)
+    for (i in 0 until n) {
+        val prevSeg = (i - 1 + n) % n
+        val oIn = offsets[prevSeg]
+        val oOut = offsets[i]
+        val v = clean[i]
+
+        if (abs(oIn) <= 1e-5f && abs(oOut) <= 1e-5f) {
+            result.add(v)
+            continue
+        }
+
+        val target = when {
+            abs(oIn) <= 1e-5f -> oOut
+            abs(oOut) <= 1e-5f -> oIn
+            else -> (oIn + oOut) * 0.5f
+        }
+        if (abs(target) <= 1e-5f) {
+            result.add(v)
+            continue
+        }
+
+        val nIn = normals[prevSeg]
+        val nOut = normals[i]
+
+        var bx = nIn.x + nOut.x
+        var by = nIn.y + nOut.y
+        val bl = hypot(bx, by)
+        if (bl <= 1e-5f) {
+            result.add(Pt2D(v.x + nOut.x * target, v.y + nOut.y * target))
+            continue
+        }
+        bx /= bl
+        by /= bl
+
+        val cosHalf = max(bx * nOut.x + by * nOut.y, 1e-3f)
+        val mag = abs(target)
+        val miterLen = mag / cosHalf
+        val cap = max(mag * 3f, 1e-4f)
+        val useLen = min(miterLen, cap)
+
+        if (target < 0f) {
+            // 内缩：沿角平分线反方向推进，不做圆弧
+            result.add(Pt2D(v.x - bx * useLen, v.y - by * useLen))
+        } else if (miterLen <= cap || mag < foldBackThresholdUnit) {
+            result.add(Pt2D(v.x + bx * useLen, v.y + by * useLen))
+        } else {
+            result.addAll(arcJoinPoints(v, nIn, nOut, target))
+        }
+    }
+    return result
+}
+
+/** 内缩安全上限：取最短边的一半与近似内切半径的 0.4 倍，避免自交翻转 */
+private fun inwardOffsetLimitUnit(poly: List<Pt2D>): Float {
+    val clean = cleanClosedPolygonVertices(poly)
+    val n = clean.size
+    if (n < 3) return 0f
+    var minEdge = Float.MAX_VALUE
+    for (i in 0 until n) {
+        val d = hypot(clean[(i + 1) % n].x - clean[i].x, clean[(i + 1) % n].y - clean[i].y)
+        if (d < minEdge) minEdge = d
+    }
+    if (minEdge == Float.MAX_VALUE) minEdge = 0f
+    val area = polygonAreaAbs(clean)
+    var per = 0f
+    for (i in 0 until n) {
+        per += hypot(clean[(i + 1) % n].x - clean[i].x, clean[(i + 1) % n].y - clean[i].y)
+    }
+    val inRadius = if (per > 1e-6f) area / per else 0f
+    return min(minEdge * 0.5f, inRadius * 0.8f)
 }
 
 private fun findContainingPieceAtPoint(
@@ -4469,7 +4740,7 @@ fun CadCanvasView(
                                 )
                             }
                             drawCircle(
-                                color = Color(0xFF0F172A),
+                                color = Color(0xFFE5E7EB),
                                 radius = if (isAct) 6.5f else 5f,
                                 center = sp
                             )
@@ -4525,15 +4796,47 @@ fun CadCanvasView(
                 } else if (ent is DxfEntity.TextEntity) {
                     if (showTexts) {
                         val posPx = worldToScreen(ent.position)
-                        fixedTextPaint.textSize = 30f
-                        fixedTextPaint.color = if (isSelected) {
-                            android.graphics.Color.parseColor("#FACC15")
+                        val sizePx = if (ent.height > 1e-4f) {
+                            (ent.height * scale).coerceIn(15f, 120f)
                         } else {
-                            android.graphics.Color.parseColor("#FDE68A")
+                            30f
                         }
                         val linesOfText = ent.text.split("\n")
+                        fixedTextPaint.textSize = sizePx
+                        fixedTextPaint.color = when {
+                            isSelected -> android.graphics.Color.parseColor("#FFFFFF")
+                            else -> ent.colorArgb ?: android.graphics.Color.parseColor("#FDE68A")
+                        }
+                        val lineGap = sizePx * 1.28f
+                        val rot = ent.rotationDeg
+                        val rotText = abs(rot) > 0.01f
+                        if (rotText) {
+                            nativeCanvas.save()
+                            nativeCanvas.rotate(rot, posPx.x, posPx.y)
+                        }
                         linesOfText.forEachIndexed { idx, line ->
-                            nativeCanvas.drawText(line, posPx.x, posPx.y + idx * 36f, fixedTextPaint)
+                            nativeCanvas.drawText(line, posPx.x, posPx.y + idx * lineGap, fixedTextPaint)
+                        }
+                        if (rotText) nativeCanvas.restore()
+
+                        if (isSelected) {
+                            val oldStyle = fixedTextPaint.style
+                            val oldW = fixedTextPaint.strokeWidth
+                            fixedTextPaint.style = android.graphics.Paint.Style.STROKE
+                            fixedTextPaint.strokeWidth = 2.2f
+                            fixedTextPaint.color = android.graphics.Color.parseColor("#38BDF8")
+                            var maxW = 0f
+                            linesOfText.forEach { maxW = max(maxW, fixedTextPaint.measureText(it)) }
+                            val boxH = sizePx * 1.25f * linesOfText.size
+                            nativeCanvas.drawRect(
+                                posPx.x - 8f,
+                                posPx.y - sizePx * 1.05f,
+                                posPx.x + maxW + 8f,
+                                posPx.y - sizePx * 1.05f + boxH + 6f,
+                                fixedTextPaint
+                            )
+                            fixedTextPaint.style = oldStyle
+                            fixedTextPaint.strokeWidth = oldW
                         }
                     }
                 }
@@ -4868,7 +5171,7 @@ private fun FloatingToolButton(
             containerColor = if (active) activeColor else Color(0xCC1E293B),
             contentColor = Color.White,
             disabledContainerColor = Color(0x881E293B),
-            disabledContentColor = Color(0xFF64748B)
+            disabledContentColor = Color(0xFF94A3B8)
         ),
         modifier = Modifier
             .width(58.dp)
@@ -4899,7 +5202,7 @@ private fun BottomActionChip(
         active -> activeColor
         else -> Color(0xCC1E293B)
     }
-    val textColor = if (enabled) Color.White else Color(0xFF64748B)
+    val textColor = if (enabled) Color.White else Color(0xFF94A3B8)
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
@@ -5012,6 +5315,12 @@ class MainActivity : ComponentActivity() {
                     var showInputTextDialog by remember { mutableStateOf(false) }
                     var textInputContent by remember { mutableStateOf("") }
                     var pendingTextAnchor by remember { mutableStateOf<Pt2D?>(null) }
+                    var editingTextId by remember { mutableIntStateOf(-1) }
+                    var showTextPropDialog by remember { mutableStateOf(false) }
+                    var propTextId by remember { mutableIntStateOf(-1) }
+                    var propTextColorPreset by remember { mutableStateOf(DrawColorPreset.YELLOW) }
+                    var propTextHeightInput by remember { mutableStateOf("") }
+                    var propTextRotInput by remember { mutableStateOf("") }
 
                     var divideSubMode by remember { mutableStateOf(DivideSubMode.ON_LINE) }
                     var divideTwoPtStart by remember { mutableStateOf<Pt2D?>(null) }
@@ -5213,13 +5522,16 @@ class MainActivity : ComponentActivity() {
                         val cleanPoly = cleanClosedPolygonVertices(piece.points)
                         if (cleanPoly.size < 3) return
                         val n = cleanPoly.size
-                        val widthsMm = List(n) { idx -> (perSegMm.getOrElse(idx) { 0f }).coerceAtLeast(0f) }
+                        // 保留符号：正=向外加缝，负=向内缩缝
+                        val widthsMm = List(n) { idx -> perSegMm.getOrElse(idx) { 0f } }
                         val offsetsUnit = List(n) { idx -> widthsMm[idx] / currentUnit.mmFactor }
                         val foldThresholdUnit = SEAM_FOLDBACK_MM / currentUnit.mmFactor
-                        val unifiedSeamPts = offsetClosedPolygonWithVariableSeams(
+                        val maxInward = inwardOffsetLimitUnit(cleanPoly)
+                        val unifiedSeamPts = offsetClosedPolygonSigned(
                             poly = cleanPoly,
-                            perSegmentOffsets = offsetsUnit,
-                            foldBackThresholdUnit = foldThresholdUnit
+                            signedOffsetsUnit = offsetsUnit,
+                            foldBackThresholdUnit = foldThresholdUnit,
+                            maxInwardUnit = maxInward
                         )
 
                         val primarySeam = (current.entities.firstOrNull {
@@ -5310,12 +5622,24 @@ class MainActivity : ComponentActivity() {
                         val cleanPoly = cleanClosedPolygonVertices(piece.points)
                         if (cleanPoly.size < 3) return
                         val uniformList = List(cleanPoly.size) { seamWidthMmVal }
-                        val msg = String.format(
-                            Locale.US,
-                            "已加四周连续缝份 %.2f %s（尖角自动圆滑过渡）",
-                            seamWidthMmVal / currentUnit.mmFactor,
-                            currentUnit.label
-                        )
+                        val dVal = seamWidthMmVal / currentUnit.mmFactor
+                        val msg = if (abs(seamWidthMmVal) <= 1e-4f) {
+                            "缝份宽度 0，已移除该裁片缝份线"
+                        } else if (seamWidthMmVal < 0f) {
+                            String.format(
+                                Locale.US,
+                                "已四周向内缩 %.2f %s（轮廓内移，已按裁片尺寸限幅）",
+                                abs(dVal),
+                                currentUnit.label
+                            )
+                        } else {
+                            String.format(
+                                Locale.US,
+                                "已加四周连续缝份 %.2f %s（尖角自动圆滑过渡）",
+                                dVal,
+                                currentUnit.label
+                            )
+                        }
                         rebuildUnifiedConnectedSeamForPiece(piece, uniformList, msg)
                     }
 
@@ -5340,11 +5664,22 @@ class MainActivity : ComponentActivity() {
                                         isSeamEntity(it)
                                 } as? DxfEntity.PolylineEntity
                                 if (existingSeam != null && existingSeam.points.size >= 3) {
-                                    inferPerEdgeWidthsMm(
+                                    val inferred = inferPerEdgeWidthsMm(
                                         poly = cleanPoly,
                                         seamPoly = cleanClosedPolygonVertices(existingSeam.points),
                                         mmPerUnit = currentUnit.mmFactor
                                     )
+                                    // 反推值若彼此接近（说明原本是等宽缝），统一成中位数，
+                                    // 避免反推误差把其它边的宽度也改掉，看起来像"四周一起加了"
+                                    val nz = inferred.filter { it > 0.05f }
+                                    if (nz.size >= 3) {
+                                        val sortedNz = nz.sorted()
+                                        val med = sortedNz[sortedNz.size / 2]
+                                        val spread = (sortedNz.last() - sortedNz.first()) / max(med, 0.1f)
+                                        if (spread < 0.35f) List(n) { med } else inferred
+                                    } else {
+                                        inferred
+                                    }
                                 } else {
                                     List(n) { 0f }
                                 }
@@ -5352,17 +5687,30 @@ class MainActivity : ComponentActivity() {
                         }
 
                         val targetSegIndex = hitSegIndex.coerceIn(0, n - 1)
+                        // 其余边严格沿用原值（含负值），只替换命中边
                         val nextPerSegMm = existingList.mapIndexed { idx, oldMm ->
-                            if (idx == targetSegIndex) seamWidthMmVal else max(oldMm, 0f)
+                            if (idx == targetSegIndex) seamWidthMmVal else oldMm
                         }
+                        pieceEdgeSeamsMm = pieceEdgeSeamsMm + (piece.id to nextPerSegMm)
 
-                        val msg = String.format(
-                            Locale.US,
-                            "第 %d 边缝份 %.2f %s，其余边保持原宽并与四周对接",
-                            targetSegIndex + 1,
-                            seamWidthMmVal / currentUnit.mmFactor,
-                            currentUnit.label
-                        )
+                        val dVal = seamWidthMmVal / currentUnit.mmFactor
+                        val msg = if (seamWidthMmVal < 0f) {
+                            String.format(
+                                Locale.US,
+                                "第 %d 边向内缩 %.2f %s，其余边保持不变",
+                                targetSegIndex + 1,
+                                abs(dVal),
+                                currentUnit.label
+                            )
+                        } else {
+                            String.format(
+                                Locale.US,
+                                "第 %d 边缝份 %.2f %s，其余边保持原宽并与四周对接",
+                                targetSegIndex + 1,
+                                dVal,
+                                currentUnit.label
+                            )
+                        }
                         rebuildUnifiedConnectedSeamForPiece(piece, nextPerSegMm, msg)
                     }
 
@@ -5375,48 +5723,34 @@ class MainActivity : ComponentActivity() {
                             return
                         }
 
-                        var diagRef = 1f
-                        for (poly in solidPolys) {
-                            val d = polyDiagonal(poly.points)
-                            if (d > diagRef) diagRef = d
-                        }
-                        // 容差按裁片尺寸取比例，不再用固定 8（不同单位/缩放下会误判）
-                        val edgeTol = (hitToleranceWorld * 2.0f)
-                            .coerceAtMost(diagRef * 0.10f)
-                            .coerceAtLeast(diagRef * 0.006f)
-
                         var hitPiece: DxfEntity.PolylineEntity? = null
                         var hitEdgeIdx = -1
-                        var bestEdgeDist = edgeTol
+                        var bestRatio = Float.MAX_VALUE
 
+                        // 每条边按"所属裁片自身尺寸"判贴边：缝份线本身不参与（isOuterSolidEntity 已排除）
                         for (poly in solidPolys) {
                             val cleanPoly = cleanClosedPolygonVertices(poly.points)
                             val m = cleanPoly.size
-                            if (m >= 3) {
-                                for (i in 0 until m) {
-                                    val d = distToSegment(tapWorld, cleanPoly[i], cleanPoly[(i + 1) % m])
-                                    if (d < bestEdgeDist) {
-                                        bestEdgeDist = d
-                                        hitPiece = poly
-                                        hitEdgeIdx = i
-                                    }
+                            if (m < 3) continue
+                            val ownDiag = max(polyDiagonal(cleanPoly), 1e-4f)
+                            val tol = (hitToleranceWorld * 2.2f)
+                                .coerceAtMost(ownDiag * 0.06f)
+                                .coerceAtLeast(ownDiag * 0.008f)
+                            for (i in 0 until m) {
+                                val d = distToSegment(tapWorld, cleanPoly[i], cleanPoly[(i + 1) % m])
+                                if (d <= tol && d / ownDiag < bestRatio) {
+                                    bestRatio = d / ownDiag
+                                    hitPiece = poly
+                                    hitEdgeIdx = i
                                 }
                             }
                         }
 
                         val centerPiece = findContainingPieceAtPoint(tapWorld, current.entities, hitToleranceWorld)
-                        val centerInside = centerPiece != null &&
-                            isPointInsidePolygon(tapWorld, cleanClosedPolygonVertices(centerPiece.points))
 
-                        var nearEdge = hitPiece != null && hitEdgeIdx >= 0
-                        if (nearEdge && centerInside && hitPiece != null && hitPiece.id == centerPiece?.id) {
-                            val cen = polygonCentroid(cleanClosedPolygonVertices(hitPiece.points))
-                            val dCenter = hypot(tapWorld.x - cen.x, tapWorld.y - cen.y)
-                            // 明显贴边才按单边处理，否则视为点中心加四周缝
-                            if (dCenter > 1e-4f && bestEdgeDist > 0.6f * dCenter) nearEdge = false
-                        }
-
-                        if (nearEdge && hitPiece != null) {
+                        // 贴边即单边：不再用"到中心距离"反推（细长裁片内部到边总小于到中心，
+                        // 原判定会让所有点击都落到四周分支，这就是单边一直失效的根因）
+                        if (hitPiece != null && hitEdgeIdx >= 0) {
                             applySingleEdgeSeamToPiece(hitPiece, hitEdgeIdx, seamAllowanceMm)
                             return
                         }
@@ -5424,8 +5758,70 @@ class MainActivity : ComponentActivity() {
                         if (centerPiece != null) {
                             applySeamAllowanceToPiece(centerPiece, seamAllowanceMm)
                         } else {
-                            statusText = "点裁片边加单边缝份，点裁片内部加四周缝份，双击改缝宽"
+                            statusText = "点裁片边加单边缝份，点裁片内部加四周缝份，双击改缝宽（负数向内缩）"
                         }
+                    }
+
+                    fun selectedTextEntity(): DxfEntity.TextEntity? {
+                        val cur = model ?: return null
+                        return cur.entities.firstOrNull { it.id == selectedId } as? DxfEntity.TextEntity
+                    }
+
+                    fun openTextPropDialog(textEnt: DxfEntity.TextEntity) {
+                        propTextId = textEnt.id
+                        propTextColorPreset = {
+                            val argb = textEnt.colorArgb
+                            if (argb == null) {
+                                DrawColorPreset.YELLOW
+                            } else {
+                                val r = (argb shr 16) and 0xFF
+                                val g = (argb shr 8) and 0xFF
+                                val b = argb and 0xFF
+                                DrawColorPreset.entries.minByOrNull {
+                                    val cr = (it.color.toArgb() shr 16) and 0xFF
+                                    val cg = (it.color.toArgb() shr 8) and 0xFF
+                                    val cb = it.color.toArgb() and 0xFF
+                                    val dr = cr - r
+                                    val dg = cg - g
+                                    val db = cb - b
+                                    dr * dr + dg * dg + db * db
+                                } ?: DrawColorPreset.YELLOW
+                            }
+                        }()
+                        propTextHeightInput = String.format(Locale.US, "%.2f", textEnt.height)
+                        propTextRotInput = String.format(Locale.US, "%.0f", textEnt.rotationDeg)
+                        showTextPropDialog = true
+                    }
+
+                    fun updateTextEntity(
+                        textId: Int,
+                        newContent: String? = null,
+                        newColor: DrawColorPreset? = null,
+                        newHeight: Float? = null,
+                        newRot: Float? = null
+                    ) {
+                        val cur = model ?: return
+                        val target = cur.entities.firstOrNull {
+                            it.id == textId && it is DxfEntity.TextEntity
+                        } as? DxfEntity.TextEntity ?: return
+                        val updated = target.copy(
+                            text = newContent ?: target.text,
+                            colorArgb = newColor?.color?.toArgb() ?: target.colorArgb,
+                            dxfColorIndex = newColor?.dxfColorIndex ?: target.dxfColorIndex,
+                            height = newHeight ?: target.height,
+                            rotationDeg = newRot ?: target.rotationDeg
+                        )
+                        commitModelChange(cur.copy(entities = cur.entities.map { if (it.id == textId) updated else it }))
+                        showTexts = true
+                        selectedId = textId
+                    }
+
+                    fun deleteTextEntity(textId: Int) {
+                        val cur = model ?: return
+                        val nextModel = cur.copy(entities = cur.entities.filterNot { it.id == textId })
+                        commitModelChange(nextModel)
+                        if (selectedId == textId) selectedId = -1
+                        statusText = "已删除文字"
                     }
 
                     fun deleteSelectedPieces() {
@@ -6425,7 +6821,7 @@ class MainActivity : ComponentActivity() {
                     }
 
                     if (showUnitPickerDialog && pendingUri != null) {
-                        AlertDialog(
+                        AppDialog(
                             onDismissRequest = {
                                 showUnitPickerDialog = false
                                 pendingUri = null
@@ -6441,7 +6837,7 @@ class MainActivity : ComponentActivity() {
                                     Text(
                                         text = "请选择导入时的长度单位（默认已按文件头匹配）：",
                                         fontSize = 13.sp,
-                                        color = Color(0xFF475569)
+                                        color = Color(0xFF94A3B8)
                                     )
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         LengthUnit.entries.forEach { u ->
@@ -6449,8 +6845,8 @@ class MainActivity : ComponentActivity() {
                                             Button(
                                                 onClick = { pendingOpenUnit = u },
                                                 colors = ButtonDefaults.buttonColors(
-                                                    containerColor = if (selected) Color(0xFF2563EB) else Color(0xFFE2E8F0),
-                                                    contentColor = if (selected) Color.White else Color(0xFF0F172A)
+                                                    containerColor = if (selected) Color(0xFF2563EB) else Color(0xFF1F2937),
+                                                    contentColor = if (selected) Color.White else Color(0xFFE5E7EB)
                                                 )
                                             ) {
                                                 Text(u.label)
@@ -6488,7 +6884,7 @@ class MainActivity : ComponentActivity() {
                     }
 
                     if (showColorPaletteDialog) {
-                        AlertDialog(
+                        AppDialog(
                             onDismissRequest = { showColorPaletteDialog = false },
                             title = { Text("选择颜色与线粗") },
                             text = {
@@ -6515,7 +6911,7 @@ class MainActivity : ComponentActivity() {
                                                         .background(preset.color)
                                                         .border(
                                                             width = if (isSel) 3.dp else 1.dp,
-                                                            color = if (isSel) Color(0xFF0F172A) else Color(0xFF94A3B8),
+                                                            color = if (isSel) Color(0xFFE5E7EB) else Color(0xFF94A3B8),
                                                             shape = CircleShape
                                                         )
                                                 )
@@ -6544,7 +6940,7 @@ class MainActivity : ComponentActivity() {
                                                         .background(preset.color)
                                                         .border(
                                                             width = if (isSel) 3.dp else 1.dp,
-                                                            color = if (isSel) Color(0xFF0F172A) else Color(0xFF94A3B8),
+                                                            color = if (isSel) Color(0xFFE5E7EB) else Color(0xFF94A3B8),
                                                             shape = CircleShape
                                                         )
                                                 )
@@ -6564,8 +6960,8 @@ class MainActivity : ComponentActivity() {
                                                 },
                                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                                 colors = ButtonDefaults.buttonColors(
-                                                    containerColor = if (isSel) Color(0xFF2563EB) else Color(0xFFE2E8F0),
-                                                    contentColor = if (isSel) Color.White else Color(0xFF0F172A)
+                                                    containerColor = if (isSel) Color(0xFF2563EB) else Color(0xFF1F2937),
+                                                    contentColor = if (isSel) Color.White else Color(0xFFE5E7EB)
                                                 )
                                             ) {
                                                 Text(thick.label, fontSize = 11.sp, maxLines = 1, softWrap = false)
@@ -6583,7 +6979,7 @@ class MainActivity : ComponentActivity() {
                     }
 
                     if (showControlCountDialog) {
-                        AlertDialog(
+                        AppDialog(
                             onDismissRequest = { showControlCountDialog = false },
                             title = { Text("设置控制点数量") },
                             text = {
@@ -6620,12 +7016,12 @@ class MainActivity : ComponentActivity() {
                     }
 
                     if (showPieceMoveDialog) {
-                        AlertDialog(
+                        AppDialog(
                             onDismissRequest = { showPieceMoveDialog = false },
                             title = { Text("裁片平移（${currentUnit.label}）") },
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("方式一：按单向距离平移", fontSize = 12.sp, color = Color(0xFF475569))
+                                    Text("方式一：按单向距离平移", fontSize = 12.sp, color = Color(0xFF94A3B8))
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         MoveDirection4.entries.forEach { d ->
                                             val sel = pieceMoveDir == d
@@ -6633,8 +7029,8 @@ class MainActivity : ComponentActivity() {
                                                 onClick = { pieceMoveDir = d },
                                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                                 colors = ButtonDefaults.buttonColors(
-                                                    containerColor = if (sel) Color(0xFF2563EB) else Color(0xFFE2E8F0),
-                                                    contentColor = if (sel) Color.White else Color(0xFF0F172A)
+                                                    containerColor = if (sel) Color(0xFF2563EB) else Color(0xFF1F2937),
+                                                    contentColor = if (sel) Color.White else Color(0xFFE5E7EB)
                                                 )
                                             ) {
                                                 Text(d.label, fontSize = 12.sp)
@@ -6648,7 +7044,7 @@ class MainActivity : ComponentActivity() {
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         label = { Text("平移距离 (${currentUnit.label})") }
                                     )
-                                    Text("方式二：按 X / Y 增量平移（可留空）", fontSize = 12.sp, color = Color(0xFF475569))
+                                    Text("方式二：按 X / Y 增量平移（可留空）", fontSize = 12.sp, color = Color(0xFF94A3B8))
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         OutlinedTextField(
                                             value = pieceMoveXInput,
@@ -6696,7 +7092,7 @@ class MainActivity : ComponentActivity() {
 
                     if (showPieceRotateDialog) {
                         val quickAngles = listOf(15f, 30f, 45f, 90f, 180f, -90f)
-                        AlertDialog(
+                        AppDialog(
                             onDismissRequest = { showPieceRotateDialog = false },
                             title = { Text("旋转角度") },
                             text = {
@@ -6739,7 +7135,7 @@ class MainActivity : ComponentActivity() {
                     }
 
                     if (showPieceFlipDialog) {
-                        AlertDialog(
+                        AppDialog(
                             onDismissRequest = { showPieceFlipDialog = false },
                             title = { Text("翻转方向") },
                             text = {
@@ -6774,20 +7170,38 @@ class MainActivity : ComponentActivity() {
                     }
 
                     if (showSeamWidthDialog) {
-                        AlertDialog(
+                        AppDialog(
                             onDismissRequest = { showSeamWidthDialog = false },
-                            title = { Text("缝份宽度设置（当前 ${currentUnit.label}）") },
+                            title = { Text("缝份宽度（${currentUnit.label}）") },
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text(
-                                        "默认 10mm（1cm）；缝份沿轮廓等距外扩，尖角自动圆滑过渡（原锯齿反折角已修正）：",
+                                        "正数向外加缝，负数向内缩缝，0 删除缝份线。",
                                         fontSize = 12.sp,
-                                        color = Color(0xFF475569)
+                                        color = Color(0xFF94A3B8)
                                     )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        AppChip(
+                                            label = "外扩",
+                                            active = !seamWidthInput.trim().startsWith("-"),
+                                            onClick = {
+                                                seamWidthInput = seamWidthInput.trim().removePrefix("-")
+                                            }
+                                        )
+                                        AppChip(
+                                            label = "内缩",
+                                            active = seamWidthInput.trim().startsWith("-"),
+                                            onClick = {
+                                                val bare = seamWidthInput.trim().removePrefix("-")
+                                                seamWidthInput = if (bare.isEmpty()) "-0.5" else "-$bare"
+                                            }
+                                        )
+                                    }
                                     OutlinedTextField(
                                         value = seamWidthInput,
                                         onValueChange = { seamWidthInput = it },
                                         singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         label = { Text("缝份宽度 (${currentUnit.label})") }
                                     )
@@ -6796,9 +7210,9 @@ class MainActivity : ComponentActivity() {
                             confirmButton = {
                                 TextButton(
                                     onClick = {
-                                        val v = seamWidthInput.trim().toFloatOrNull()
+                                        val v = seamWidthInput.trim().removeSuffix(".").toFloatOrNull()
                                         showSeamWidthDialog = false
-                                        if (v != null && v > 0f) {
+                                        if (v != null) {
                                             val widthMm = v * currentUnit.mmFactor
                                             seamAllowanceMm = widthMm
                                             val curModel = model
@@ -6808,8 +7222,17 @@ class MainActivity : ComponentActivity() {
                                             if (targetPiece != null) {
                                                 applySeamAllowanceToPiece(targetPiece, widthMm)
                                             } else {
-                                                statusText = String.format(Locale.US, "已设缝份宽度 %.2f %s", v, currentUnit.label)
+                                                val mode = if (widthMm < 0f) "向内缩" else "向外加"
+                                                statusText = String.format(
+                                                    Locale.US,
+                                                    "已设缝份宽度 %.2f %s（%s），点裁片边加单边，点内部加四周",
+                                                    abs(v),
+                                                    currentUnit.label,
+                                                    mode
+                                                )
                                             }
+                                        } else {
+                                            statusText = "请输入数字，例如 1 或 -0.5"
                                         }
                                     }
                                 ) {
@@ -6825,12 +7248,12 @@ class MainActivity : ComponentActivity() {
                     }
 
                     if (showPointMoveDialog) {
-                        AlertDialog(
+                        AppDialog(
                             onDismissRequest = { showPointMoveDialog = false },
                             title = { Text("移动点（${currentUnit.label}）") },
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("方式一：按单向距离移动选中点", fontSize = 12.sp, color = Color(0xFF475569))
+                                    Text("方式一：按单向距离移动选中点", fontSize = 12.sp, color = Color(0xFF94A3B8))
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         MoveDirection4.entries.forEach { d ->
                                             val sel = pointMoveDir == d
@@ -6838,8 +7261,8 @@ class MainActivity : ComponentActivity() {
                                                 onClick = { pointMoveDir = d },
                                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                                 colors = ButtonDefaults.buttonColors(
-                                                    containerColor = if (sel) Color(0xFF2563EB) else Color(0xFFE2E8F0),
-                                                    contentColor = if (sel) Color.White else Color(0xFF0F172A)
+                                                    containerColor = if (sel) Color(0xFF2563EB) else Color(0xFF1F2937),
+                                                    contentColor = if (sel) Color.White else Color(0xFFE5E7EB)
                                                 )
                                             ) {
                                                 Text(d.label, fontSize = 12.sp)
@@ -6853,7 +7276,7 @@ class MainActivity : ComponentActivity() {
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                         label = { Text("移动距离 (${currentUnit.label})") }
                                     )
-                                    Text("方式二：按 X / Y 增量移动选中点（可留空）", fontSize = 12.sp, color = Color(0xFF475569))
+                                    Text("方式二：按 X / Y 增量移动选中点（可留空）", fontSize = 12.sp, color = Color(0xFF94A3B8))
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         OutlinedTextField(
                                             value = pointMoveXInput,
@@ -6911,7 +7334,7 @@ class MainActivity : ComponentActivity() {
                         val isPolyDialog = (activeTool == CanvasTool.POINT_LINE_TOOL && activeLineSubMode == LineToolSubMode.POLYGON) ||
                             (isPieceShapeDialog && activePieceSubMode == PieceToolSubMode.PIECE_POLYGON)
 
-                        AlertDialog(
+                        AppDialog(
                             onDismissRequest = {
                                 showShapeSizeDialog = false
                                 pendingShapeAnchor = null
@@ -7057,7 +7480,7 @@ class MainActivity : ComponentActivity() {
                     }
 
                     if (showDrawDimensionDialog) {
-                        AlertDialog(
+                        AppDialog(
                             onDismissRequest = {
                                 showDrawDimensionDialog = false
                                 pendingPolylineStartA = null
@@ -7070,7 +7493,7 @@ class MainActivity : ComponentActivity() {
                                     Text(
                                         "线长支持正负值（顺/逆方向沿线走）；X/Y 留空则按线长生成：",
                                         fontSize = 12.sp,
-                                        color = Color(0xFF475569)
+                                        color = Color(0xFF94A3B8)
                                     )
                                     OutlinedTextField(
                                         value = drawLengthInput,
@@ -7167,7 +7590,7 @@ class MainActivity : ComponentActivity() {
                     }
 
                     if (showAddPointDimDialog) {
-                        AlertDialog(
+                        AppDialog(
                             onDismissRequest = { showAddPointDimDialog = false },
                             title = { Text("按尺寸增加点（${currentUnit.label}）") },
                             text = {
@@ -7175,7 +7598,7 @@ class MainActivity : ComponentActivity() {
                                     Text(
                                         "输入距离后，点选起始端点再点选要加点的线（支持正负方向）：",
                                         fontSize = 12.sp,
-                                        color = Color(0xFF475569)
+                                        color = Color(0xFF94A3B8)
                                     )
                                     OutlinedTextField(
                                         value = addPointDistInput,
@@ -7210,7 +7633,7 @@ class MainActivity : ComponentActivity() {
                     }
 
                     if (showDivideDialog) {
-                        AlertDialog(
+                        AppDialog(
                             onDismissRequest = {
                                 showDivideDialog = false
                                 pendingDivideSegment = null
@@ -7267,12 +7690,13 @@ class MainActivity : ComponentActivity() {
                     }
 
                     if (showInputTextDialog) {
-                        AlertDialog(
+                        AppDialog(
                             onDismissRequest = {
                                 showInputTextDialog = false
                                 pendingTextAnchor = null
+                                editingTextId = -1
                             },
-                            title = { Text("输入文字内容") },
+                            title = { Text(if (editingTextId >= 0) "编辑文字内容" else "输入文字内容") },
                             text = {
                                 OutlinedTextField(
                                     value = textInputContent,
@@ -7286,10 +7710,15 @@ class MainActivity : ComponentActivity() {
                                     onClick = {
                                         val content = textInputContent.trim()
                                         val anchor = pendingTextAnchor
+                                        val editId = editingTextId
                                         showInputTextDialog = false
                                         pendingTextAnchor = null
+                                        editingTextId = -1
                                         val current = model
-                                        if (content.isNotEmpty() && anchor != null && current != null) {
+                                        if (content.isNotEmpty() && editId >= 0) {
+                                            updateTextEntity(editId, newContent = content)
+                                            statusText = "已更新文字: $content"
+                                        } else if (content.isNotEmpty() && anchor != null && current != null) {
                                             val defaultZipEntry = zipSession?.entries?.firstOrNull { it.parsedAsText }?.name
                                             val newText = DxfEntity.TextEntity(
                                                 id = nextEntityId++,
@@ -7307,7 +7736,8 @@ class MainActivity : ComponentActivity() {
                                             commitModelChange(current.copy(entities = current.entities + newText))
                                             selectedId = newText.id
                                             showTexts = true
-                                            statusText = "已添加文字: $content"
+                                            fitCounter++
+                                            statusText = "已添加文字: $content（已自动居中，双击文字改颜色与大小）"
                                         }
                                     }
                                 ) {
@@ -7327,6 +7757,93 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
+                    if (showTextPropDialog) {
+                        AppDialog(
+                            onDismissRequest = { showTextPropDialog = false },
+                            title = { Text("文字样式") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text("颜色", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        DrawColorPreset.entries.chunked(5).forEach { rowPresets ->
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                rowPresets.forEach { preset ->
+                                                    AppChip(
+                                                        label = preset.label,
+                                                        active = propTextColorPreset == preset,
+                                                        dotColor = preset.color,
+                                                        onClick = { propTextColorPreset = preset }
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedTextField(
+                                            value = propTextHeightInput,
+                                            onValueChange = { propTextHeightInput = it },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f),
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            label = { Text("字高(${currentUnit.label})") }
+                                        )
+                                        OutlinedTextField(
+                                            value = propTextRotInput,
+                                            onValueChange = { propTextRotInput = it },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f),
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            label = { Text("旋转(度)") }
+                                        )
+                                    }
+                                    Text(
+                                        "双击画布上的文字可直接改颜色与大小。",
+                                        fontSize = 11.sp,
+                                        color = Color(0xFF94A3B8)
+                                    )
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    onClick = {
+                                        val hVal = propTextHeightInput.trim().toFloatOrNull()
+                                        val rVal = propTextRotInput.trim().toFloatOrNull()
+                                        val safeH = hVal?.coerceIn(0.2f, 200f)
+                                        val safeR = rVal?.let { it % 360f }
+                                        val targetId = propTextId
+                                        showTextPropDialog = false
+                                        if (targetId >= 0) {
+                                            updateTextEntity(
+                                                textId = targetId,
+                                                newColor = propTextColorPreset,
+                                                newHeight = safeH,
+                                                newRot = safeR
+                                            )
+                                            statusText = "文字样式已更新"
+                                        }
+                                    }
+                                ) {
+                                    Text("确定")
+                                }
+                            },
+                            dismissButton = {
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton(
+                                        onClick = {
+                                            showTextPropDialog = false
+                                            if (propTextId >= 0) deleteTextEntity(propTextId)
+                                        }
+                                    ) {
+                                        Text("删除文字")
+                                    }
+                                    TextButton(onClick = { showTextPropDialog = false }) {
+                                        Text("取消")
+                                    }
+                                }
+                            }
+                        )
+                    }
+
                     if (showFillAlphaDialog) {
                         val alphaOptions = listOf(
                             0.20f to "20%",
@@ -7334,7 +7851,7 @@ class MainActivity : ComponentActivity() {
                             0.60f to "60%",
                             0.80f to "80%"
                         )
-                        AlertDialog(
+                        AppDialog(
                             onDismissRequest = { showFillAlphaDialog = false },
                             title = { Text("裁片填色透明度") },
                             text = {
@@ -7352,8 +7869,8 @@ class MainActivity : ComponentActivity() {
                                                 },
                                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                                 colors = ButtonDefaults.buttonColors(
-                                                    containerColor = if (sel) Color(0xFF2563EB) else Color(0xFFE2E8F0),
-                                                    contentColor = if (sel) Color.White else Color(0xFF0F172A)
+                                                    containerColor = if (sel) Color(0xFF2563EB) else Color(0xFF1F2937),
+                                                    contentColor = if (sel) Color.White else Color(0xFFE5E7EB)
                                                 )
                                             ) {
                                                 Text(pctLabel, fontSize = 12.sp)
@@ -7493,9 +8010,20 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                     CanvasTool.TEXT_TOOL -> {
-                                        pendingTextAnchor = rawTap
-                                        textInputContent = ""
-                                        showInputTextDialog = true
+                                        val hitText = current.entities.filterIsInstance<DxfEntity.TextEntity>()
+                                            .firstOrNull { te ->
+                                                val tol = max(te.height * 2.5f, 2f)
+                                                hypot(rawTap.x - te.position.x, rawTap.y - te.position.y) <= tol
+                                            }
+                                        if (hitText != null) {
+                                            selectedId = hitText.id
+                                            openTextPropDialog(hitText)
+                                        } else {
+                                            pendingTextAnchor = rawTap
+                                            editingTextId = -1
+                                            textInputContent = ""
+                                            showInputTextDialog = true
+                                        }
                                     }
                                     else -> Unit
                                 }
@@ -7954,7 +8482,7 @@ class MainActivity : ComponentActivity() {
                                         containerColor = Color(0xCC1E293B),
                                         contentColor = Color.White,
                                         disabledContainerColor = Color(0x881E293B),
-                                        disabledContentColor = Color(0xFF64748B)
+                                        disabledContentColor = Color(0xFF94A3B8)
                                     ),
                                     modifier = Modifier.weight(1f).height(38.dp)
                                 ) {
@@ -7971,7 +8499,7 @@ class MainActivity : ComponentActivity() {
                                             containerColor = Color(0xCC1E293B),
                                             contentColor = Color.White,
                                             disabledContainerColor = Color(0x881E293B),
-                                            disabledContentColor = Color(0xFF64748B)
+                                            disabledContentColor = Color(0xFF94A3B8)
                                         ),
                                         modifier = Modifier.fillMaxWidth().height(38.dp)
                                     ) {
@@ -8256,7 +8784,7 @@ class MainActivity : ComponentActivity() {
                                                     val wDisplay = seamAllowanceMm / currentUnit.mmFactor
                                                     statusText = String.format(
                                                         Locale.US,
-                                                        "缝份(%.1f%s)：点边加单边缝，点中心加四周缝，尖角自动圆滑过渡，双击改缝宽",
+                                                        "缝份(%.1f%s)：点裁片的边=只改那条边(单边)，点裁片内部=四周缝，双击改宽度，负数向内缩",
                                                         wDisplay,
                                                         currentUnit.label
                                                     )
@@ -8446,7 +8974,8 @@ class MainActivity : ComponentActivity() {
                             Column(
                                 modifier = Modifier
                                     .align(Alignment.CenterEnd)
-                                    .padding(end = 8.dp),
+                                    .padding(end = 8.dp)
+                                    .verticalScroll(rememberScrollState()),
                                 verticalArrangement = Arrangement.spacedBy(5.dp),
                                 horizontalAlignment = Alignment.End
                             ) {
@@ -8470,8 +8999,54 @@ class MainActivity : ComponentActivity() {
                                             Pt2D((b[0] + b[2]) * 0.5f, (b[1] + b[3]) * 0.5f)
                                         } ?: Pt2D(0f, 0f)
                                         pendingTextAnchor = anchor
+                                        editingTextId = -1
                                         textInputContent = ""
+                                        showTexts = true
                                         showInputTextDialog = true
+                                    }
+                                )
+                                FloatingToolButton(
+                                    label = "编辑字",
+                                    active = false,
+                                    activeColor = Color(0xFF7C3AED),
+                                    enabled = selectedTextEntity() != null,
+                                    onClick = {
+                                        val te = selectedTextEntity()
+                                        if (te == null) {
+                                            statusText = "先单击画布上的文字再编辑"
+                                        } else {
+                                            editingTextId = te.id
+                                            textInputContent = te.text
+                                            showInputTextDialog = true
+                                        }
+                                    }
+                                )
+                                FloatingToolButton(
+                                    label = "字样式",
+                                    active = false,
+                                    activeColor = Color(0xFF0891B2),
+                                    enabled = selectedTextEntity() != null,
+                                    onClick = {
+                                        val te = selectedTextEntity()
+                                        if (te == null) {
+                                            statusText = "先单击画布上的文字再调样式"
+                                        } else {
+                                            openTextPropDialog(te)
+                                        }
+                                    }
+                                )
+                                FloatingToolButton(
+                                    label = "删字",
+                                    active = false,
+                                    activeColor = Color(0xFFDC2626),
+                                    enabled = selectedTextEntity() != null,
+                                    onClick = {
+                                        val te = selectedTextEntity()
+                                        if (te == null) {
+                                            statusText = "先单击画布上的文字再删除"
+                                        } else {
+                                            deleteTextEntity(te.id)
+                                        }
                                     }
                                 )
                             }
