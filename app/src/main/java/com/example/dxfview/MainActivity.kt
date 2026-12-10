@@ -613,25 +613,91 @@ private fun cleanClosedPolygonVertices(poly: List<Pt2D>): List<Pt2D> {
     return clean
 }
 
-private fun intersectOffsetLines(
-    p1: Pt2D,
-    dir1: Pt2D,
-    p2: Pt2D,
-    dir2: Pt2D,
-    fallback: Pt2D,
-    maxMiterDist: Float
-): Pt2D {
-    val denom = dir1.x * dir2.y - dir1.y * dir2.x
-    if (abs(denom) <= 1e-5f) return fallback
-    val t = ((p2.x - p1.x) * dir2.y - (p2.y - p1.y) * dir2.x) / denom
-    val ix = p1.x + t * dir1.x
-    val iy = p1.y + t * dir1.y
-    val miterDist = hypot(ix - fallback.x, iy - fallback.y)
-    return if (miterDist > maxMiterDist && miterDist > 1e-5f) {
-        val scale = maxMiterDist / miterDist
-        Pt2D(fallback.x + (ix - fallback.x) * scale, fallback.y + (iy - fallback.y) * scale)
-    } else {
-        Pt2D(ix, iy)
+private const val SEAM_FOLDBACK_MM = 15f
+
+/** 多边形包围盒对角线，用于把容差、miter 上限等改成与裁片尺寸成比例 */
+private fun polyDiagonal(poly: List<Pt2D>): Float {
+    if (poly.isEmpty()) return 0f
+    var minX = Float.MAX_VALUE
+    var minY = Float.MAX_VALUE
+    var maxX = -Float.MAX_VALUE
+    var maxY = -Float.MAX_VALUE
+    for (p in poly) {
+        if (p.x < minX) minX = p.x
+        if (p.y < minY) minY = p.y
+        if (p.x > maxX) maxX = p.x
+        if (p.y > maxY) maxY = p.y
+    }
+    return hypot(maxX - minX, maxY - minY)
+}
+
+/** 相对容差去重：DXF/Gerber 采样点很密，绝对容差 1e-4 会留下退化边从而产生尖刺 */
+private fun dedupeClosedPoly(poly: List<Pt2D>, eps: Float): List<Pt2D> {
+    if (poly.size < 2) return poly
+    val out = ArrayList<Pt2D>(poly.size)
+    for (p in poly) {
+        if (out.isEmpty() || hypot(p.x - out.last().x, p.y - out.last().y) > eps) {
+            out.add(p)
+        }
+    }
+    while (out.size >= 3 && hypot(out.first().x - out.last().x, out.first().y - out.last().y) <= eps) {
+        out.removeAt(out.lastIndex)
+    }
+    return out
+}
+
+/** 宽缝份凸角用圆弧(round)过渡，替代原先会自交的锯齿"反折角" */
+private fun arcJoinPoints(vertex: Pt2D, nIn: Pt2D, nOut: Pt2D, radius: Float): List<Pt2D> {
+    val a1 = atan2(nIn.y.toDouble(), nIn.x.toDouble())
+    val a2 = atan2(nOut.y.toDouble(), nOut.x.toDouble())
+    var delta = a2 - a1
+    while (delta > PI) delta -= 2.0 * PI
+    while (delta < -PI) delta += 2.0 * PI
+    val steps = ((abs(delta) / PI) * 9.0).toInt().coerceIn(2, 9)
+    val pts = ArrayList<Pt2D>(steps + 1)
+    for (k in 0..steps) {
+        val a = a1 + delta * k / steps
+        pts.add(Pt2D(vertex.x + cos(a).toFloat() * radius, vertex.y + sin(a).toFloat() * radius))
+    }
+    return pts
+}
+
+/** 记录条数与当前顶点数不一致时按比例映射，避免缝份宽度错位到别的边 */
+private fun resamplePerEdgeWidths(src: List<Float>, targetSize: Int): List<Float> {
+    if (targetSize <= 0) return emptyList()
+    if (src.isEmpty()) return List(targetSize) { 0f }
+    if (src.size == targetSize) return src
+    return List(targetSize) { i ->
+        val pos = (i.toFloat() * src.size / targetSize).toInt().coerceIn(0, src.lastIndex)
+        src[pos]
+    }
+}
+
+/** 从已有缝份轮廓反推每条边的缝宽(mm)，替代写死的 10f 默认值 */
+private fun inferPerEdgeWidthsMm(poly: List<Pt2D>, seamPoly: List<Pt2D>, mmPerUnit: Float): List<Float> {
+    val n = poly.size
+    val m = seamPoly.size
+    if (n < 3 || m < 3) return List(n) { 0f }
+    return List(n) { i ->
+        val a = poly[i]
+        val b = poly[(i + 1) % n]
+        val samples = ArrayList<Float>(3)
+        for (t in floatArrayOf(0.35f, 0.5f, 0.65f)) {
+            val p = Pt2D(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+            var best = Float.MAX_VALUE
+            for (j in 0 until m) {
+                val d = distToSegment(p, seamPoly[j], seamPoly[(j + 1) % m])
+                if (d < best) best = d
+            }
+            if (best != Float.MAX_VALUE) samples.add(best)
+        }
+        if (samples.isEmpty()) {
+            0f
+        } else {
+            samples.sort()
+            val mid = samples[samples.size / 2] * mmPerUnit
+            if (mid < 0.06f) 0f else mid
+        }
     }
 }
 
@@ -640,83 +706,86 @@ private fun offsetClosedPolygonWithVariableSeams(
     perSegmentOffsets: List<Float>,
     foldBackThresholdUnit: Float
 ): List<Pt2D> {
-    val clean = cleanClosedPolygonVertices(poly)
+    var clean = cleanClosedPolygonVertices(poly)
+    if (clean.size < 3) return poly
+
+    val diag = polyDiagonal(clean)
+    val eps = max(diag * 2e-4f, 1e-6f)
+    clean = dedupeClosedPoly(clean, eps)
     val n = clean.size
     if (n < 3) return poly
+
+    val offsets = FloatArray(n) { i -> abs(perSegmentOffsets.getOrElse(i) { 0f }) }
+    // 全部为 0 时不再返回与轮廓重合的假缝份，交由调用方删除缝份线
+    if (offsets.all { it <= 1e-5f }) return emptyList()
+
     val isCcw = isPolygonCounterClockwise(clean)
 
-    val offsets = FloatArray(n) { i -> perSegmentOffsets.getOrElse(i) { 0f } }
-    if (offsets.all { abs(it) <= 1e-5f }) return clean
-
-    val normals = Array(n) { i ->
-        edgeOutwardNormal(clean[i], clean[(i + 1) % n], isCcw)
-    }
-    val tangents = Array(n) { i ->
+    val tangents = Array(n) { Pt2D(0f, 0f) }
+    val normals = Array(n) { Pt2D(0f, 0f) }
+    for (i in 0 until n) {
         val a = clean[i]
         val b = clean[(i + 1) % n]
         val dx = b.x - a.x
         val dy = b.y - a.y
-        val len = max(hypot(dx, dy), 1e-6f)
-        Pt2D(dx / len, dy / len)
+        val len = hypot(dx, dy)
+        if (len > eps) {
+            tangents[i] = Pt2D(dx / len, dy / len)
+            normals[i] = if (isCcw) Pt2D(dy / len, -dx / len) else Pt2D(-dy / len, dx / len)
+        }
     }
-    val shiftedStarts = Array(n) { i ->
-        Pt2D(clean[i].x + normals[i].x * offsets[i], clean[i].y + normals[i].y * offsets[i])
-    }
-
-    val corners = Array(n) { i ->
-        val prevSeg = (i - 1 + n) % n
-        val currSeg = i
-        val maxOff = max(abs(offsets[prevSeg]), abs(offsets[currSeg])).coerceAtLeast(1e-3f)
-        val fallback = Pt2D(
-            clean[i].x + (normals[prevSeg].x * offsets[prevSeg] + normals[currSeg].x * offsets[currSeg]) * 0.5f,
-            clean[i].y + (normals[prevSeg].y * offsets[prevSeg] + normals[currSeg].y * offsets[currSeg]) * 0.5f
-        )
-        intersectOffsetLines(
-            p1 = shiftedStarts[prevSeg],
-            dir1 = tangents[prevSeg],
-            p2 = shiftedStarts[currSeg],
-            dir2 = tangents[currSeg],
-            fallback = fallback,
-            maxMiterDist = maxOff * 3.5f
-        )
+    // 退化边继承相邻合法边的法线，杜绝 (0,0) 法线造成的失控交点
+    for (i in 0 until n) {
+        if (hypot(tangents[i].x, tangents[i].y) > 1e-5f) continue
+        var j = (i - 1 + n) % n
+        var guard = 0
+        while (guard < n && hypot(tangents[j].x, tangents[j].y) <= 1e-5f) {
+            j = (j - 1 + n) % n
+            guard++
+        }
+        tangents[i] = tangents[j]
+        normals[i] = normals[j]
     }
 
     val result = ArrayList<Pt2D>(n * 2)
-    for (seg in 0 until n) {
-        val nextCornerIdx = (seg + 1) % n
-        val cStart = corners[seg]
-        val cEnd = corners[nextCornerIdx]
-        val off = offsets[seg]
+    for (i in 0 until n) {
+        val prevSeg = (i - 1 + n) % n
+        val oIn = offsets[prevSeg]
+        val oOut = offsets[i]
+        val v = clean[i]
 
-        if (off >= foldBackThresholdUnit - 1e-4f) {
-            val segLen = hypot(cEnd.x - cStart.x, cEnd.y - cStart.y)
-            val prevSeg = (seg - 1 + n) % n
-            val nextSeg = (seg + 1) % n
-            val turnNotchDepth = min(off * 0.35f, segLen * 0.22f)
+        if (oIn <= 1e-5f && oOut <= 1e-5f) {
+            result.add(v)
+            continue
+        }
 
-            if (turnNotchDepth > 1e-3f && segLen > turnNotchDepth * 2.5f) {
-                val tUnit = tangents[seg]
-                val nUnit = normals[seg]
-                val prevN = normals[prevSeg]
-                val nextN = normals[nextSeg]
+        val nIn = normals[prevSeg]
+        val nOut = normals[i]
+        val target = when {
+            oIn <= 1e-5f -> oOut
+            oOut <= 1e-5f -> oIn
+            else -> (oIn + oOut) * 0.5f
+        }
 
-                val startFoldTip = Pt2D(
-                    cStart.x + tUnit.x * turnNotchDepth + (prevN.x - nUnit.x) * (turnNotchDepth * 0.45f),
-                    cStart.y + tUnit.y * turnNotchDepth + (prevN.y - nUnit.y) * (turnNotchDepth * 0.45f)
-                )
-                val endFoldTip = Pt2D(
-                    cEnd.x - tUnit.x * turnNotchDepth + (nextN.x - nUnit.x) * (turnNotchDepth * 0.45f),
-                    cEnd.y - tUnit.y * turnNotchDepth + (nextN.y - nUnit.y) * (turnNotchDepth * 0.45f)
-                )
+        var bx = nIn.x + nOut.x
+        var by = nIn.y + nOut.y
+        val bl = hypot(bx, by)
+        if (bl <= 1e-5f) {
+            // 两侧法线几乎反向（极窄回勾）：直接贴外侧法线，不产生长刺
+            result.add(Pt2D(v.x + nOut.x * target, v.y + nOut.y * target))
+            continue
+        }
+        bx /= bl
+        by /= bl
+        val cosHalf = bx * nOut.x + by * nOut.y
+        val miterLen = if (cosHalf > 0.05f) target / cosHalf else target * 20f
+        val cap = max(target * 3f, 1e-4f)
 
-                result.add(cStart)
-                result.add(startFoldTip)
-                result.add(endFoldTip)
-            } else {
-                result.add(cStart)
-            }
+        if (miterLen <= cap || target < foldBackThresholdUnit) {
+            val useLen = min(miterLen, cap)
+            result.add(Pt2D(v.x + bx * useLen, v.y + by * useLen))
         } else {
-            result.add(cStart)
+            result.addAll(arcJoinPoints(v, nIn, nOut, target))
         }
     }
     return result
@@ -5064,6 +5133,51 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    fun restorePiecesToInitialHome() {
+                        val current = model ?: return
+                        val outerIds = current.entities.filterIsInstance<DxfEntity.PolylineEntity>()
+                            .filter { it.points.size >= 3 && isOuterSolidEntity(it) }
+                            .map { it.id }
+                            .toSet()
+                        if (outerIds.isEmpty()) {
+                            statusText = "当前没有裁片可归位"
+                            return
+                        }
+                        val targets = if (selectedOuterPieceIds.isNotEmpty()) selectedOuterPieceIds else outerIds
+                        val groupIds = LinkedHashSet<Int>()
+                        targets.forEach { oid ->
+                            val anchor = current.entities.firstOrNull { it.id == oid }
+                            if (anchor != null) groupIds.addAll(collectPieceGroupIds(current.entities, anchor))
+                        }
+                        if (groupIds.isEmpty()) {
+                            statusText = "未找到这些裁片的初始记录"
+                            return
+                        }
+                        var restored = 0
+                        val updatedEntities = current.entities.map { ent ->
+                            if (ent.id in groupIds) {
+                                val initEnt = allInitialEntities[ent.id]
+                                if (initEnt != null) { restored++; initEnt } else ent
+                            } else ent
+                        }
+                        if (restored == 0) {
+                            statusText = "裁片已处于初始位置"
+                            return
+                        }
+                        val b = computeBounds(updatedEntities)
+                        val nextModel = current.copy(
+                            entities = updatedEntities,
+                            minX = b[0],
+                            minY = b[1],
+                            maxX = b[2],
+                            maxY = b[3]
+                        )
+                        commitModelChange(nextModel)
+                        rebuildPieceSelectionFromOuterIds(nextModel, targets)
+                        fitCounter++
+                        statusText = String.format(Locale.US, "已归位 %d 个裁片并居中显示", targets.size)
+                    }
+
                     fun selectPieceAtTap(tapWorld: Pt2D) {
                         val current = model ?: return
                         val hitPiece = findContainingPieceAtPoint(tapWorld, current.entities, 3.0f)
@@ -5099,31 +5213,54 @@ class MainActivity : ComponentActivity() {
                         val cleanPoly = cleanClosedPolygonVertices(piece.points)
                         if (cleanPoly.size < 3) return
                         val n = cleanPoly.size
-                        val offsetsUnit = List(n) { idx ->
-                            (perSegMm.getOrElse(idx) { 0f }) / currentUnit.mmFactor
-                        }
-                        val foldThresholdUnit = 15f / currentUnit.mmFactor
+                        val widthsMm = List(n) { idx -> (perSegMm.getOrElse(idx) { 0f }).coerceAtLeast(0f) }
+                        val offsetsUnit = List(n) { idx -> widthsMm[idx] / currentUnit.mmFactor }
+                        val foldThresholdUnit = SEAM_FOLDBACK_MM / currentUnit.mmFactor
                         val unifiedSeamPts = offsetClosedPolygonWithVariableSeams(
                             poly = cleanPoly,
                             perSegmentOffsets = offsetsUnit,
                             foldBackThresholdUnit = foldThresholdUnit
                         )
 
-                        val defaultZipEntry = zipSession?.entries?.firstOrNull { it.parsedAsText }?.name
-                        val existingPrimarySeam = current.entities.firstOrNull {
-                            it is DxfEntity.PolylineEntity &&
-                                it.ownerPieceId == piece.id &&
-                                isSeamEntity(it)
-                        } as? DxfEntity.PolylineEntity
+                        val primarySeam = (current.entities.firstOrNull {
+                            it is DxfEntity.PolylineEntity && it.ownerPieceId == piece.id &&
+                                it.layer.startsWith("PIECE_SEAM_DASH")
+                        } ?: current.entities.firstOrNull {
+                            it is DxfEntity.PolylineEntity && it.ownerPieceId == piece.id && isSeamEntity(it)
+                        }) as? DxfEntity.PolylineEntity
 
-                        val filteredOthers = current.entities.filterNot {
-                            it.ownerPieceId == piece.id && isSeamEntity(it) && it.id != existingPrimarySeam?.id
+                        val primaryId = primarySeam?.id
+                        // 清掉本裁片的历史缝份线，以及本工具生成的悬空缝份（原裁片已被删除/重建），
+                        // 否则每次点缝份都会叠加出一条新线，越点越乱
+                        val kept = current.entities.filterNot { ent ->
+                            if (ent.id == primaryId) return@filterNot false
+                            if (!isSeamEntity(ent)) return@filterNot false
+                            ent.ownerPieceId == piece.id ||
+                                ent.layer.startsWith("PIECE_SEAM_DASH") ||
+                                ent.layer.startsWith("NEW_PIECE_SEAM_DASH")
                         }
 
-                        val updatedEntities = if (existingPrimarySeam != null) {
-                            filteredOthers.map { ent ->
-                                if (ent.id == existingPrimarySeam.id) {
-                                    existingPrimarySeam.copy(
+                        if (unifiedSeamPts.size < 3) {
+                            val bZero = computeBounds(kept)
+                            val zeroModel = current.copy(
+                                entities = kept,
+                                minX = bZero[0],
+                                minY = bZero[1],
+                                maxX = bZero[2],
+                                maxY = bZero[3]
+                            )
+                            pieceEdgeSeamsMm = pieceEdgeSeamsMm - piece.id
+                            commitModelChange(zeroModel)
+                            rebuildPieceSelectionFromOuterIds(zeroModel, selectedOuterPieceIds + piece.id)
+                            statusText = "该裁片缝份宽度为 0，已移除缝份线"
+                            return
+                        }
+
+                        val defaultZipEntry = zipSession?.entries?.firstOrNull { it.parsedAsText }?.name
+                        val updatedEntities = if (primarySeam != null) {
+                            kept.map { ent ->
+                                if (ent.id == primarySeam.id) {
+                                    primarySeam.copy(
                                         layer = "PIECE_SEAM_DASH",
                                         points = unifiedSeamPts,
                                         closed = true,
@@ -5152,10 +5289,10 @@ class MainActivity : ComponentActivity() {
                                 strokeWidthPx = activeLineThickness.pxWidth,
                                 ownerPieceId = piece.id
                             )
-                            filteredOthers + seamEnt
+                            kept + seamEnt
                         }
 
-                        pieceEdgeSeamsMm = pieceEdgeSeamsMm + (piece.id to perSegMm)
+                        pieceEdgeSeamsMm = pieceEdgeSeamsMm + (piece.id to widthsMm)
                         val b = computeBounds(updatedEntities)
                         val nextModel = current.copy(
                             entities = updatedEntities,
@@ -5173,13 +5310,11 @@ class MainActivity : ComponentActivity() {
                         val cleanPoly = cleanClosedPolygonVertices(piece.points)
                         if (cleanPoly.size < 3) return
                         val uniformList = List(cleanPoly.size) { seamWidthMmVal }
-                        val hasFoldBack = seamWidthMmVal >= 15f - 1e-3f
                         val msg = String.format(
                             Locale.US,
-                            "已加四周连续缝份 %.2f %s%s",
+                            "已加四周连续缝份 %.2f %s（尖角自动圆滑过渡）",
                             seamWidthMmVal / currentUnit.mmFactor,
-                            currentUnit.label,
-                            if (hasFoldBack) "（已自动生成反折角）" else ""
+                            currentUnit.label
                         )
                         rebuildUnifiedConnectedSeamForPiece(piece, uniformList, msg)
                     }
@@ -5194,25 +5329,39 @@ class MainActivity : ComponentActivity() {
                         if (cleanPoly.size < 3) return
                         val n = cleanPoly.size
 
-                        val existingList = pieceEdgeSeamsMm[piece.id]?.takeIf { it.size == n } ?: run {
-                            val existingSeam = current.entities.firstOrNull {
-                                it is DxfEntity.PolylineEntity && it.ownerPieceId == piece.id && isSeamEntity(it)
+                        val recorded = pieceEdgeSeamsMm[piece.id]
+                        val existingList: List<Float> = when {
+                            recorded != null && recorded.size == n -> recorded
+                            recorded != null && recorded.isNotEmpty() -> resamplePerEdgeWidths(recorded, n)
+                            else -> {
+                                val existingSeam = current.entities.firstOrNull {
+                                    it is DxfEntity.PolylineEntity &&
+                                        it.ownerPieceId == piece.id &&
+                                        isSeamEntity(it)
+                                } as? DxfEntity.PolylineEntity
+                                if (existingSeam != null && existingSeam.points.size >= 3) {
+                                    inferPerEdgeWidthsMm(
+                                        poly = cleanPoly,
+                                        seamPoly = cleanClosedPolygonVertices(existingSeam.points),
+                                        mmPerUnit = currentUnit.mmFactor
+                                    )
+                                } else {
+                                    List(n) { 0f }
+                                }
                             }
-                            if (existingSeam != null) List(n) { 10f } else List(n) { 0f }
                         }
 
-                        val targetSegIndices = setOf(hitSegIndex.coerceIn(0, n - 1))
+                        val targetSegIndex = hitSegIndex.coerceIn(0, n - 1)
                         val nextPerSegMm = existingList.mapIndexed { idx, oldMm ->
-                            if (idx in targetSegIndices) seamWidthMmVal else oldMm
+                            if (idx == targetSegIndex) seamWidthMmVal else max(oldMm, 0f)
                         }
 
-                        val hasFoldBack = seamWidthMmVal >= 15f - 1e-3f
                         val msg = String.format(
                             Locale.US,
-                            "单边缝份已与四周对接 %.2f %s%s",
+                            "第 %d 边缝份 %.2f %s，其余边保持原宽并与四周对接",
+                            targetSegIndex + 1,
                             seamWidthMmVal / currentUnit.mmFactor,
-                            currentUnit.label,
-                            if (hasFoldBack) "（≥1.5cm已自动反折角）" else ""
+                            currentUnit.label
                         )
                         rebuildUnifiedConnectedSeamForPiece(piece, nextPerSegMm, msg)
                     }
@@ -5221,8 +5370,21 @@ class MainActivity : ComponentActivity() {
                         val current = model ?: return
                         val solidPolys = current.entities.filterIsInstance<DxfEntity.PolylineEntity>()
                             .filter { it.points.size >= 3 && isOuterSolidEntity(it) }
+                        if (solidPolys.isEmpty()) {
+                            statusText = "当前没有裁片轮廓，先新建或打开裁片再加缝份"
+                            return
+                        }
 
-                        val edgeTol = max(hitToleranceWorld * 2.5f, 8.0f)
+                        var diagRef = 1f
+                        for (poly in solidPolys) {
+                            val d = polyDiagonal(poly.points)
+                            if (d > diagRef) diagRef = d
+                        }
+                        // 容差按裁片尺寸取比例，不再用固定 8（不同单位/缩放下会误判）
+                        val edgeTol = (hitToleranceWorld * 2.0f)
+                            .coerceAtMost(diagRef * 0.10f)
+                            .coerceAtLeast(diagRef * 0.006f)
+
                         var hitPiece: DxfEntity.PolylineEntity? = null
                         var hitEdgeIdx = -1
                         var bestEdgeDist = edgeTol
@@ -5242,16 +5404,27 @@ class MainActivity : ComponentActivity() {
                             }
                         }
 
-                        if (hitPiece != null && hitEdgeIdx >= 0) {
+                        val centerPiece = findContainingPieceAtPoint(tapWorld, current.entities, hitToleranceWorld)
+                        val centerInside = centerPiece != null &&
+                            isPointInsidePolygon(tapWorld, cleanClosedPolygonVertices(centerPiece.points))
+
+                        var nearEdge = hitPiece != null && hitEdgeIdx >= 0
+                        if (nearEdge && centerInside && hitPiece != null && hitPiece.id == centerPiece?.id) {
+                            val cen = polygonCentroid(cleanClosedPolygonVertices(hitPiece.points))
+                            val dCenter = hypot(tapWorld.x - cen.x, tapWorld.y - cen.y)
+                            // 明显贴边才按单边处理，否则视为点中心加四周缝
+                            if (dCenter > 1e-4f && bestEdgeDist > 0.6f * dCenter) nearEdge = false
+                        }
+
+                        if (nearEdge && hitPiece != null) {
                             applySingleEdgeSeamToPiece(hitPiece, hitEdgeIdx, seamAllowanceMm)
                             return
                         }
 
-                        val insidePiece = findContainingPieceAtPoint(tapWorld, current.entities, hitToleranceWorld)
-                        if (insidePiece != null) {
-                            applySeamAllowanceToPiece(insidePiece, seamAllowanceMm)
+                        if (centerPiece != null) {
+                            applySeamAllowanceToPiece(centerPiece, seamAllowanceMm)
                         } else {
-                            statusText = "点裁片边加单边对接缝(≥1.5cm自动反折角)，点中心加四周缝，双击改缝宽"
+                            statusText = "点裁片边加单边缝份，点裁片内部加四周缝份，双击改缝宽"
                         }
                     }
 
@@ -5360,8 +5533,9 @@ class MainActivity : ComponentActivity() {
                         }
 
                         val seamOffsetUnit = seamAllowanceMm / currentUnit.mmFactor
-                        val foldThresholdUnit = 15f / currentUnit.mmFactor
-                        val seamPts = offsetClosedPolygonOutward(outerPts, seamOffsetUnit, foldThresholdUnit)
+                        val foldThresholdUnit = SEAM_FOLDBACK_MM / currentUnit.mmFactor
+                        val rawSeamPts = offsetClosedPolygonOutward(outerPts, seamOffsetUnit, foldThresholdUnit)
+                        val seamPts = if (rawSeamPts.size >= 3) rawSeamPts else outerPts
                         val pb = computeBounds(
                             listOf(
                                 DxfEntity.PolylineEntity(
@@ -6606,7 +6780,7 @@ class MainActivity : ComponentActivity() {
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text(
-                                        "默认 10mm（1cm）；≥ 1.5cm（15mm）边角自动生成反折角：",
+                                        "默认 10mm（1cm）；缝份沿轮廓等距外扩，尖角自动圆滑过渡（原锯齿反折角已修正）：",
                                         fontSize = 12.sp,
                                         color = Color(0xFF475569)
                                     )
@@ -7748,7 +7922,8 @@ class MainActivity : ComponentActivity() {
                                             scaleModel(DxfModel(listOf(v), 0f, 0f, 1f, 1f), ratio).entities.first()
                                         }
                                         seamWidthInput = String.format(Locale.US, "%.1f", seamAllowanceMm / nextU.mmFactor)
-                                        statusText = "单位已切换为 ${nextU.label}"
+                                        fitCounter++
+                                        statusText = "单位已切换为 ${nextU.label}，已自动居中"
                                     },
                                     shape = RoundedCornerShape(16.dp),
                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
@@ -7975,6 +8150,13 @@ class MainActivity : ComponentActivity() {
                                 val hasPieceSelected = selectedId >= 0 || lockedPieceGroupIds.isNotEmpty()
                                 val hasFinishedAction = undoStack.isNotEmpty()
                                 FloatingToolButton(
+                                    label = "归位",
+                                    active = false,
+                                    activeColor = Color(0xFFF97316),
+                                    enabled = model != null,
+                                    onClick = { restorePiecesToInitialHome() }
+                                )
+                                FloatingToolButton(
                                     label = "完成",
                                     active = hasFinishedAction,
                                     activeColor = Color(0xFF16A34A),
@@ -8074,7 +8256,7 @@ class MainActivity : ComponentActivity() {
                                                     val wDisplay = seamAllowanceMm / currentUnit.mmFactor
                                                     statusText = String.format(
                                                         Locale.US,
-                                                        "缝份(%.1f%s)：点边加单边对接缝(≥1.5cm反折角)，点中心加四周缝，双击改缝宽",
+                                                        "缝份(%.1f%s)：点边加单边缝，点中心加四周缝，尖角自动圆滑过渡，双击改缝宽",
                                                         wDisplay,
                                                         currentUnit.label
                                                     )
