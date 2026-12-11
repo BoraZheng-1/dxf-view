@@ -1019,6 +1019,51 @@ private fun inferPerEdgeWidthsMm(poly: List<Pt2D>, seamPoly: List<Pt2D>, mmPerUn
     }
 }
 
+/**
+ * 可变宽度偏移的顶点连接（图2标准服装CAD做法）：
+ * - 每条边沿自身法线外推自身宽度(A=v+nIn*oIn, B=v+nOut*oOut)；
+ * - 明确角点(转角正弦 >= 0.12)：两条偏移线求真实交点，形成 miter 尖角；
+ * - 平缓/密集采样段(|cross|<0.12)：交点在无穷远，绝不求交，退化为法线外推，
+ *   宽度突变时保留 A、B 两点做短斜接——根治曲线采样点冒锯齿长刺；
+ * - 极尖角(交点距离 > 8×缝宽)：bevel 平切兜底，杜绝失控长刺。
+ */
+private fun variableOffsetJoinPoints(
+    v: Pt2D,
+    nIn: Pt2D,
+    nOut: Pt2D,
+    e1: Pt2D,
+    e2: Pt2D,
+    oIn: Float,
+    oOut: Float
+): List<Pt2D> {
+    val ax = v.x + nIn.x * oIn
+    val ay = v.y + nIn.y * oIn
+    val bx = v.x + nOut.x * oOut
+    val by = v.y + nOut.y * oOut
+    val turn = e1.x * e2.y - e1.y * e2.x // cross(e1,e2)=sin(转角)
+    if (abs(turn) < 0.12f) {
+        // 平缓/近共线：法线外推，不求交（交点在无穷远，求交会爆炸成锯齿）
+        if (abs(oIn - oOut) <= 1e-4f) {
+            return listOf(Pt2D(bx, by))
+        }
+        // 单边宽度突变：保留前后两点，短斜接过渡
+        return listOf(Pt2D(ax, ay), Pt2D(bx, by))
+    }
+    // 明确角点：求两条偏移直线的真实交点
+    val dx = bx - ax
+    val dy = by - ay
+    val t1 = (dx * e2.y - dy * e2.x) / turn
+    val px = ax + e1.x * t1
+    val py = ay + e1.y * t1
+    val joinLen = hypot(px - v.x, py - v.y)
+    val maxJoin = max(max(abs(oIn), abs(oOut)) * 8f, 1e-3f)
+    if (joinLen <= maxJoin) {
+        return listOf(Pt2D(px, py)) // miter 尖角，正是图2效果
+    }
+    // 极尖角：bevel 平切，避免失控长刺
+    return listOf(Pt2D(ax, ay), Pt2D(bx, by))
+}
+
 private fun offsetClosedPolygonWithVariableSeams(
     poly: List<Pt2D>,
     perSegmentOffsets: List<Float>,
@@ -1079,40 +1124,11 @@ private fun offsetClosedPolygonWithVariableSeams(
 
         val nIn = normals[prevSeg]
         val nOut = normals[i]
-        val target = when {
-            oIn <= 1e-5f -> oOut
-            oOut <= 1e-5f -> oIn
-            else -> (oIn + oOut) * 0.5f
-        }
-
-        var bx = nIn.x + nOut.x
-        var by = nIn.y + nOut.y
-        val bl = hypot(bx, by)
-        if (bl <= 1e-5f) {
-            // 两侧法线几乎反向（极窄回勾）：直接贴外侧法线，不产生长刺
-            result.add(Pt2D(v.x + nOut.x * target, v.y + nOut.y * target))
-            continue
-        }
-        bx /= bl
-        by /= bl
-        // 与 offsetClosedPolygonSigned 一致：求相邻两条偏移直线的真实交点。
-        // 宽度突变处自然形成方角直角对接；平缓外凸角退化为法线外推，不会拉出菱形锯齿。
-        val e1x = tangents[prevSeg].x
-        val e1y = tangents[prevSeg].y
-        val denom = e1x * nOut.x + e1y * nOut.y
-        if (abs(denom) > 1e-4f) {
-            val dx = nIn.x * oIn - nOut.x * oOut
-            val dy = nIn.y * oIn - nOut.y * oOut
-            val tRaw = -(dx * nOut.x + dy * nOut.y) / denom
-            val capT = max(target * 3f, 1e-4f)
-            val t = tRaw.coerceIn(-capT, capT)
-            result.add(Pt2D(v.x + nIn.x * oIn + e1x * t, v.y + nIn.y * oIn + e1y * t))
-        } else {
-            result.add(Pt2D(
-                v.x + (nIn.x * oIn + nOut.x * oOut) * 0.5f,
-                v.y + (nIn.y * oIn + nOut.y * oOut) * 0.5f
-            ))
-        }
+        // 图2做法：每条边沿自身法线外推自身宽度，角点用统一 miter/bevel 连接。
+        // 平缓采样段不求交、不截断，彻底消除锯齿长刺；宽度突变处形成尖角对接。
+        result.addAll(variableOffsetJoinPoints(
+            v, nIn, nOut, tangents[prevSeg], tangents[i], oIn, oOut
+        ))
     }
     return result
 }
@@ -1226,28 +1242,12 @@ private fun offsetClosedPolygonSigned(
             // 内缩：沿角平分线反方向推进，不做圆弧
             result.add(Pt2D(v.x - bx * useLen, v.y - by * useLen))
         } else {
-            // 外扩（含反折宽缝）：求相邻两条“偏移后直线”的真实交点。
-            // 这样宽度突变处（宽缝边接普通边）会自然形成方角直角对接，正是折边要的效果；
-            // 而平缓外凸角因为 e1·nOut≈0 会退化为纯法线外推，不会被放大成菱形/锯齿。
-            // 旧版统一用角平分线按 miterLen=mag/cosHalf 外推，密集采样外凸角的 cosHalf→0，
-            // 再叠加 foldCap=8×缝宽，就把 50mm 折边拉成一圈向外张开的大菱形——已弃用。
-            val e1x = tangents[prevSeg].x
-            val e1y = tangents[prevSeg].y
-            val denom = e1x * nOut.x + e1y * nOut.y
-            if (abs(denom) > 1e-4f) {
-                val dx = nIn.x * oIn - nOut.x * oOut
-                val dy = nIn.y * oIn - nOut.y * oOut
-                val tRaw = -(dx * nOut.x + dy * nOut.y) / denom
-                val capT = max(mag * 3f, 1e-4f)
-                val t = tRaw.coerceIn(-capT, capT)
-                result.add(Pt2D(v.x + nIn.x * oIn + e1x * t, v.y + nIn.y * oIn + e1y * t))
-            } else {
-                // 相邻边近乎共线：取两偏移点中点（即法线外推，不放大）
-                result.add(Pt2D(
-                    v.x + (nIn.x * oIn + nOut.x * oOut) * 0.5f,
-                    v.y + (nIn.y * oIn + nOut.y * oOut) * 0.5f
-                ))
-            }
+            // 外扩（含反折宽缝）：统一走 miter/bevel 连接（见图2标准服装CAD做法）。
+            // 明确角点求两条偏移线真实交点形成尖角；平缓密集采样段退化为法线外推、
+            // 不求交不截断，宽度突变处形成尖角对接——根治曲线上满屏锯齿长刺。
+            result.addAll(variableOffsetJoinPoints(
+                v, nIn, nOut, tangents[prevSeg], tangents[i], oIn, oOut
+            ))
         }
     }
     return result
