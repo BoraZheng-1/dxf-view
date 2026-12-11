@@ -670,6 +670,60 @@ private fun scaleModel(model: DxfModel, ratio: Float): DxfModel {
     )
 }
 
+/**
+ * 导入文字规整（保持每行是独立 TextEntity，不合并）：
+ * 1) DXF 的方向向量常把横排文字误判成 90/270 度竖排，这里把接近竖直的角度纠正为横排；
+ * 2) 位置几乎重合的多行文字按字高纵向拉开行距，避免叠成一团。
+ */
+private fun normalizeImportedTexts(model: DxfModel): DxfModel {
+    val corrected = model.entities.map { ent ->
+        if (ent is DxfEntity.TextEntity) {
+            var rot = ((ent.rotationDeg % 360f) + 360f) % 360f
+            val horizontal = when {
+                abs(rot - 90f) < 30f -> 0f
+                abs(rot - 270f) < 30f -> 0f
+                abs(rot - 180f) < 30f -> 180f
+                else -> null
+            }
+            if (horizontal != null) ent.copy(rotationDeg = horizontal) else ent
+        } else ent
+    }
+
+    // 按 x 聚成"列"（x 差在 2 倍字高内视为同一列），列内按 y 降序，间距不足就下移
+    val texts = corrected.filterIsInstance<DxfEntity.TextEntity>()
+        .sortedByDescending { it.position.y }
+    val moved = mutableMapOf<Int, Pt2D>()
+    val columns = mutableListOf<MutableList<DxfEntity.TextEntity>>()
+    for (t in texts) {
+        val col = columns.firstOrNull { c ->
+            c.any { abs(it.position.x - t.position.x) <= max(it.height, t.height) * 2f }
+        }
+        if (col != null) col.add(t) else columns.add(mutableListOf(t))
+    }
+    for (col in columns) {
+        var prevBottom = Float.POSITIVE_INFINITY
+        for (t in col.sortedByDescending { it.position.y }) {
+            val h = max(t.height, 1f)
+            val gap = h * 1.35f
+            var y = t.position.y
+            if (prevBottom != Float.POSITIVE_INFINITY && (prevBottom - t.position.y) < gap) {
+                y = prevBottom - gap
+            }
+            if (abs(y - t.position.y) > 1e-3f) moved[t.id] = Pt2D(t.position.x, y)
+            prevBottom = y
+        }
+    }
+    if (moved.isEmpty()) return corrected.let {
+        if (it === model.entities) model else model.copy(entities = it)
+    }
+    val out = corrected.map { ent ->
+        if (ent is DxfEntity.TextEntity && moved.containsKey(ent.id)) {
+            ent.copy(position = moved[ent.id]!!)
+        } else ent
+    }
+    return model.copy(entities = out)
+}
+
 private fun entityBounds(ent: DxfEntity): FloatArray =
     computeBounds(listOf(ent), includeTexts = false)
 
@@ -1041,15 +1095,23 @@ private fun offsetClosedPolygonWithVariableSeams(
         }
         bx /= bl
         by /= bl
-        val cosHalf = bx * nOut.x + by * nOut.y
-        val miterLen = if (cosHalf > 0.05f) target / cosHalf else target * 20f
-        val cap = max(target * 3f, 1e-4f)
-
-        if (miterLen <= cap || target < foldBackThresholdUnit) {
-            val useLen = min(miterLen, cap)
-            result.add(Pt2D(v.x + bx * useLen, v.y + by * useLen))
+        // 与 offsetClosedPolygonSigned 一致：求相邻两条偏移直线的真实交点。
+        // 宽度突变处自然形成方角直角对接；平缓外凸角退化为法线外推，不会拉出菱形锯齿。
+        val e1x = tangents[prevSeg].x
+        val e1y = tangents[prevSeg].y
+        val denom = e1x * nOut.x + e1y * nOut.y
+        if (abs(denom) > 1e-4f) {
+            val dx = nIn.x * oIn - nOut.x * oOut
+            val dy = nIn.y * oIn - nOut.y * oOut
+            val tRaw = -(dx * nOut.x + dy * nOut.y) / denom
+            val capT = max(target * 3f, 1e-4f)
+            val t = tRaw.coerceIn(-capT, capT)
+            result.add(Pt2D(v.x + nIn.x * oIn + e1x * t, v.y + nIn.y * oIn + e1y * t))
         } else {
-            result.addAll(arcJoinPoints(v, nIn, nOut, target))
+            result.add(Pt2D(
+                v.x + (nIn.x * oIn + nOut.x * oOut) * 0.5f,
+                v.y + (nIn.y * oIn + nOut.y * oOut) * 0.5f
+            ))
         }
     }
     return result
@@ -1163,16 +1225,29 @@ private fun offsetClosedPolygonSigned(
         if (target < 0f) {
             // 内缩：沿角平分线反方向推进，不做圆弧
             result.add(Pt2D(v.x - bx * useLen, v.y - by * useLen))
-        } else if (mag >= foldBackThresholdUnit) {
-            // 反折角（袖口/下摆等宽于 1.5cm 的折边）：一律方角斜接，扣倒后才平整。
-            // 放宽斜接长度上限到 8 倍缝宽，避免深 V 尖角被截成钝角。
-            val foldCap = max(mag * 8f, 1e-4f)
-            result.add(Pt2D(v.x + bx * min(miterLen, foldCap), v.y + by * min(miterLen, foldCap)))
-        } else if (miterLen <= cap) {
-            // 普通缝份：尖角圆弧过渡
-            result.add(Pt2D(v.x + bx * useLen, v.y + by * useLen))
         } else {
-            result.addAll(arcJoinPoints(v, nIn, nOut, target))
+            // 外扩（含反折宽缝）：求相邻两条“偏移后直线”的真实交点。
+            // 这样宽度突变处（宽缝边接普通边）会自然形成方角直角对接，正是折边要的效果；
+            // 而平缓外凸角因为 e1·nOut≈0 会退化为纯法线外推，不会被放大成菱形/锯齿。
+            // 旧版统一用角平分线按 miterLen=mag/cosHalf 外推，密集采样外凸角的 cosHalf→0，
+            // 再叠加 foldCap=8×缝宽，就把 50mm 折边拉成一圈向外张开的大菱形——已弃用。
+            val e1x = tangents[prevSeg].x
+            val e1y = tangents[prevSeg].y
+            val denom = e1x * nOut.x + e1y * nOut.y
+            if (abs(denom) > 1e-4f) {
+                val dx = nIn.x * oIn - nOut.x * oOut
+                val dy = nIn.y * oIn - nOut.y * oOut
+                val tRaw = -(dx * nOut.x + dy * nOut.y) / denom
+                val capT = max(mag * 3f, 1e-4f)
+                val t = tRaw.coerceIn(-capT, capT)
+                result.add(Pt2D(v.x + nIn.x * oIn + e1x * t, v.y + nIn.y * oIn + e1y * t))
+            } else {
+                // 相邻边近乎共线：取两偏移点中点（即法线外推，不放大）
+                result.add(Pt2D(
+                    v.x + (nIn.x * oIn + nOut.x * oOut) * 0.5f,
+                    v.y + (nIn.y * oIn + nOut.y * oOut) * 0.5f
+                ))
+            }
         }
     }
     return result
@@ -5483,6 +5558,7 @@ class MainActivity : ComponentActivity() {
                     var statusText by remember { mutableStateOf("请选择 DXF 或 Gerber ZIP 文件") }
                     var currentUnit by remember { mutableStateOf(LengthUnit.MM) }
                     var pendingOpenUnit by remember { mutableStateOf(LengthUnit.MM) }
+                    var pendingConvertSeams by remember { mutableStateOf(true) }
                     var detectedUnitNote by remember { mutableStateOf("") }
                     var showUnitPickerDialog by remember { mutableStateOf(false) }
                     var pendingUri by remember { mutableStateOf<Uri?>(null) }
@@ -5583,7 +5659,6 @@ class MainActivity : ComponentActivity() {
                     var snapEnabled by remember { mutableStateOf(true) }
                     var snapRadiusValue by remember { mutableIntStateOf(10) }
                     var showSnapDialog by remember { mutableStateOf(false) }
-                    var showImportSeamSwapDialog by remember { mutableStateOf(false) }
 
                     var measureSubMode by remember { mutableStateOf(MeasureSubMode.TWO_POINTS) }
                     var measureStart by remember { mutableStateOf<Pt2D?>(null) }
@@ -6778,8 +6853,12 @@ class MainActivity : ComponentActivity() {
                     fun applyLineStyleToSelectedEntity(style: PolylineLineStyle) {
                         val current = model
                         val target = current?.entities?.firstOrNull { it.id == selectedId }
-                        if (target != null && current != null && isInnerHoleLine(target, current.entities)) {
-                            statusText = "镂空线固定为实线，不可更改线型"
+                        // 镂空线固定为实线：点「实线」时拒绝；点「虚线」时允许改成虚线，
+                        // 改成虚线后 isInnerHoleLine 不再成立，镂空自动取消、颜色也可再改。
+                        if (target != null && current != null && isInnerHoleLine(target, current.entities)
+                            && style == PolylineLineStyle.SOLID
+                        ) {
+                            statusText = "镂空线固定为实线；点「虚线」可取消镂空"
                             return
                         }
                         if (target != null && isSeamEntity(target)) {
@@ -7281,7 +7360,7 @@ class MainActivity : ComponentActivity() {
                         statusText = "已恢复"
                     }
 
-                    fun openFileWithUnit(uri: Uri, chosenUnit: LengthUnit) {
+                    fun openFileWithUnit(uri: Uri, chosenUnit: LengthUnit, convertSeams: Boolean) {
                         try {
                             val baseName = resolveDisplayName(this@MainActivity, uri)
                             val bytes = contentResolver.openInputStream(uri)?.use { DxfParser.readAllBytes(it) }
@@ -7296,7 +7375,7 @@ class MainActivity : ComponentActivity() {
                                     startId = 100000
                                 )
                                 val unitRatio = 1f / chosenUnit.mmFactor
-                                val unitModel = scaleModel(rawModel, unitRatio)
+                                val unitModel = normalizeImportedTexts(scaleModel(rawModel, unitRatio))
                                 currentBaseFileName = baseName
                                 currentUnit = chosenUnit
                                 zipSession = session
@@ -7324,9 +7403,11 @@ class MainActivity : ComponentActivity() {
                                 drawPoints = emptyList()
                                 snappedPoint = null
                                 fitCounter++
-                                showImportSeamSwapDialog = unitModel.entities.any {
-                                    it is DxfEntity.PolylineEntity && it.points.size >= 3 && isOuterSolidEntity(it)
-                                }
+                                // 缝份转换改在导入窗口内选择：导入即按选择执行，不再单独弹窗。
+                                // 先清空历史转换记录，避免旧裁片 id 撞上导致"点了转换没反应"。
+                                seamSwapUndo.clear()
+                                seamSwapEdgeUndo.clear()
+                                if (convertSeams) convertImportedSeamsRoles()
 
                                 statusText = if (unitModel.entities.isEmpty()) {
                                     if (session.diagnosticNote.isNotBlank()) {
@@ -7347,7 +7428,7 @@ class MainActivity : ComponentActivity() {
                                 return
                             }
                             val unitRatio = 1f / chosenUnit.mmFactor
-                            val unitModel = scaleModel(parsed, unitRatio)
+                            val unitModel = normalizeImportedTexts(scaleModel(parsed, unitRatio))
                             currentBaseFileName = baseName
                             currentUnit = chosenUnit
                             zipSession = null
@@ -7375,9 +7456,10 @@ class MainActivity : ComponentActivity() {
                             drawPoints = emptyList()
                             snappedPoint = null
                             fitCounter++
-                            showImportSeamSwapDialog = unitModel.entities.any {
-                                it is DxfEntity.PolylineEntity && it.points.size >= 3 && isOuterSolidEntity(it)
-                            }
+                            // 缝份转换改在导入窗口内选择：导入即按选择执行，不再单独弹窗。
+                            seamSwapUndo.clear()
+                            seamSwapEdgeUndo.clear()
+                            if (convertSeams) convertImportedSeamsRoles()
                             statusText = "已加载 ${unitModel.entities.size} 个图元 (${chosenUnit.label})"
                         } catch (e: Exception) {
                             statusText = "打开失败: ${e.message ?: "未知错误"}"
@@ -7509,6 +7591,25 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     }
+                                    Text(
+                                        text = "缝份交换（外实线→缝份线，内线→裁片轮廓）：",
+                                        fontSize = 13.sp,
+                                        color = Color(0xFF94A3B8)
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        listOf(true to "转换", false to "不转换").forEach { (value, label) ->
+                                            val selected = pendingConvertSeams == value
+                                            Button(
+                                                onClick = { pendingConvertSeams = value },
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = if (selected) Color(0xFF2563EB) else Color(0xFF1F2937),
+                                                    contentColor = if (selected) Color.White else Color(0xFFE5E7EB)
+                                                )
+                                            ) {
+                                                Text(label)
+                                            }
+                                        }
+                                    }
                                 }
                             },
                             confirmButton = {
@@ -7516,10 +7617,11 @@ class MainActivity : ComponentActivity() {
                                     onClick = {
                                         val targetUri = pendingUri
                                         val chosen = pendingOpenUnit
+                                        val convert = pendingConvertSeams
                                         showUnitPickerDialog = false
                                         pendingUri = null
                                         if (targetUri != null) {
-                                            openFileWithUnit(targetUri, chosen)
+                                            openFileWithUnit(targetUri, chosen, convert)
                                         }
                                     }
                                 ) {
@@ -8409,8 +8511,8 @@ class MainActivity : ComponentActivity() {
                                             commitModelChange(current.copy(entities = current.entities + newText))
                                             selectedId = newText.id
                                             showTexts = true
-                                            fitCounter++
-                                            statusText = "已添加文字: $content（已自动居中，双击文字改颜色与大小）"
+                                            // 不再自动居中：文字留在所点裁片位置，避免"跑到画面中心"
+                                            statusText = "已添加文字: $content（双击文字改颜色与大小）"
                                         }
                                     }
                                 ) {
@@ -8595,30 +8697,6 @@ class MainActivity : ComponentActivity() {
                             confirmButton = {
                                 TextButton(onClick = { showSnapDialog = false }) {
                                     Text("关闭")
-                                }
-                            }
-                        )
-                    }
-
-                    // 导入 DXF 后询问是否把「外实线→缝份虚线、内线→裁片实线轮廓」
-                    if (showImportSeamSwapDialog) {
-                        AppDialog(
-                            onDismissRequest = { showImportSeamSwapDialog = false },
-                            title = { Text("缝份方向转换") },
-                            text = {
-                                Text("检测到裁片外轮廓与内部虚线。是否把外面的实线改为缝份线、里面的线改为裁片实线轮廓？（仅互换角色，图形形状不变；之后仍可用“缝份交换”按钮换回）")
-                            },
-                            confirmButton = {
-                                TextButton(onClick = {
-                                    showImportSeamSwapDialog = false
-                                    convertImportedSeamsRoles()
-                                }) {
-                                    Text("转换")
-                                }
-                            },
-                            dismissButton = {
-                                TextButton(onClick = { showImportSeamSwapDialog = false }) {
-                                    Text("不转换")
                                 }
                             }
                         )
@@ -9784,27 +9862,25 @@ class MainActivity : ComponentActivity() {
                                     activeColor = Color(0xFF0284C7),
                                     onClick = {
                                         val currentM = model
-                                        // 优先落在当前激活的裁片上：用其锚点作为文字位置并归属该裁片。
+                                        // 必须先点选一个裁片：未选中裁片时不再取画布中心，直接提示。
                                         val targetPid = selectedOuterPieceIds.firstOrNull() ?: -1
-                                        val anchor = if (currentM != null && targetPid >= 0) {
-                                            (currentM.entities.firstOrNull { it.id == targetPid } as? DxfEntity.PolylineEntity)
+                                        if (currentM == null || targetPid < 0) {
+                                            statusText = "请先点选一个裁片，再输入文字"
+                                        } else {
+                                            val anchor = (currentM.entities.firstOrNull { it.id == targetPid }
+                                                as? DxfEntity.PolylineEntity)
                                                 ?.points?.let { poly ->
                                                     val c = polygonCentroid(cleanClosedPolygonVertices(poly))
                                                     Pt2D(c.x, c.y)
                                                 }
                                                 ?: Pt2D(0f, 0f)
-                                        } else {
-                                            currentM?.let {
-                                                val b = computeBounds(it.entities, includeTexts = false)
-                                                Pt2D((b[0] + b[2]) * 0.5f, (b[1] + b[3]) * 0.5f)
-                                            } ?: Pt2D(0f, 0f)
+                                            pendingTextAnchor = anchor
+                                            pendingTextPieceId = targetPid
+                                            editingTextId = -1
+                                            textInputContent = ""
+                                            showTexts = true
+                                            showInputTextDialog = true
                                         }
-                                        pendingTextAnchor = anchor
-                                        pendingTextPieceId = targetPid
-                                        editingTextId = -1
-                                        textInputContent = ""
-                                        showTexts = true
-                                        showInputTextDialog = true
                                     }
                                 )
                                 FloatingToolButton(
