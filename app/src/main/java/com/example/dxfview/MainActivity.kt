@@ -2107,12 +2107,16 @@ private fun buildRegularPolygonPoints(center: Pt2D, radius: Float, sides: Int, s
 }
 
 
-/** 裁片折边换算：缝宽超过 1.5cm 视为折边（袖口 / 下摆一类），裁片下线需含反折量 */
-private fun seamCutWidthsMm(widthsMm: List<Float>): List<Float> =
-    widthsMm.map { w -> if (w > SEAM_FOLDBACK_MM) w + w else w }
+/**
+ * 裁片下线宽度：直接等于设定的缝份宽度（设多少画多少）。
+ * 旧版把 >1.5cm 的缝宽翻倍(w+w)当成"反折量"，导致设 2cm 却画出 4cm、多伸出 2cm，
+ * 且角长度与实线不对称——已取消，缝份线就是实线等距外扩设定宽度的一条完整闭合线。
+ */
+private fun seamCutWidthsMm(widthsMm: List<Float>): List<Float> = widthsMm
 
+/** 不再生成折转线：缝份只有一条等距线。保留函数以兼容调用点，恒为 0。 */
 private fun seamFoldBackWidthsMm(widthsMm: List<Float>): List<Float> =
-    widthsMm.map { w -> if (w > SEAM_FOLDBACK_MM) w else 0f }
+    widthsMm.map { 0f }
 
 /**
  * 角点识别：转角超过阈值(约 28 度)的顶点视为「角」。
@@ -5641,6 +5645,9 @@ class MainActivity : ComponentActivity() {
                     var propTextColorPreset by remember { mutableStateOf(DrawColorPreset.YELLOW) }
                     var propTextHeightInput by remember { mutableStateOf("") }
                     var propTextRotInput by remember { mutableStateOf("") }
+                    var propTextContentInput by remember { mutableStateOf("") }
+                    // 文字移动：>=0 时下一次点画布把该文字放到点击位置
+                    var pendingTextMoveId by remember { mutableIntStateOf(-1) }
 
                     var divideSubMode by remember { mutableStateOf(DivideSubMode.ON_LINE) }
                     var divideTwoPtStart by remember { mutableStateOf<Pt2D?>(null) }
@@ -5869,14 +5876,20 @@ class MainActivity : ComponentActivity() {
                         silent: Boolean = false
                     ) {
                         val current = model ?: return
+                        // 【只针对实线放缝】缝份只能从“实线裁片轮廓”生成一次。
+                        // 若误把已有的虚线缝份线/内部线当作基准，就会在缝份基础上再放一层，
+                        // 出现“实线外2cm + 虚线外2cm = 4cm”的双重缝份。这里硬性拦住。
+                        if (!isOuterSolidEntity(piece)) {
+                            if (!silent) statusText = "缝份只能加在实线裁片轮廓上，不能加在虚线/缝份线上"
+                            return
+                        }
                         val cleanPoly = seamCanonicalPoly(piece.points)
                         if (cleanPoly.size < 3) return
                         val n = cleanPoly.size
                         // 保留符号：正=向外加缝，负=向内缩缝
                         val widthsMm = List(n) { idx -> perSegMm.getOrElse(idx) { 0f } }
-                        // 折边判定：缝宽超过 SEAM_FOLDBACK_MM(1.5cm) 视为折边，按「反折量 = 缝宽」
-                        // 再加一次折转宽度，裁片下线取 2 倍缝宽，并在 1 倍处留一条折转线作压折参考；
-                        // 折角取方角斜接（见 offsetClosedPolygonSigned），扣倒后角部才平整。
+                        // 缝份线 = 实线等距外扩设定宽度（设多少画多少，不再翻倍/反折）；
+                        // 角部走 miter/bevel 对称对接，缝份线与实线各边平行且等长、闭合无断口。
                         val seamOutMm = seamCutWidthsMm(widthsMm)
                         val foldGuideMm = seamFoldBackWidthsMm(widthsMm)
                         val hasFoldBack = foldGuideMm.any { it > 0.05f }
@@ -5906,15 +5919,35 @@ class MainActivity : ComponentActivity() {
                         }) as? DxfEntity.PolylineEntity
 
                         val primaryId = primarySeam?.id
-                        // 清掉本裁片的历史缝份线（含折转线），以及本工具生成的悬空缝份，
-                        // 否则每次点缝份都会叠加出一条新线，越点越乱
+                        // 清掉本裁片的所有历史缝份线，只保留本次由实线等距放出的一条。
+                        // 关键：DXF 导入自带的缝份虚线 layer 未必含 SEAM，归属也可能为空，
+                        // 只靠 isSeamEntity 判不住，会残留成“实线放2cm + 旧虚线再放2cm = 4cm”的双层缝份。
+                        // 因此这里对“围绕本轮廓、面积/质心接近、闭合的虚线圈”同样按旧缝份清除。
+                        val outlineArea = polygonAreaAbs(cleanPoly)
+                        val outlineCenter = polygonCentroid(cleanPoly)
+                        val outlineDiag = max(polyDiagonal(cleanPoly), 1f)
+                        fun isOldSeamRing(ent: DxfEntity): Boolean {
+                            if (ent !is DxfEntity.PolylineEntity) return false
+                            if (!ent.closed || ent.points.size < 3) return false
+                            if (ent.lineStyle != PolylineLineStyle.DASHED && !ent.isInternal) return false
+                            val p = cleanClosedPolygonVertices(ent.points)
+                            if (p.size < 3) return false
+                            val a = polygonAreaAbs(p)
+                            if (a < outlineArea * 0.25f || a > outlineArea * 6f) return false
+                            val c = polygonCentroid(p)
+                            return hypot(c.x - outlineCenter.x, c.y - outlineCenter.y) <= outlineDiag * 0.6f
+                        }
                         val kept = current.entities.filterNot { ent ->
-                            if (ent.id == primaryId) return@filterNot false
-                            if (!isSeamEntity(ent)) return@filterNot false
-                            ent.ownerPieceId == piece.id ||
-                                ent.layer.startsWith("PIECE_SEAM_DASH") ||
-                                ent.layer.startsWith("PIECE_SEAM_FOLD") ||
-                                ent.layer.startsWith("NEW_PIECE_SEAM_DASH")
+                            if (ent.id == piece.id || ent.id == primaryId) return@filterNot false
+                            // 明确归属别的裁片的线一律不动，避免误删其他裁片缝份
+                            val owner = ent.ownerPieceId
+                            if (owner != null && owner != piece.id) return@filterNot false
+                            val markedSeam = isSeamEntity(ent) ||
+                                (ent is DxfEntity.PolylineEntity && (
+                                    ent.layer.startsWith("PIECE_SEAM") ||
+                                    ent.layer.startsWith("NEW_PIECE_SEAM")))
+                            // 无归属或归属本裁片、且几何上围绕本轮廓的旧虚线圈 → 旧缝份，清掉
+                            markedSeam || isOldSeamRing(ent)
                         }
 
                         if (unifiedSeamPts.size < 3) {
@@ -5971,7 +6004,8 @@ class MainActivity : ComponentActivity() {
                             )
                             kept + seamEnt
                         }
-                        // 反折量对应的折转线：只在缝宽超过 1.5cm 时生成，压折时对齐这条线
+                        // 折转线：seamFoldBackWidthsMm 恒为 0，hasFoldBack=false，故此分支不再生成折转线。
+                        // 保留代码仅为兼容既有调用结构，缝份只有一条等距闭合线。
                         val updatedEntities = if (foldGuidePts.size >= 3) {
                             seamBase + DxfEntity.PolylineEntity(
                                 id = nextEntityId++,
@@ -6036,22 +6070,10 @@ class MainActivity : ComponentActivity() {
                                 abs(dVal),
                                 currentUnit.label
                             )
-                        } else if (abs(seamWidthMmVal) > SEAM_FOLDBACK_MM) {
-                            val fbD = seamWidthMmVal * 2f / currentUnit.mmFactor
-                            String.format(
-                                Locale.US,
-                                "已加四周折边 %.2f %s，含反折量 %.2f %s（裁片下线 %.2f %s，折角取方角）",
-                                dVal,
-                                currentUnit.label,
-                                dVal,
-                                currentUnit.label,
-                                abs(fbD),
-                                currentUnit.label
-                            )
                         } else {
                             String.format(
                                 Locale.US,
-                                "已加四周连续缝份 %.2f %s（尖角自动圆滑过渡）",
+                                "已加四周连续缝份 %.2f %s（实线等距外扩，闭合无断口，角部对称对接）",
                                 dVal,
                                 currentUnit.label
                             )
@@ -6507,7 +6529,23 @@ class MainActivity : ComponentActivity() {
                         }()
                         propTextHeightInput = String.format(Locale.US, "%.2f", textEnt.height)
                         propTextRotInput = String.format(Locale.US, "%.0f", textEnt.rotationDeg)
+                        propTextContentInput = textEnt.text
                         showTextPropDialog = true
+                    }
+
+                    /** 复制文字实体：在原地右下方偏移一个字高，归属同一裁片 */
+                    fun copyTextEntity(textId: Int) {
+                        val cur = model ?: return
+                        val src = cur.entities.firstOrNull { it.id == textId } as? DxfEntity.TextEntity ?: return
+                        val gap = max(src.height * 1.6f, src.height + 0.2f)
+                        val copy = src.copy(
+                            id = nextEntityId++,
+                            position = Pt2D(src.position.x + gap, src.position.y - gap)
+                        )
+                        commitModelChange(cur.copy(entities = cur.entities + copy))
+                        selectedId = copy.id
+                        showTexts = true
+                        statusText = "已复制文字，双击文字可编辑/移动"
                     }
 
                     fun updateTextEntity(
@@ -6515,7 +6553,9 @@ class MainActivity : ComponentActivity() {
                         newContent: String? = null,
                         newColor: DrawColorPreset? = null,
                         newHeight: Float? = null,
-                        newRot: Float? = null
+                        newRot: Float? = null,
+                        newPosition: Pt2D? = null,
+                        newOwnerPieceId: Int? = null
                     ) {
                         val cur = model ?: return
                         val target = cur.entities.firstOrNull {
@@ -6526,7 +6566,9 @@ class MainActivity : ComponentActivity() {
                             colorArgb = newColor?.color?.toArgb() ?: target.colorArgb,
                             dxfColorIndex = newColor?.dxfColorIndex ?: target.dxfColorIndex,
                             height = newHeight ?: target.height,
-                            rotationDeg = newRot ?: target.rotationDeg
+                            rotationDeg = newRot ?: target.rotationDeg,
+                            position = newPosition ?: target.position,
+                            ownerPieceId = newOwnerPieceId ?: target.ownerPieceId
                         )
                         commitModelChange(cur.copy(entities = cur.entities.map { if (it.id == textId) updated else it }))
                         showTexts = true
@@ -8536,9 +8578,16 @@ class MainActivity : ComponentActivity() {
                     if (showTextPropDialog) {
                         AppDialog(
                             onDismissRequest = { showTextPropDialog = false },
-                            title = { Text("文字样式") },
+                            title = { Text("文字") },
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    OutlinedTextField(
+                                        value = propTextContentInput,
+                                        onValueChange = { propTextContentInput = it },
+                                        singleLine = false,
+                                        maxLines = 4,
+                                        label = { Text("文字内容") }
+                                    )
                                     Text("颜色", fontSize = 12.sp, color = Color(0xFF94A3B8))
                                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                         DrawColorPreset.entries.chunked(5).forEach { rowPresets ->
@@ -8573,7 +8622,7 @@ class MainActivity : ComponentActivity() {
                                         )
                                     }
                                     Text(
-                                        "双击画布上的文字可直接改颜色与大小。",
+                                        "双击画布上的文字可直接编辑内容、改颜色与大小。",
                                         fontSize = 11.sp,
                                         color = Color(0xFF94A3B8)
                                     )
@@ -8586,16 +8635,18 @@ class MainActivity : ComponentActivity() {
                                         val rVal = propTextRotInput.trim().toFloatOrNull()
                                         val safeH = hVal?.coerceIn(0.2f, 200f)
                                         val safeR = rVal?.let { it % 360f }
+                                        val newContent = propTextContentInput.trim()
                                         val targetId = propTextId
                                         showTextPropDialog = false
                                         if (targetId >= 0) {
                                             updateTextEntity(
                                                 textId = targetId,
+                                                newContent = newContent.ifEmpty { null },
                                                 newColor = propTextColorPreset,
                                                 newHeight = safeH,
                                                 newRot = safeR
                                             )
-                                            statusText = "文字样式已更新"
+                                            statusText = "文字已更新"
                                         }
                                     }
                                 ) {
@@ -8604,6 +8655,27 @@ class MainActivity : ComponentActivity() {
                             },
                             dismissButton = {
                                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton(
+                                        onClick = {
+                                            val targetId = propTextId
+                                            showTextPropDialog = false
+                                            if (targetId >= 0) {
+                                                pendingTextMoveId = targetId
+                                                statusText = "移动文字：双击画布选择新位置"
+                                            }
+                                        }
+                                    ) {
+                                        Text("移动")
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            val targetId = propTextId
+                                            showTextPropDialog = false
+                                            if (targetId >= 0) copyTextEntity(targetId)
+                                        }
+                                    ) {
+                                        Text("复制")
+                                    }
                                     TextButton(
                                         onClick = {
                                             showTextPropDialog = false
@@ -8829,6 +8901,15 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                     CanvasTool.TEXT_TOOL -> {
+                                        // 文字移动模式：双击画布把待移动文字放到该点，并归属该处裁片
+                                        if (pendingTextMoveId >= 0) {
+                                            val moveId = pendingTextMoveId
+                                            pendingTextMoveId = -1
+                                            val ownerId = findContainingPieceIdForPoints(listOf(rawTap), current.entities)
+                                            updateTextEntity(moveId, newPosition = rawTap, newOwnerPieceId = ownerId)
+                                            statusText = "文字已移动到新位置"
+                                            return@CadCanvasView
+                                        }
                                         val hitText = current.entities.filterIsInstance<DxfEntity.TextEntity>()
                                             .firstOrNull { te ->
                                                 val tol = max(te.height * 2.5f, 2f)
@@ -9527,6 +9608,17 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             )
+
+                            // 文字显示开关：移到"缝份显"下面，始终可见（原在文字专用工具栏）
+                            FloatingToolButton(
+                                label = if (showTexts) "字显" else "字隐",
+                                active = showTexts,
+                                activeColor = Color(0xFF16A34A),
+                                onClick = {
+                                    showTexts = !showTexts
+                                    statusText = if (showTexts) "文字显示已开" else "文字显示已关"
+                                }
+                            )
                         }
 
                         // 右侧上下文子工具栏
@@ -9838,97 +9930,10 @@ class MainActivity : ComponentActivity() {
                                     }
                                 )
                             }
-                        } else if (activeTool == CanvasTool.TEXT_TOOL) {
-                            Column(
-                                modifier = Modifier
-                                    .align(Alignment.CenterEnd)
-                                    .padding(end = 8.dp)
-                                    .verticalScroll(rememberScrollState()),
-                                verticalArrangement = Arrangement.spacedBy(5.dp),
-                                horizontalAlignment = Alignment.End
-                            ) {
-                                FloatingToolButton(
-                                    label = if (showTexts) "字显" else "字隐",
-                                    active = showTexts,
-                                    activeColor = Color(0xFF16A34A),
-                                    onClick = {
-                                        showTexts = !showTexts
-                                        statusText = if (showTexts) "文字显示已开" else "文字显示已关"
-                                    }
-                                )
-                                FloatingToolButton(
-                                    label = "输入字",
-                                    active = false,
-                                    activeColor = Color(0xFF0284C7),
-                                    onClick = {
-                                        val currentM = model
-                                        // 必须先点选一个裁片：未选中裁片时不再取画布中心，直接提示。
-                                        val targetPid = selectedOuterPieceIds.firstOrNull() ?: -1
-                                        if (currentM == null || targetPid < 0) {
-                                            statusText = "请先点选一个裁片，再输入文字"
-                                        } else {
-                                            val anchor = (currentM.entities.firstOrNull { it.id == targetPid }
-                                                as? DxfEntity.PolylineEntity)
-                                                ?.points?.let { poly ->
-                                                    val c = polygonCentroid(cleanClosedPolygonVertices(poly))
-                                                    Pt2D(c.x, c.y)
-                                                }
-                                                ?: Pt2D(0f, 0f)
-                                            pendingTextAnchor = anchor
-                                            pendingTextPieceId = targetPid
-                                            editingTextId = -1
-                                            textInputContent = ""
-                                            showTexts = true
-                                            showInputTextDialog = true
-                                        }
-                                    }
-                                )
-                                FloatingToolButton(
-                                    label = "编辑字",
-                                    active = false,
-                                    activeColor = Color(0xFF7C3AED),
-                                    enabled = selectedTextEntity() != null,
-                                    onClick = {
-                                        val te = selectedTextEntity()
-                                        if (te == null) {
-                                            statusText = "先单击画布上的文字再编辑"
-                                        } else {
-                                            editingTextId = te.id
-                                            textInputContent = te.text
-                                            showInputTextDialog = true
-                                        }
-                                    }
-                                )
-                                FloatingToolButton(
-                                    label = "字样式",
-                                    active = false,
-                                    activeColor = Color(0xFF0891B2),
-                                    enabled = selectedTextEntity() != null,
-                                    onClick = {
-                                        val te = selectedTextEntity()
-                                        if (te == null) {
-                                            statusText = "先单击画布上的文字再调样式"
-                                        } else {
-                                            openTextPropDialog(te)
-                                        }
-                                    }
-                                )
-                                FloatingToolButton(
-                                    label = "删字",
-                                    active = false,
-                                    activeColor = Color(0xFFDC2626),
-                                    enabled = selectedTextEntity() != null,
-                                    onClick = {
-                                        val te = selectedTextEntity()
-                                        if (te == null) {
-                                            statusText = "先单击画布上的文字再删除"
-                                        } else {
-                                            deleteTextEntity(te.id)
-                                        }
-                                    }
-                                )
-                            }
                         }
+                        // 右侧文字专用工具（输入字/编辑字/字样式/删字）已移除：
+                        // 文字统一走"文字工具点裁片输入 + 双击文字弹窗编辑/移动/复制/删除"。
+                        // 文字显示开关"字显"已移到左侧工具栏"缝份显"下面。
 
                         // 底部状态工具栏
                         Row(
