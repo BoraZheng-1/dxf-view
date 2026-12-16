@@ -71,6 +71,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
@@ -126,6 +127,7 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.roundToInt
 
 data class Pt2D(val x: Float, val y: Float)
 
@@ -334,8 +336,115 @@ data class DxfModel(
     val minY: Float,
     val maxX: Float,
     val maxY: Float,
-    val isBinaryDxf: Boolean = false
+    val isBinaryDxf: Boolean = false,
+    // 全码放码：同一裁片名在多个尺码下的实体分组（从 DXF 块名「裁片名_尺码」识别）
+    val gradedGroups: List<GradedPieceGroup> = emptyList(),
+    // 实体id -> (裁片名, 尺码)
+    val gradedIdMeta: Map<Int, GradedPieceRef> = emptyMap(),
+    // 全部尺码按从小到大排序
+    val sizeOrder: List<String> = emptyList()
 )
+
+// 全码放码：实体 -> (裁片名, 尺码)
+data class GradedPieceRef(
+    val baseName: String,
+    val size: String
+)
+
+// 全码放码：一个裁片组 = 同名裁片在多个尺码下的全部实体（各尺码列表顺序与块展开顺序一致，可按下标配对）
+data class GradedPieceGroup(
+    val baseName: String,
+    val sizeEntityIds: Map<String, List<Int>>
+) {
+    fun sizeOfEntity(entityId: Int): String? =
+        sizeEntityIds.entries.firstOrNull { entityId in it.value }?.key
+}
+
+// 裁片信息：名称/尺码/面料/数量（排料用）/左右片翻转/布纹线
+data class PieceInfo(
+    val name: String = "",
+    val size: String = "",
+    val fabric: String = "",
+    val qty: Int = 1,
+    // 1对X翻转分成左右片：X=对折后的裁片对数（如 1对2 → 左右各1片，共2片）
+    val pairFlip: Boolean = false,
+    val pairCount: Int = 2,
+    // 布纹线：0=水平 1=垂直 2=手动（角度 grainAngleDeg）
+    val grainMode: Int = 0,
+    val grainAngleDeg: Float = 0f
+)
+
+// 常见尺码从小到大的排序表；未知尺码按出现顺序排在后面
+private val GRADE_SIZE_ORDER = listOf(
+    "XXS", "XS", "S", "M", "L", "XL", "2XL", "XXL", "3XL", "XXXL",
+    "4XL", "5XL", "6XL", "7XL", "8XL"
+)
+
+private fun gradeSizeRank(size: String, appearanceIndex: Int): Int {
+    val up = size.uppercase().trim()
+    val idx = GRADE_SIZE_ORDER.indexOf(up)
+    if (idx >= 0) return idx
+    val num = up.filter { it.isDigit() }.toIntOrNull()
+    if (num != null) return 100 + num
+    return 1000 + appearanceIndex
+}
+
+private fun parseGradedBlockName(blockName: String): Pair<String, String>? {
+    val trimmed = blockName.trim()
+    if (trimmed.isEmpty()) return null
+    // 尺码后缀：最后一个下划线后的字母数字段，如 XS / S / M / XL / 2XL / 42 等
+    val li = trimmed.lastIndexOf('_')
+    if (li <= 0 || li == trimmed.length - 1) return null
+    val size = trimmed.substring(li + 1).uppercase().trim()
+    val base = trimmed.substring(0, li).trim()
+    if (base.isEmpty() || size.isEmpty()) return null
+    val sizeOk = size in GRADE_SIZE_ORDER ||
+        (size.length <= 3 && size.all { it.isLetterOrDigit() } && size.any { it.isLetter() || it.isDigit() })
+    if (!sizeOk) return null
+    // 排除误判：后缀是纯数字但长度超过3位（更像是编号而不是码）
+    if (size.all { it.isDigit() } && size.length > 3) return null
+    return base to size
+}
+
+/**
+ * 从 INSERT 展开记录里识别全码放码结构：
+ * 同一裁片名（去尺码后缀）出现 ≥2 个尺码时，认定为放码裁片组。
+ * 返回 (分组列表, 实体id映射, 全部尺码按序)。
+ */
+private fun buildGradedGroups(
+    insertedIdsByBlock: Map<String, List<Int>>,
+    orderCanonical: Boolean = true
+): Triple<List<GradedPieceGroup>, Map<Int, GradedPieceRef>, List<String>> {
+    if (insertedIdsByBlock.isEmpty()) return Triple(emptyList(), emptyMap(), emptyList())
+    // baseName -> (size -> ids)，保持出现顺序
+    val byBase = linkedMapOf<String, MutableMap<String, MutableList<Int>>>()
+    var appearance = 0
+    val orderSeen = linkedMapOf<String, Int>()
+    for ((blockName, ids) in insertedIdsByBlock) {
+        val parsed = parseGradedBlockName(blockName) ?: continue
+        val (base, size) = parsed
+        if (size !in orderSeen) orderSeen[size] = appearance++
+        byBase.getOrPut(base) { linkedMapOf() }
+            .getOrPut(size) { mutableListOf() }
+            .addAll(ids)
+    }
+    val groups = mutableListOf<GradedPieceGroup>()
+    val idMeta = mutableMapOf<Int, GradedPieceRef>()
+    for ((base, sizeMap) in byBase) {
+        // 只有一个尺码的不算放码组（普通单码块文件）
+        if (sizeMap.size < 2) continue
+        val sortedSizes = sizeMap.keys.sortedBy { gradeSizeRank(it, orderSeen[it] ?: 0) }
+        val idsBySize = linkedMapOf<String, List<Int>>()
+        for (s in sortedSizes) idsBySize[s] = sizeMap.getValue(s).toList()
+        groups.add(GradedPieceGroup(base, idsBySize))
+        for ((s, ids) in idsBySize) {
+            for (id in ids) idMeta[id] = GradedPieceRef(base, s)
+        }
+    }
+    val allSizes = groups.flatMap { it.sizeEntityIds.keys }.distinct()
+        .sortedBy { gradeSizeRank(it, orderSeen[it] ?: 0) }
+    return Triple(groups, idMeta, allSizes)
+}
 
 enum class CanvasTool {
     PIECE_TOOL,
@@ -1497,7 +1606,35 @@ private fun assignPieceOwnershipOnLoad(entities: List<DxfEntity>): List<DxfEntit
                     chosenId = poly.id
                 }
             }
-            if (chosenId != null) withOwnerPieceId(ent, chosenId) else ent
+            if (chosenId != null) withOwnerPieceId(ent, chosenId)
+            else if (ent.closed && ent.points.size >= 3 &&
+                (ent.lineStyle == PolylineLineStyle.DASHED || ent.isInternal || isSeamEntity(ent))
+            ) {
+                // 缝份圈兜底归属：毛样虚线圈通常比净样实线大一圈（向外放缝），
+                // 上面的 1.02f 包围盒上限会把它漏掉，导致导入转换时配不到内虚线。
+                // 这里放宽：闭合虚线圈质心接近某裁片质心、面积在裁片 0.30~1.80 倍之间，
+                // 归属综合分（面积差+质心距）最小的那个外轮廓。
+                val seamPoly = cleanClosedPolygonVertices(ent.points)
+                if (seamPoly.size >= 3) {
+                    val area = polygonAreaAbs(seamPoly)
+                    val center = polygonCentroid(seamPoly)
+                    var bestId: Int? = null
+                    var bestScore = Float.POSITIVE_INFINITY
+                    for ((poly2, _, pArea) in pieceMeta) {
+                        if (area < pArea * 0.30f || area > pArea * 1.80f) continue
+                        val c2 = polygonCentroid(cleanClosedPolygonVertices(poly2.points))
+                        val d = hypot(center.x - c2.x, center.y - c2.y)
+                        val score = abs(area - pArea) + d * max(polyDiagonal(poly2), 1f) * 0.5f
+                        if (score < bestScore) {
+                            bestScore = score
+                            bestId = poly2.id
+                        }
+                    }
+                    if (bestId != null) withOwnerPieceId(ent, bestId) else ent
+                } else {
+                    ent
+                }
+            } else ent
         }
     }
 }
@@ -2900,6 +3037,8 @@ private object DxfParser {
                         )
                     }
 
+                    // 记录本次 INSERT 展开生成的实体 id 区间（各实体分支内 nextId++ 连续递增）
+                    val idsBeforeInsert = nextId
                     blocks[blockName]?.forEach { bEnt ->
                         val mappedLayer = if (bEnt.layer == "0") layer else bEnt.layer
                         val effArgb = bEnt.colorArgb ?: mappedColor
@@ -2988,6 +3127,11 @@ private object DxfParser {
                             }
                         }
                     }
+                    // 全码放码识别：记录块名 -> 展开生成的实体id
+                    if (blockName.isNotBlank() && nextId > idsBeforeInsert) {
+                        insertedIdsByBlock.getOrPut(blockName) { mutableListOf() }
+                            .addAll(idsBeforeInsert until nextId)
+                    }
                 }
             }
             currentType = null
@@ -2995,6 +3139,8 @@ private object DxfParser {
         }
 
         var i = 0
+        // INSERT 展开记录：块名 -> 该块展开生成的实体id（按展开顺序），用于识别全码放码结构
+        val insertedIdsByBlock = linkedMapOf<String, MutableList<Int>>()
         while (i + 1 < lines.size) {
             val code = lines[i].toIntOrNull()
             val value = lines[i + 1]
@@ -3070,7 +3216,14 @@ private object DxfParser {
 
         val ownedEntities = assignPieceOwnershipOnLoad(entities)
         val b = computeBounds(ownedEntities)
-        return DxfModel(ownedEntities, b[0], b[1], b[2], b[3], isBinaryDxf = false) to nextId
+        // 识别全码放码结构（块名「裁片名_尺码」、同裁片≥2个码）
+        val (gradedGroups, gradedIdMeta, sizeOrder) = buildGradedGroups(insertedIdsByBlock)
+        return DxfModel(
+            ownedEntities, b[0], b[1], b[2], b[3], isBinaryDxf = false,
+            gradedGroups = gradedGroups,
+            gradedIdMeta = gradedIdMeta,
+            sizeOrder = sizeOrder
+        ) to nextId
     }
 
     fun parse(input: InputStream): DxfModel = parseBytes(readAllBytes(input), startId = 1).first
@@ -4171,6 +4324,15 @@ fun CadCanvasView(
     onPieceRotateDelta: (Float) -> Unit,
     snappedPoint: Pt2D?,
     fitCounter: Int,
+    // 全码放码可见实体集合：null=全部显示；非null=只显示集合内的实体（网状图开关）
+    gradedVisibleIds: Set<Int>? = null,
+    // 裁片信息标签：裁片外轮廓id -> (名称[尺码] / 面料 / 面积|缝份) 三行文字
+    pieceInfoLabels: Map<Int, List<String>> = emptyMap(),
+    // 布纹线：裁片外轮廓id -> (起点, 终点) 世界坐标
+    pieceGrainLines: Map<Int, Pair<Pt2D, Pt2D>> = emptyMap(),
+    // 放码模式激活（点放码/线放码）：onTap 拦截交给 onGradeTap
+    gradeModeActive: Boolean = false,
+    onGradeTap: (Pt2D) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var scale by remember { mutableFloatStateOf(1f) }
@@ -4245,6 +4407,24 @@ fun CadCanvasView(
             isAntiAlias = true
             textSize = 28f
             color = android.graphics.Color.parseColor("#FB923C")
+        }
+    }
+    // 裁片信息文字（图3）：白字带深色描边，保证彩色填充上也清晰
+    val pieceInfoPaint = remember {
+        Paint().apply {
+            isAntiAlias = true
+            textSize = 26f
+            color = android.graphics.Color.WHITE
+            setShadowLayer(3f, 1f, 1f, android.graphics.Color.argb(160, 0, 0, 0))
+        }
+    }
+    // 布纹线（双箭头）
+    val grainLinePaint = remember {
+        android.graphics.Paint().apply {
+            isAntiAlias = true
+            color = android.graphics.Color.parseColor("#F8FAFC")
+            strokeWidth = 2.4f
+            style = android.graphics.Paint.Style.STROKE
         }
     }
 
@@ -4615,6 +4795,12 @@ fun CadCanvasView(
                         val snapRadiusWorld = if (snapEnabled) (snapRadiusPx * 4.8f) / max(scale, 1e-4f) else 0f
                         val hitToleranceWorld = 24f / max(scale, 1e-4f)
 
+                        // 放码模式：点放码（点选裁片控制点）/ 线放码（点选裁片边），拦截后续工具处理
+                        if (gradeModeActive) {
+                            onGradeTap(rawWorldTap)
+                            return@detectTapGestures
+                        }
+
                         if (activeTool == CanvasTool.PIECE_TOOL) {
                             when {
                                 alignPickMode -> {
@@ -4853,9 +5039,12 @@ fun CadCanvasView(
             } else {
                 emptyList()
             }
+            // 网状图过滤：全码文件下只绘制可见集合内的实体（基准码或筛选尺码）
+            fun entVisible(e: DxfEntity): Boolean = gradedVisibleIds?.contains(e.id) ?: true
             if (showPieceColorFill) {
                 var pieceColorIndex = 0
                 for (ent in currentModel.entities) {
+                    if (!entVisible(ent)) continue
                     if (ent is DxfEntity.PolylineEntity && ent.points.size >= 3 && isOuterSolidEntity(ent)) {
                         val fillColor = PIECE_FILL_PALETTE_BASE[pieceColorIndex % PIECE_FILL_PALETTE_BASE.size].copy(alpha = pieceFillAlpha)
                         pieceColorIndex++
@@ -4873,6 +5062,7 @@ fun CadCanvasView(
                 // 镂空：裁片内部的封闭实线（多边形 / 圆）视为“洞”，用背景色重绘挖空
                 val bgColor = Color(0xFF0B1120)
                 for (ent in currentModel.entities) {
+                    if (!entVisible(ent)) continue
                     if (!isInnerHoleLine(ent, currentModel.entities)) continue
                     when (ent) {
                         is DxfEntity.CircleEntity -> {
@@ -4898,6 +5088,7 @@ fun CadCanvasView(
             }
 
             for (ent in currentModel.entities) {
+                if (!entVisible(ent)) continue
                 if (!showSeamAllowance && isSeamEntity(ent)) continue
                 val isSelected = ent.id == selectedId || (activeTool == CanvasTool.PIECE_TOOL && ent.id in activePieceIds)
                 val customColor = ent.colorArgb?.let { Color(it) }
@@ -5148,6 +5339,47 @@ fun CadCanvasView(
                             fixedTextPaint.style = oldStyle
                             fixedTextPaint.strokeWidth = oldW
                         }
+                    }
+                }
+            }
+
+            // ===== 裁片信息显示（图3样式）：裁片名[尺码] / 面料 / 面积cm²|缝mm =====
+            if (pieceInfoLabels.isNotEmpty()) {
+                for (ent in currentModel.entities) {
+                    if (ent !is DxfEntity.PolylineEntity) continue
+                    val lines3 = pieceInfoLabels[ent.id] ?: continue
+                    if (lines3.isEmpty()) continue
+                    val cleanPts = cleanClosedPolygonVertices(ent.points)
+                    if (cleanPts.size < 3) continue
+                    val c = polygonCentroid(cleanPts)
+                    val sp = worldToScreen(c)
+                    pieceInfoPaint.textSize = (26f / scale).coerceIn(14f, 34f)
+                    val lineGap = pieceInfoPaint.textSize * 1.3f
+                    lines3.forEachIndexed { idx, line ->
+                        val w = pieceInfoPaint.measureText(line)
+                        nativeCanvas.drawText(line, sp.x - w * 0.5f, sp.y + idx * lineGap - lineGap, pieceInfoPaint)
+                    }
+                }
+            }
+
+            // ===== 布纹线（双端箭头，白色）=====
+            if (pieceGrainLines.isNotEmpty()) {
+                for (ent in currentModel.entities) {
+                    if (ent !is DxfEntity.PolylineEntity) continue
+                    val grain = pieceGrainLines[ent.id] ?: continue
+                    val s1 = worldToScreen(grain.first)
+                    val s2 = worldToScreen(grain.second)
+                    nativeCanvas.drawLine(s1.x, s1.y, s2.x, s2.y, grainLinePaint)
+                    // 两端箭头
+                    val ang = atan2(s2.y - s1.y, s2.x - s1.x)
+                    val arrLen = 10f
+                    listOf(s1 to (ang + PI.toFloat()), s2 to ang).forEach { (tip, dir) ->
+                        val wx = cos(dir + 0.45f) * arrLen
+                        val wy = sin(dir + 0.45f) * arrLen
+                        val wx2 = cos(dir - 0.45f) * arrLen
+                        val wy2 = sin(dir - 0.45f) * arrLen
+                        nativeCanvas.drawLine(tip.x, tip.y, tip.x + wx, tip.y + wy, grainLinePaint)
+                        nativeCanvas.drawLine(tip.x, tip.y, tip.x + wx2, tip.y + wy2, grainLinePaint)
                     }
                 }
             }
@@ -5667,6 +5899,163 @@ class MainActivity : ComponentActivity() {
                     var snapRadiusValue by remember { mutableIntStateOf(10) }
                     var showSnapDialog by remember { mutableStateOf(false) }
 
+                    // ===== 全码放码 / 网状图 =====
+                    // 网状图显隐：关闭=只显示基准码；打开=按筛选叠加显示多个尺码
+                    var showGradedMesh by remember { mutableStateOf(false) }
+                    // 网状图尺码筛选：0=全部 1=最小码 2=基准码 3=最大码（点击循环切换）
+                    var meshSizeMode by remember { mutableIntStateOf(0) }
+                    // 网状图作用范围：false=全部裁片 true=仅选中裁片
+                    var meshScopeSelectedOnly by remember { mutableStateOf(false) }
+                    // 基准码选择（默认取尺码表中间码，有 M 用 M）
+                    var gradedBaseSize by remember { mutableStateOf<String?>(null) }
+
+                    // ===== 放码工具 =====
+                    var showGradePanel by remember { mutableStateOf(false) }
+                    var gradePointMode by remember { mutableStateOf(false) }
+                    var gradeLineMode by remember { mutableStateOf(false) }
+                    var gradeTargetPieceId by remember { mutableIntStateOf(-1) }
+                    var gradeTargetPointIdx by remember { mutableIntStateOf(-1) }
+                    var gradeTargetSegment by remember { mutableStateOf<Pair<Int, Int>?>(null) } // (polyId, segIdx)
+                    var showGradePointDialog by remember { mutableStateOf(false) }
+                    var showGradeLineDialog by remember { mutableStateOf(false) }
+                    var gradeSizeInputs by remember { mutableStateOf<Map<String, Pair<String, String>>>(emptyMap()) }
+
+                    // ===== 裁片信息（名称/尺码/面料/数量/布纹线）=====
+                    var showPieceInfo by remember { mutableStateOf(true) }
+                    var pieceInfoMap by remember { mutableStateOf<Map<Int, PieceInfo>>(emptyMap()) }
+                    var showPieceInfoDialog by remember { mutableStateOf(false) }
+                    var editPieceInfoId by remember { mutableIntStateOf(-1) }
+                    var editPieceName by remember { mutableStateOf("") }
+                    var editPieceSize by remember { mutableStateOf("") }
+                    var editPieceFabric by remember { mutableStateOf("") }
+                    var editPieceQty by remember { mutableStateOf("1") }
+                    var editPiecePairFlip by remember { mutableStateOf(false) }
+                    var editPiecePairCount by remember { mutableStateOf("2") }
+                    var editPieceGrainMode by remember { mutableIntStateOf(0) } // 0=水平 1=垂直 2=手动
+                    var editPieceGrainAngle by remember { mutableStateOf("0") }
+
+                    // 基准码（导入时已设，这里兜底重算）
+                    val effectiveBaseSize = remember(model, gradedBaseSize) {
+                        gradedBaseSize ?: model?.sizeOrder?.takeIf { it.isNotEmpty() }?.let {
+                            if ("M" in it) "M" else it[it.size / 2]
+                        }
+                    }
+
+                    // 网状图可见实体集合：
+                    //  - 无放码结构 → null（全部显示，行为与旧版一致）
+                    //  - 网状图关 → 只显示基准码那套实体（图2干净裁片效果）
+                    //  - 网状图开 → 按 meshSizeMode 筛选：全部/最小/基准/最大码；范围可全部裁片或仅选中裁片
+                    val gradedVisibleIds: Set<Int>? = remember(
+                        model, showGradedMesh, meshSizeMode, meshScopeSelectedOnly,
+                        selectedOuterPieceIds, effectiveBaseSize
+                    ) {
+                        val m = model ?: return@remember null
+                        if (m.gradedGroups.isEmpty()) return@remember null
+                        val base = effectiveBaseSize ?: return@remember null
+                        val sizes = m.sizeOrder
+                        if (sizes.isEmpty()) return@remember null
+                        val minS = sizes.first()
+                        val maxS = sizes.last()
+                        val wanted: (String) -> Boolean = when (meshSizeMode) {
+                            1 -> { s -> s == minS }
+                            2 -> { s -> s == base }
+                            3 -> { s -> s == maxS }
+                            else -> { _ -> true }
+                        }
+                        val selectedBases = if (meshScopeSelectedOnly && selectedOuterPieceIds.isNotEmpty()) {
+                            selectedOuterPieceIds.mapNotNull { pid -> m.gradedIdMeta[pid]?.baseName }.toSet()
+                        } else {
+                            emptySet()
+                        }
+                        val visible = mutableSetOf<Int>()
+                        for (g in m.gradedGroups) {
+                            if (selectedBases.isNotEmpty() && g.baseName !in selectedBases) continue
+                            for ((size, ids) in g.sizeEntityIds) {
+                                if (!showGradedMesh) {
+                                    if (size == base) visible.addAll(ids)
+                                } else {
+                                    if (wanted(size)) visible.addAll(ids)
+                                }
+                            }
+                        }
+                        // 非放码实体（顶层文字等）始终可见，并入集合
+                        m.entities.forEach { if (it.id !in m.gradedIdMeta) visible.add(it.id) }
+                        visible.toSet()
+                    }
+
+                    // 裁片信息标签（图3样式）：裁片名[尺码] / 面料 / 面积cm²|缝mm
+                    val pieceInfoLabels: Map<Int, List<String>> = remember(
+                        model, pieceInfoMap, currentUnit, pieceEdgeSeamsMm, showPieceInfo, gradedVisibleIds
+                    ) {
+                        val m = model ?: return@remember emptyMap()
+                        if (!showPieceInfo || pieceInfoMap.isEmpty()) return@remember emptyMap()
+                        val mmF = currentUnit.mmFactor
+                        val labels = mutableMapOf<Int, List<String>>()
+                        for (ent in m.entities) {
+                            if (ent !is DxfEntity.PolylineEntity || ent.points.size < 3) continue
+                            if (gradedVisibleIds != null && ent.id !in gradedVisibleIds) continue
+                            if (!isOuterSolidEntity(ent)) continue
+                            val info = pieceInfoMap[ent.id] ?: continue
+                            val areaMm2 = polygonAreaAbs(ent.points) * mmF * mmF
+                            val areaCm2 = areaMm2 / 100f
+                            val seams = pieceEdgeSeamsMm[ent.id]
+                            val validSeams = seams?.map { abs(it) }?.filter { it > 0.01f }.orEmpty()
+                            val avgSeam = if (validSeams.isNotEmpty()) validSeams.average().toFloat() else null
+                            val nameLine = buildString {
+                                append(info.name.ifEmpty { "裁片" })
+                                if (info.size.isNotEmpty()) append(" [${info.size}]")
+                            }
+                            val fabricLine = "面料: ${info.fabric.ifEmpty { "—" }}"
+                            val seamLine = if (avgSeam != null) {
+                                String.format(Locale.US, "%.0f cm² | 缝%dmm", areaCm2, avgSeam.roundToInt())
+                            } else {
+                                String.format(Locale.US, "%.0f cm²", areaCm2)
+                            }
+                            labels[ent.id] = listOf(nameLine, fabricLine, seamLine)
+                        }
+                        labels
+                    }
+
+                    // 布纹线两端点（世界坐标）：水平/垂直/手动角度，长度取裁片包围盒短边的 60%
+                    val pieceGrainLines: Map<Int, Pair<Pt2D, Pt2D>> = remember(
+                        model, pieceInfoMap, gradedVisibleIds
+                    ) {
+                        val m = model ?: return@remember emptyMap()
+                        if (pieceInfoMap.isEmpty()) return@remember emptyMap()
+                        val lines = mutableMapOf<Int, Pair<Pt2D, Pt2D>>()
+                        for (ent in m.entities) {
+                            if (ent !is DxfEntity.PolylineEntity || ent.points.size < 3) continue
+                            if (gradedVisibleIds != null && ent.id !in gradedVisibleIds) continue
+                            if (!isOuterSolidEntity(ent)) continue
+                            val info = pieceInfoMap[ent.id] ?: continue
+                            val pts = cleanClosedPolygonVertices(ent.points)
+                            if (pts.size < 3) continue
+                            var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE
+                            var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+                            pts.forEach { p ->
+                                if (p.x < minX) minX = p.x
+                                if (p.x > maxX) maxX = p.x
+                                if (p.y < minY) minY = p.y
+                                if (p.y > maxY) maxY = p.y
+                            }
+                            val cx = (minX + maxX) * 0.5f
+                            val cy = (minY + maxY) * 0.5f
+                            val halfW = (maxX - minX) * 0.3f
+                            val halfH = (maxY - minY) * 0.3f
+                            val len = min(halfW, halfH)
+                            val angle = when (info.grainMode) {
+                                0 -> 0f                    // 水平
+                                1 -> 90f                   // 垂直
+                                else -> info.grainAngleDeg // 手动角度
+                            }
+                            val rad = angle * (PI / 180.0).toFloat()
+                            val dx = cos(rad) * len
+                            val dy = sin(rad) * len
+                            lines[ent.id] = Pt2D(cx - dx, cy - dy) to Pt2D(cx + dx, cy + dy)
+                        }
+                        lines
+                    }
+
                     var measureSubMode by remember { mutableStateOf(MeasureSubMode.TWO_POINTS) }
                     var measureStart by remember { mutableStateOf<Pt2D?>(null) }
                     var measureEnd by remember { mutableStateOf<Pt2D?>(null) }
@@ -5840,7 +6229,13 @@ class MainActivity : ComponentActivity() {
 
                     fun selectPieceAtTap(tapWorld: Pt2D) {
                         val current = model ?: return
-                        val hitPiece = findContainingPieceAtPoint(tapWorld, current.entities, 3.0f)
+                        // 网状图关闭时忽略不可见尺码的裁片，避免点选到隐藏层
+                        val visibleEnts = if (gradedVisibleIds != null) {
+                            current.entities.filter { it.id in gradedVisibleIds }
+                        } else {
+                            current.entities
+                        }
+                        val hitPiece = findContainingPieceAtPoint(tapWorld, visibleEnts, 3.0f)
                         if (hitPiece != null) {
                             val nextOuter = if (hitPiece.id in selectedOuterPieceIds) {
                                 selectedOuterPieceIds - hitPiece.id
@@ -5857,7 +6252,12 @@ class MainActivity : ComponentActivity() {
                         val current = model ?: return
                         // 旋转模式下点选裁片即自动激活，无需先切到“选裁片”
                         if (selectedId < 0 && lockedPieceGroupIds.isEmpty()) {
-                            val hit = findContainingPieceAtPoint(tapWorld, current.entities, 3.0f)
+                            val visibleEnts = if (gradedVisibleIds != null) {
+                                current.entities.filter { it.id in gradedVisibleIds }
+                            } else {
+                                current.entities
+                            }
+                            val hit = findContainingPieceAtPoint(tapWorld, visibleEnts, 3.0f)
                             if (hit != null) selectPieceAtTap(tapWorld)
                         }
                         val (snapped, hitSnap) = if (snapEnabled) {
@@ -6399,6 +6799,328 @@ class MainActivity : ComponentActivity() {
                         seamPickPieceId = -1
                         seamPickEdgeIdx = -1
                         statusText = "已互换 $swapped 个裁片的实线与虚线角色（形状不变）；再点一次可换回"
+                    }
+
+                    // ===== 放码：配对与点选 =====
+
+                    /**
+                     * 找到基准码多边形实体在各尺码下的"配对实体"：
+                     * 同组各尺码实体列表按块展开顺序一一对应，取相同下标即可配对。
+                     * 返回 (基准码, 其他尺码 -> 配对实体id)。
+                     */
+                    fun gradedPairEntities(polyId: Int): Pair<String, Map<String, Int>>? {
+                        val m = model ?: return null
+                        val ref = m.gradedIdMeta[polyId] ?: return null
+                        val g = m.gradedGroups.firstOrNull { it.baseName == ref.baseName } ?: return null
+                        val baseList = g.sizeEntityIds[ref.size] ?: return null
+                        val k = baseList.indexOf(polyId)
+                        if (k < 0) return null
+                        val map = g.sizeEntityIds.filterKeys { it != ref.size }
+                            .mapValues { (_, list) -> list.getOrElse(k) { -1 } }
+                        return ref.size to map
+                    }
+
+                    /** 放码点击：点放码=选基准码裁片顶点；线放码=选基准码裁片边 */
+                    fun handleGradeTap(tapWorld: Pt2D) {
+                        val m = model ?: return
+                        if (m.gradedGroups.isEmpty()) {
+                            statusText = "当前不是全码放码文件（未识别到多尺码块结构）"
+                            return
+                        }
+                        val tolUnit = 20f / currentUnit.mmFactor  // 约20mm点选容差
+                        if (gradePointMode) {
+                            var bestD = Float.MAX_VALUE
+                            var bestEnt: DxfEntity.PolylineEntity? = null
+                            var bestIdx = -1
+                            for (ent in m.entities) {
+                                if (ent !is DxfEntity.PolylineEntity || ent.points.size < 3) continue
+                                if (gradedVisibleIds != null && ent.id !in gradedVisibleIds) continue
+                                if (!isOuterSolidEntity(ent)) continue
+                                ent.points.forEachIndexed { idx, p ->
+                                    val d = hypot(tapWorld.x - p.x, tapWorld.y - p.y)
+                                    if (d < bestD) {
+                                        bestD = d
+                                        bestEnt = ent
+                                        bestIdx = idx
+                                    }
+                                }
+                            }
+                            val pe = bestEnt
+                            if (pe == null || bestD > tolUnit) {
+                                statusText = "点放码：请点选裁片轮廓上的控制点"
+                                return
+                            }
+                            val pair = gradedPairEntities(pe.id)
+                            if (pair == null) {
+                                statusText = "该裁片没有可放码的配对数据"
+                                return
+                            }
+                            gradeTargetPieceId = pe.id
+                            gradeTargetPointIdx = bestIdx
+                            // 预填：各码对应点相对基准点的实际偏移（mm）
+                            val basePt = pe.points[bestIdx]
+                            val inputs = mutableMapOf<String, Pair<String, String>>()
+                            for ((size, entId) in pair.second) {
+                                val se = m.entities.firstOrNull { it.id == entId } as? DxfEntity.PolylineEntity
+                                if (se != null && bestIdx < se.points.size) {
+                                    val sp = se.points[bestIdx]
+                                    inputs[size] =
+                                        String.format(Locale.US, "%.2f", (sp.x - basePt.x) * currentUnit.mmFactor) to
+                                        String.format(Locale.US, "%.2f", (sp.y - basePt.y) * currentUnit.mmFactor)
+                                } else {
+                                    inputs[size] = "0.00" to "0.00"
+                                }
+                            }
+                            gradeSizeInputs = inputs
+                            val pname = pieceInfoMap[pe.id]?.name ?: "裁片"
+                            statusText = "点放码「$pname」第 ${bestIdx + 1} 点：输入各尺码 X/Y 档差后确定"
+                            showGradePointDialog = true
+                        } else if (gradeLineMode) {
+                            var bestD = Float.MAX_VALUE
+                            var bestEnt: DxfEntity.PolylineEntity? = null
+                            var bestSeg = -1
+                            for (ent in m.entities) {
+                                if (ent !is DxfEntity.PolylineEntity || ent.points.size < 3) continue
+                                if (gradedVisibleIds != null && ent.id !in gradedVisibleIds) continue
+                                if (!isOuterSolidEntity(ent)) continue
+                                val pts = ent.points
+                                val nSeg = if (ent.closed) pts.size else pts.size - 1
+                                for (s in 0 until nSeg) {
+                                    val a = pts[s]
+                                    val b = pts[(s + 1) % pts.size]
+                                    val ex = b.x - a.x
+                                    val ey = b.y - a.y
+                                    val el2 = ex * ex + ey * ey
+                                    if (el2 < 1e-12f) continue
+                                    var t = ((tapWorld.x - a.x) * ex + (tapWorld.y - a.y) * ey) / el2
+                                    t = t.coerceIn(0f, 1f)
+                                    val px = a.x + ex * t
+                                    val py = a.y + ey * t
+                                    val d = hypot(tapWorld.x - px, tapWorld.y - py)
+                                    if (d < bestD) {
+                                        bestD = d
+                                        bestEnt = ent
+                                        bestSeg = s
+                                    }
+                                }
+                            }
+                            val pe = bestEnt
+                            if (pe == null || bestD > tolUnit) {
+                                statusText = "线放码：请点选裁片轮廓边"
+                                return
+                            }
+                            val pair = gradedPairEntities(pe.id)
+                            if (pair == null) {
+                                statusText = "该裁片没有可放码的配对数据"
+                                return
+                            }
+                            gradeTargetPieceId = pe.id
+                            gradeTargetSegment = pe.id to bestSeg
+                            // 预填：各码该边中点相对基准边的法向偏移（mm，外正内负）
+                            val a = pe.points[bestSeg]
+                            val bIdx = (bestSeg + 1) % pe.points.size
+                            val b = pe.points[bIdx]
+                            val c = polygonCentroid(cleanClosedPolygonVertices(pe.points))
+                            val ex = b.x - a.x
+                            val ey = b.y - a.y
+                            val el = hypot(ex, ey).takeIf { it > 1e-6f } ?: 1f
+                            var nx = ey / el
+                            var ny = -ex / el
+                            val mx = (a.x + b.x) * 0.5f - c.x
+                            val my = (a.y + b.y) * 0.5f - c.y
+                            if (nx * mx + ny * my < 0f) {
+                                nx = -nx; ny = -ny
+                            }
+                            val inputs = mutableMapOf<String, Pair<String, String>>()
+                            for ((size, entId) in pair.second) {
+                                val se = m.entities.firstOrNull { it.id == entId } as? DxfEntity.PolylineEntity
+                                if (se != null && bestSeg < se.points.size) {
+                                    val sn = se.points.size
+                                    val sa = se.points[bestSeg % sn]
+                                    val sb = se.points[(bestSeg + 1) % sn]
+                                    val off = ((sa.x + sb.x) * 0.5f - (a.x + b.x) * 0.5f) * nx +
+                                        ((sa.y + sb.y) * 0.5f - (a.y + b.y) * 0.5f) * ny
+                                    inputs[size] = String.format(Locale.US, "%.2f", off * currentUnit.mmFactor) to "0"
+                                } else {
+                                    inputs[size] = "0.00" to "0"
+                                }
+                            }
+                            gradeSizeInputs = inputs
+                            val pname = pieceInfoMap[pe.id]?.name ?: "裁片"
+                            statusText = "线放码「$pname」第 ${bestSeg + 1} 边：输入各尺码垂直放码量（外正内负）"
+                            showGradeLineDialog = true
+                        }
+                    }
+
+                    /** 应用点放码：把各码对应顶点移动到 基准点+档差 */
+                    fun applyGradePointOffsets() {
+                        val m = model ?: return
+                        val poly = m.entities.firstOrNull { it.id == gradeTargetPieceId } as? DxfEntity.PolylineEntity ?: return
+                        val idx = gradeTargetPointIdx
+                        if (idx < 0 || idx >= poly.points.size) return
+                        val pair = gradedPairEntities(poly.id) ?: return
+                        val mmF = currentUnit.mmFactor
+                        val basePt = poly.points[idx]
+                        val updates = mutableListOf<DxfEntity>()
+                        for ((size, entId) in pair.second) {
+                            if (entId < 0) continue
+                            val se = m.entities.firstOrNull { it.id == entId } as? DxfEntity.PolylineEntity ?: continue
+                            if (idx >= se.points.size) continue
+                            val inp = gradeSizeInputs[size] ?: continue
+                            val dx = inp.first.trim().toFloatOrNull() ?: 0f
+                            val dy = inp.second.trim().toFloatOrNull() ?: 0f
+                            val newPts = se.points.toMutableList()
+                            newPts[idx] = Pt2D(basePt.x + dx / mmF, basePt.y + dy / mmF)
+                            updates.add(se.copy(points = newPts))
+                        }
+                        if (updates.isEmpty()) {
+                            statusText = "点放码：没有可更新的尺码"
+                            return
+                        }
+                        val idMap = updates.associateBy { it.id }
+                        commitModelChange(
+                            m.copy(entities = m.entities.map { idMap[it.id] ?: it })
+                        )
+                        showGradePointDialog = false
+                        gradePointMode = false
+                        statusText = "点放码完成：已按档差更新 ${updates.size} 个尺码"
+                    }
+
+                    /** 应用线放码：把各码对应边沿自身法线移动输入量（外正内负） */
+                    fun applyGradeLineOffsets() {
+                        val m = model ?: return
+                        val seg = gradeTargetSegment ?: return
+                        val poly = m.entities.firstOrNull { it.id == seg.first } as? DxfEntity.PolylineEntity ?: return
+                        val basePts = poly.points
+                        if (basePts.size < 3) return
+                        val c = polygonCentroid(cleanClosedPolygonVertices(basePts))
+                        val mmF = currentUnit.mmFactor
+                        val updates = mutableListOf<DxfEntity>()
+                        for ((size, entId) in gradedPairEntities(poly.id)?.second ?: emptyMap()) {
+                            if (entId < 0) continue
+                            val se = m.entities.firstOrNull { it.id == entId } as? DxfEntity.PolylineEntity ?: continue
+                            if (se.points.size < 3) continue
+                            val inp = gradeSizeInputs[size]?.first?.trim()?.toFloatOrNull() ?: 0f
+                            val delta = inp / mmF
+                            val sp = se.points
+                            val sn = sp.size
+                            val i0 = seg.second % sn
+                            val i1 = (seg.second + 1) % sn
+                            val sa = sp[i0]
+                            val sb = sp[i1]
+                            val sex = sb.x - sa.x
+                            val sey = sb.y - sa.y
+                            val sel = hypot(sex, sey).takeIf { it > 1e-6f } ?: 1f
+                            var snx = sey / sel
+                            var sny = -sex / sel
+                            val smx = (sa.x + sb.x) * 0.5f - c.x
+                            val smy = (sa.y + sb.y) * 0.5f - c.y
+                            if (snx * smx + sny * smy < 0f) {
+                                snx = -snx; sny = -sny
+                            }
+                            val newPts = sp.toMutableList()
+                            newPts[i0] = Pt2D(sa.x + snx * delta, sa.y + sny * delta)
+                            newPts[i1] = Pt2D(sb.x + snx * delta, sb.y + sny * delta)
+                            updates.add(se.copy(points = newPts))
+                        }
+                        if (updates.isEmpty()) {
+                            statusText = "线放码：没有可更新的尺码"
+                            return
+                        }
+                        val idMap = updates.associateBy { it.id }
+                        commitModelChange(
+                            m.copy(entities = m.entities.map { idMap[it.id] ?: it })
+                        )
+                        showGradeLineDialog = false
+                        gradeLineMode = false
+                        statusText = "线放码完成：已按放码量更新 ${updates.size} 个尺码"
+                    }
+
+                    /** 裁片信息弹窗确定：保存名称/尺码/面料/数量/左右片/布纹线 */
+                    fun applyPieceInfoEdit() {
+                        val pid = editPieceInfoId
+                        if (pid < 0) return
+                        val old = pieceInfoMap[pid] ?: PieceInfo()
+                        val newInfo = old.copy(
+                            name = editPieceName.trim(),
+                            size = editPieceSize.trim(),
+                            fabric = editPieceFabric.trim(),
+                            qty = editPieceQty.trim().toIntOrNull()?.coerceIn(1, 9999) ?: 1,
+                            pairFlip = editPiecePairFlip,
+                            pairCount = editPiecePairCount.trim().toIntOrNull()?.coerceIn(1, 99) ?: 2,
+                            grainMode = editPieceGrainMode,
+                            grainAngleDeg = editPieceGrainAngle.trim().toFloatOrNull()?.coerceIn(-360f, 360f) ?: 0f
+                        )
+                        pieceInfoMap = pieceInfoMap + (pid to newInfo)
+                        showPieceInfoDialog = false
+                        statusText = "裁片信息已更新：${newInfo.name.ifEmpty { "裁片" }}×${newInfo.qty}片"
+                    }
+
+                    /** 双击裁片：打开裁片信息编辑弹窗（名称/尺码/面料/数量/布纹线） */
+                    fun openPieceInfoDialog(pieceId: Int) {
+                        val info = pieceInfoMap[pieceId] ?: PieceInfo()
+                        editPieceInfoId = pieceId
+                        editPieceName = info.name
+                        editPieceSize = info.size
+                        editPieceFabric = info.fabric
+                        editPieceQty = info.qty.toString()
+                        editPiecePairFlip = info.pairFlip
+                        editPiecePairCount = info.pairCount.toString()
+                        editPieceGrainMode = info.grainMode
+                        editPieceGrainAngle = String.format(Locale.US, "%.0f", info.grainAngleDeg)
+                        showPieceInfoDialog = true
+                    }
+
+                    /**
+                     * 导入成功后初始化全码放码与裁片信息：
+                     * 1) 全码文件：设置基准码（有M用M，否则取中间码），按块名自动填裁片名/尺码；
+                     * 2) 单码文件：也尽力从 DXF 文字（Piece Name: xxx / SIZE: xxx）提取裁片信息。
+                     */
+                    fun initGradedAndPieceInfo(m: DxfModel) {
+                        // --- 全码：基准码 + 裁片信息 ---
+                        gradedBaseSize = if (m.sizeOrder.isNotEmpty()) {
+                            if ("M" in m.sizeOrder) "M" else m.sizeOrder[m.sizeOrder.size / 2]
+                        } else null
+                        val infos = mutableMapOf<Int, PieceInfo>()
+                        if (m.gradedGroups.isNotEmpty()) {
+                            for (g in m.gradedGroups) {
+                                for ((size, ids) in g.sizeEntityIds) {
+                                    // 该码该裁片的外轮廓实体（最大闭合多边形）作为信息挂载点
+                                    val outer = ids.mapNotNull { id ->
+                                        m.entities.firstOrNull { it.id == id } as? DxfEntity.PolylineEntity
+                                    }.filter { it.points.size >= 3 && isOuterSolidEntity(it) }
+                                        .maxByOrNull { polygonAreaAbs(it.points) }
+                                    if (outer != null) {
+                                        infos[outer.id] = PieceInfo(name = g.baseName, size = size)
+                                    }
+                                }
+                            }
+                        }
+                        // --- 尽力从导入文字提取裁片名/尺码/面料（两者结合策略）---
+                        val texts = m.entities.filterIsInstance<DxfEntity.TextEntity>()
+                        for (ent in m.entities) {
+                            if (ent !is DxfEntity.PolylineEntity || ent.points.size < 3 || !isOuterSolidEntity(ent)) continue
+                            if (infos.containsKey(ent.id)) continue
+                            val c = polygonCentroid(cleanClosedPolygonVertices(ent.points))
+                            var nm = ""; var sz = ""; var fab = ""
+                            texts.forEach { te ->
+                                val t = te.text.trim()
+                                val d = hypot(te.position.x - c.x, te.position.y - c.y)
+                                val tol = max(polyDiagonal(ent.points) * 0.6f, 50f)
+                                if (d <= tol) {
+                                    val nameM = Regex("Piece\\s*Name\\s*[:：]\\s*(.+)", RegexOption.IGNORE_CASE).find(t)
+                                    val sizeM = Regex("SIZE\\s*[:：]\\s*(\\S+)", RegexOption.IGNORE_CASE).find(t)
+                                    val fabM = Regex("(Fabric|Material)\\s*[:：]\\s*(.+)", RegexOption.IGNORE_CASE).find(t)
+                                    if (nameM != null) nm = nameM.groupValues[1].trim()
+                                    if (sizeM != null) sz = sizeM.groupValues[1].trim()
+                                    if (fabM != null) fab = fabM.groupValues[2].trim()
+                                }
+                            }
+                            if (nm.isNotEmpty() || sz.isNotEmpty() || fab.isNotEmpty()) {
+                                infos[ent.id] = PieceInfo(name = nm, size = sz, fabric = fab)
+                            }
+                        }
+                        pieceInfoMap = infos
                     }
 
                     /**
@@ -7449,6 +8171,7 @@ class MainActivity : ComponentActivity() {
                                 // 先清空历史转换记录，避免旧裁片 id 撞上导致"点了转换没反应"。
                                 seamSwapUndo.clear()
                                 seamSwapEdgeUndo.clear()
+                                initGradedAndPieceInfo(unitModel)
                                 if (convertSeams) convertImportedSeamsRoles()
 
                                 statusText = if (unitModel.entities.isEmpty()) {
@@ -7501,6 +8224,7 @@ class MainActivity : ComponentActivity() {
                             // 缝份转换改在导入窗口内选择：导入即按选择执行，不再单独弹窗。
                             seamSwapUndo.clear()
                             seamSwapEdgeUndo.clear()
+                            initGradedAndPieceInfo(unitModel)
                             if (convertSeams) convertImportedSeamsRoles()
                             statusText = "已加载 ${unitModel.entities.size} 个图元 (${chosenUnit.label})"
                         } catch (e: Exception) {
@@ -8404,6 +9128,210 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
+                    // ===== 点放码弹窗：各尺码 X/Y 档差 =====
+                    if (showGradePointDialog) {
+                        val pieceName = pieceInfoMap[gradeTargetPieceId]?.name ?: "裁片"
+                        AppDialog(
+                            onDismissRequest = { showGradePointDialog = false },
+                            title = { Text("点放码：$pieceName 第${gradeTargetPointIdx + 1}点") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        "输入各尺码相对基准码的 X/Y 档差（mm）。已预填当前实际档差：",
+                                        fontSize = 12.sp,
+                                        color = Color(0xFF94A3B8)
+                                    )
+                                    (model?.sizeOrder ?: emptyList()).filter { it != effectiveBaseSize }
+                                        .forEach { size ->
+                                            val inp = gradeSizeInputs[size] ?: ("0" to "0")
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                Text(size, fontSize = 14.sp, color = Color(0xFFFDE68A), modifier = Modifier.width(48.dp))
+                                                AppNumField(
+                                                    value = inp.first,
+                                                    onValueChange = { v ->
+                                                        gradeSizeInputs = gradeSizeInputs.toMutableMap().apply {
+                                                            put(size, v to (gradeSizeInputs[size]?.second ?: "0"))
+                                                        }
+                                                    },
+                                                    singleLine = true,
+                                                    modifier = Modifier.weight(1f),
+                                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                    label = { Text("X(mm)") }
+                                                )
+                                                AppNumField(
+                                                    value = inp.second,
+                                                    onValueChange = { v ->
+                                                        gradeSizeInputs = gradeSizeInputs.toMutableMap().apply {
+                                                            put(size, (gradeSizeInputs[size]?.first ?: "0") to v)
+                                                        }
+                                                    },
+                                                    singleLine = true,
+                                                    modifier = Modifier.weight(1f),
+                                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                    label = { Text("Y(mm)") }
+                                                )
+                                            }
+                                        }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { applyGradePointOffsets() }) {
+                                    Text("确定")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = {
+                                    showGradePointDialog = false
+                                    gradePointMode = false
+                                }) {
+                                    Text("取消")
+                                }
+                            }
+                        )
+                    }
+
+                    // ===== 线放码弹窗：各尺码垂直放码量 =====
+                    if (showGradeLineDialog) {
+                        val pieceName = pieceInfoMap[gradeTargetPieceId]?.name ?: "裁片"
+                        AppDialog(
+                            onDismissRequest = { showGradeLineDialog = false },
+                            title = { Text("线放码：$pieceName 第${(gradeTargetSegment?.second ?: -1) + 1}边") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        "输入各尺码该边的垂直放码量（mm，向外为正、向内为负）：",
+                                        fontSize = 12.sp,
+                                        color = Color(0xFF94A3B8)
+                                    )
+                                    (model?.sizeOrder ?: emptyList()).filter { it != effectiveBaseSize }
+                                        .forEach { size ->
+                                            val inp = gradeSizeInputs[size] ?: ("0" to "0")
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                Text(size, fontSize = 14.sp, color = Color(0xFFFDE68A), modifier = Modifier.width(48.dp))
+                                                AppNumField(
+                                                    value = inp.first,
+                                                    onValueChange = { v ->
+                                                        gradeSizeInputs = gradeSizeInputs.toMutableMap().apply {
+                                                            put(size, v to (gradeSizeInputs[size]?.second ?: "0"))
+                                                        }
+                                                    },
+                                                    singleLine = true,
+                                                    modifier = Modifier.weight(1f),
+                                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                    label = { Text("放码量(mm)") }
+                                                )
+                                            }
+                                        }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { applyGradeLineOffsets() }) {
+                                    Text("确定")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = {
+                                    showGradeLineDialog = false
+                                    gradeLineMode = false
+                                }) {
+                                    Text("取消")
+                                }
+                            }
+                        )
+                    }
+
+                    // ===== 裁片信息编辑弹窗（双击裁片打开）=====
+                    if (showPieceInfoDialog) {
+                        AppDialog(
+                            onDismissRequest = { showPieceInfoDialog = false },
+                            title = { Text("裁片信息") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        AppNumField(
+                                            value = editPieceName,
+                                            onValueChange = { editPieceName = it },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f),
+                                            label = { Text("裁片名") }
+                                        )
+                                        AppNumField(
+                                            value = editPieceSize,
+                                            onValueChange = { editPieceSize = it },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f),
+                                            label = { Text("尺码") }
+                                        )
+                                    }
+                                    AppNumField(
+                                        value = editPieceFabric,
+                                        onValueChange = { editPieceFabric = it },
+                                        singleLine = true,
+                                        label = { Text("面料") }
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        AppNumField(
+                                            value = editPieceQty,
+                                            onValueChange = { editPieceQty = it },
+                                            singleLine = true,
+                                            modifier = Modifier.width(90.dp),
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                            label = { Text("裁片数量") }
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Checkbox(
+                                                checked = editPiecePairFlip,
+                                                onCheckedChange = { editPiecePairFlip = it }
+                                            )
+                                            Text("1对X翻转", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                                            if (editPiecePairFlip) {
+                                                AppNumField(
+                                                    value = editPiecePairCount,
+                                                    onValueChange = { editPiecePairCount = it },
+                                                    singleLine = true,
+                                                    modifier = Modifier.width(64.dp),
+                                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                                    label = { Text("X") }
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Text("布纹线", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        listOf("水平", "垂直", "手动").forEachIndexed { gi, gLabel ->
+                                            AppChip(
+                                                label = gLabel,
+                                                active = editPieceGrainMode == gi,
+                                                dotColor = if (editPieceGrainMode == gi) Color(0xFFF59E0B) else Color(0xFF475569),
+                                                onClick = { editPieceGrainMode = gi }
+                                            )
+                                        }
+                                        if (editPieceGrainMode == 2) {
+                                            AppNumField(
+                                                value = editPieceGrainAngle,
+                                                onValueChange = { editPieceGrainAngle = it },
+                                                singleLine = true,
+                                                modifier = Modifier.width(90.dp),
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                label = { Text("角度(度)") }
+                                            )
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { applyPieceInfoEdit() }) {
+                                    Text("确定")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showPieceInfoDialog = false }) {
+                                    Text("取消")
+                                }
+                            }
+                        )
+                    }
+
                     if (showAddPointDimDialog) {
                         AppDialog(
                             onDismissRequest = { showAddPointDimDialog = false },
@@ -8788,7 +9716,20 @@ class MainActivity : ComponentActivity() {
                                 when (activeTool) {
                                     CanvasTool.PIECE_TOOL -> {
                                         when (activePieceSubMode) {
-                                            PieceToolSubMode.SELECT_PIECE,
+                                            PieceToolSubMode.SELECT_PIECE -> {
+                                                // 双击裁片：打开裁片信息编辑弹窗（名称/尺码/面料/数量/布纹线）
+                                                val visibleEnts = if (gradedVisibleIds != null) {
+                                                    current.entities.filter { it.id in gradedVisibleIds }
+                                                } else {
+                                                    current.entities
+                                                }
+                                                val hitInfo = findContainingPieceAtPoint(rawTap, visibleEnts, 3.0f)
+                                                if (hitInfo != null) {
+                                                    openPieceInfoDialog(hitInfo.id)
+                                                } else {
+                                                    statusText = "双击裁片可编辑裁片信息；未命中裁片"
+                                                }
+                                            }
                                             PieceToolSubMode.POINT_TO_POINT -> {
                                                 if (selectedId >= 0 || lockedPieceGroupIds.isNotEmpty()) {
                                                     pieceMoveXInput = ""
@@ -9327,7 +10268,12 @@ class MainActivity : ComponentActivity() {
                                 rotateGroupByAngle(deltaDeg, recordUndo = false)
                             },
                             snappedPoint = snappedPoint,
-                            fitCounter = fitCounter
+                            fitCounter = fitCounter,
+                            gradedVisibleIds = gradedVisibleIds,
+                            pieceInfoLabels = pieceInfoLabels,
+                            pieceGrainLines = pieceGrainLines,
+                            gradeModeActive = gradePointMode || gradeLineMode,
+                            onGradeTap = { pt -> handleGradeTap(pt) }
                         )
 
                         // 顶部工具栏：打开 / 单位 / 居中 / 另存
@@ -9619,6 +10565,71 @@ class MainActivity : ComponentActivity() {
                                     statusText = if (showTexts) "文字显示已开" else "文字显示已关"
                                 }
                             )
+
+                            // 网状图开关：全码文件下，字隐下面显示（关闭=只显示基准码，打开=按筛选叠加多码）
+                            if (model != null && (model?.gradedGroups?.isNotEmpty() == true)) {
+                                val meshFilterLabel = when (meshSizeMode) {
+                                    1 -> "最小码"
+                                    2 -> "基准码"
+                                    3 -> "最大码"
+                                    else -> "全部码"
+                                }
+                                FloatingToolButton(
+                                    label = if (showGradedMesh) "网状图:$meshFilterLabel" else "网状图隐",
+                                    active = showGradedMesh,
+                                    activeColor = Color(0xFF8B5CF6),
+                                    onClick = {
+                                        if (!showGradedMesh) {
+                                            showGradedMesh = true
+                                            meshSizeMode = 0
+                                            statusText = "网状图已开：显示全部尺码；再点循环切换 最小码/基准码/最大码"
+                                        } else {
+                                            meshSizeMode = (meshSizeMode + 1) % 4
+                                            if (meshSizeMode == 0) {
+                                                showGradedMesh = false
+                                                statusText = "网状图已关：只显示基准码裁片"
+                                            } else {
+                                                val lbl = when (meshSizeMode) {
+                                                    1 -> "最小码"
+                                                    2 -> "基准码"
+                                                    else -> "最大码"
+                                                }
+                                                statusText = "网状图筛选：$lbl" +
+                                                    if (meshScopeSelectedOnly) "（仅选中裁片）" else "（全部裁片）"
+                                            }
+                                        }
+                                    }
+                                )
+                                FloatingToolButton(
+                                    label = if (meshScopeSelectedOnly) "范围:选中裁片" else "范围:全部裁片",
+                                    active = meshScopeSelectedOnly,
+                                    activeColor = Color(0xFF8B5CF6),
+                                    enabled = showGradedMesh,
+                                    onClick = {
+                                        meshScopeSelectedOnly = !meshScopeSelectedOnly
+                                        statusText = if (meshScopeSelectedOnly) {
+                                            "网状图范围：仅选中的裁片（先用选裁片点选）"
+                                        } else {
+                                            "网状图范围：全部裁片"
+                                        }
+                                    }
+                                )
+
+                                // 放码工具入口：字隐下面，点击展开右侧放码面板
+                                FloatingToolButton(
+                                    label = if (showGradePanel) "放码收起" else "放码",
+                                    active = showGradePanel,
+                                    activeColor = Color(0xFFF59E0B),
+                                    onClick = {
+                                        showGradePanel = !showGradePanel
+                                        if (!showGradePanel) {
+                                            gradePointMode = false
+                                            gradeLineMode = false
+                                        }
+                                        statusText = if (showGradePanel) "放码工具已展开（右侧选择点放码/线放码）" else "放码工具已收起"
+                                    }
+                                )
+                            }
                         }
 
                         // 右侧上下文子工具栏
@@ -9934,6 +10945,47 @@ class MainActivity : ComponentActivity() {
                         // 右侧文字专用工具（输入字/编辑字/字样式/删字）已移除：
                         // 文字统一走"文字工具点裁片输入 + 双击文字弹窗编辑/移动/复制/删除"。
                         // 文字显示开关"字显"已移到左侧工具栏"缝份显"下面。
+
+                        // 右侧放码面板：点放码 / 线放码
+                        if (showGradePanel && (model?.gradedGroups?.isNotEmpty() == true)) {
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .padding(end = 8.dp)
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(5.dp),
+                                horizontalAlignment = Alignment.End
+                            ) {
+                                FloatingToolButton(
+                                    label = if (gradePointMode) "点放码●" else "点放码",
+                                    active = gradePointMode,
+                                    activeColor = Color(0xFFF59E0B),
+                                    onClick = {
+                                        gradePointMode = !gradePointMode
+                                        if (gradePointMode) gradeLineMode = false
+                                        statusText = if (gradePointMode) {
+                                            "点放码：点选基准码裁片上的控制点，输入各码 X/Y 档差"
+                                        } else {
+                                            "点放码已退出"
+                                        }
+                                    }
+                                )
+                                FloatingToolButton(
+                                    label = if (gradeLineMode) "线放码●" else "线放码",
+                                    active = gradeLineMode,
+                                    activeColor = Color(0xFFF59E0B),
+                                    onClick = {
+                                        gradeLineMode = !gradeLineMode
+                                        if (gradeLineMode) gradePointMode = false
+                                        statusText = if (gradeLineMode) {
+                                            "线放码：点选基准码裁片的边，输入各码垂直放码量"
+                                        } else {
+                                            "线放码已退出"
+                                        }
+                                    }
+                                )
+                            }
+                        }
 
                         // 底部状态工具栏
                         Row(
