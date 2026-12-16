@@ -2760,6 +2760,9 @@ private object DxfParser {
         var currentType: String? = null
         val pairs = mutableListOf<Pair<Int, String>>()
 
+        // INSERT 展开记录：块名 -> 该块展开生成的实体id（按展开顺序），用于识别全码放码结构
+        val insertedIdsByBlock = linkedMapOf<String, MutableList<Int>>()
+
         fun formatLayer(rawLayer: String): String =
             if (layerPrefix.isNullOrBlank()) rawLayer else "$layerPrefix/$rawLayer"
 
@@ -3139,8 +3142,6 @@ private object DxfParser {
         }
 
         var i = 0
-        // INSERT 展开记录：块名 -> 该块展开生成的实体id（按展开顺序），用于识别全码放码结构
-        val insertedIdsByBlock = linkedMapOf<String, MutableList<Int>>()
         while (i + 1 < lines.size) {
             val code = lines[i].toIntOrNull()
             val value = lines[i + 1]
