@@ -3924,7 +3924,8 @@ private object DxfParser {
         unit: LengthUnit,
         out: OutputStream,
         includePieceFill: Boolean = false,
-        fillAlpha: Float = 0.40f
+        fillAlpha: Float = 0.40f,
+        pieceFillColorMap: Map<Int, Color> = emptyMap()
     ) {
         val b = computeBounds(model.entities, includeTexts = false)
         val minX = b[0]
@@ -3978,14 +3979,13 @@ private object DxfParser {
         }
 
         if (includePieceFill) {
-            var pieceIdx = 0
             val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL
             }
             for (ent in model.entities) {
+                val mapped = pieceFillColorMap[ent.id]
                 if (ent is DxfEntity.PolylineEntity && ent.points.size >= 3 && isOuterSolidEntity(ent)) {
-                    val baseColor = PIECE_FILL_PALETTE_BASE[pieceIdx % PIECE_FILL_PALETTE_BASE.size].copy(alpha = fillAlpha)
-                    pieceIdx++
+                    val baseColor = (mapped ?: PIECE_FILL_PALETTE_BASE[0]).copy(alpha = fillAlpha)
                     fillPaint.color = baseColor.toArgb()
                     val fillPath = android.graphics.Path()
                     val (fx, fy) = toPt(ent.points.first())
@@ -4241,8 +4241,11 @@ private fun resolveMeasuredSegmentPath(seg: MeasuredSegmentRef, entities: List<D
             if (ent.points.size < 2) seg.pathPoints
             else if (seg.isWholeCurve || seg.segIndex < 0) {
                 buildWholePolylinePath(ent.points, ent.closed)
-            } else if (seg.segIndex < ent.points.size - 1) {
+            } else if (seg.segIndex in 0 until ent.points.size - 1) {
                 listOf(ent.points[seg.segIndex], ent.points[seg.segIndex + 1])
+            } else if (ent.closed && seg.segIndex == ent.points.size - 1) {
+                // 闭合轮廓的最后一段：末点 → 首点
+                listOf(ent.points.last(), ent.points.first())
             } else {
                 buildWholePolylinePath(ent.points, ent.closed)
             }
@@ -4301,23 +4304,28 @@ private fun findNearestSegment(
             }
             is DxfEntity.PolylineEntity -> {
                 if (ent.points.size >= 2) {
+                    // 需求3：线长按「段」测量——点击靠近哪一段就测那一段，而不是整条周长。
+                    var segIdx = -1
                     var minSegDist = Float.POSITIVE_INFINITY
                     for (i in 0 until ent.points.size - 1) {
-                        minSegDist = min(minSegDist, distToSegment(worldPt, ent.points[i], ent.points[i + 1]))
+                        val d = distToSegment(worldPt, ent.points[i], ent.points[i + 1])
+                        if (d < minSegDist) { minSegDist = d; segIdx = i }
                     }
                     if (ent.closed) {
-                        minSegDist = min(minSegDist, distToSegment(worldPt, ent.points.last(), ent.points.first()))
+                        val d = distToSegment(worldPt, ent.points.last(), ent.points.first())
+                        if (d < minSegDist) { minSegDist = d; segIdx = ent.points.size - 1 }
                     }
-                    if (minSegDist < bestDist) {
+                    if (segIdx >= 0 && minSegDist < bestDist) {
                         bestDist = minSegDist
-                        val wholePts = buildWholePolylinePath(ent.points, ent.closed)
+                        val p1 = ent.points[segIdx]
+                        val p2 = ent.points[(segIdx + 1) % ent.points.size]
                         bestRef = MeasuredSegmentRef(
                             entityId = ent.id,
-                            segIndex = -1,
-                            pathPoints = wholePts,
-                            length = polylineLength(ent.points, ent.closed),
-                            labelPrefix = if (ent.closed) "周长 " else "线长 ",
-                            isWholeCurve = true
+                            segIndex = segIdx,
+                            pathPoints = listOf(p1, p2),
+                            length = hypot(p2.x - p1.x, p2.y - p1.y),
+                            labelPrefix = "线长 ",
+                            isWholeCurve = false
                         )
                     }
                 }
@@ -4602,6 +4610,7 @@ fun CadCanvasView(
     showTexts: Boolean,
     showPieceColorFill: Boolean,
     pieceFillAlpha: Float,
+    pieceFillColorMap: Map<Int, Color> = emptyMap(),
     showEndpoints: Boolean,
     showSeamAllowance: Boolean,
     seamStyleSwappedIds: Set<Int>,
@@ -5387,12 +5396,12 @@ fun CadCanvasView(
                 emptyMap()
             }
             if (showPieceColorFill) {
-                var pieceColorIndex = 0
                 for (ent in currentModel.entities) {
                     if (!entVisible(ent)) continue
+                    // 需求1：用稳定的 pieceFillColorMap 取色（全码/单码一致），不再依赖遍历顺序递增索引。
+                    val baseColor = pieceFillColorMap[ent.id] ?: continue
                     if (ent is DxfEntity.PolylineEntity && ent.points.size >= 3 && isOuterSolidEntity(ent)) {
-                        val fillColor = PIECE_FILL_PALETTE_BASE[pieceColorIndex % PIECE_FILL_PALETTE_BASE.size].copy(alpha = pieceFillAlpha)
-                        pieceColorIndex++
+                        val fillColor = baseColor.copy(alpha = pieceFillAlpha)
                         val fillPath = Path()
                         val firstS = worldToScreen(ent.points.first())
                         fillPath.moveTo(firstS.x, firstS.y)
@@ -6252,6 +6261,8 @@ class MainActivity : ComponentActivity() {
                     var showPieceColorFill by remember { mutableStateOf(false) }
                     var pieceFillAlpha by remember { mutableFloatStateOf(0.40f) }
                     var showFillAlphaDialog by remember { mutableStateOf(false) }
+                    // 填色模式：0=按裁片(每个裁片不同色) 1=按面料(同一种面料同色)
+                    var pieceFillMode by remember { mutableIntStateOf(0) }
                     var showEndpoints by remember { mutableStateOf(true) }
                     var snapEnabled by remember { mutableStateOf(true) }
                     var snapRadiusValue by remember { mutableIntStateOf(10) }
@@ -6353,15 +6364,14 @@ class MainActivity : ComponentActivity() {
                     ) {
                         val m = model ?: return@remember emptyMap()
                         if (!showPieceInfo || pieceInfoMap.isEmpty()) return@remember emptyMap()
-                        val mmF = currentUnit.mmFactor
                         val labels = mutableMapOf<Int, List<String>>()
                         for (ent in m.entities) {
                             if (ent !is DxfEntity.PolylineEntity || ent.points.size < 3) continue
                             if (gradedVisibleIds != null && ent.id !in gradedVisibleIds) continue
                             if (!isOuterSolidEntity(ent)) continue
                             val info = pieceInfoMap[ent.id] ?: continue
-                            val areaMm2 = polygonAreaAbs(ent.points) * mmF * mmF
-                            val areaCm2 = areaMm2 / 100f
+                            // 需求3：裁片面积不再常驻显示，只有点「面积」测量工具时才标注（见 measuredAreas）。
+                            // 这里只保留 名称 / 面料 / 缝份 三行信息。
                             val seams = pieceEdgeSeamsMm[ent.id]
                             val validSeams = seams?.map { abs(it) }?.filter { it > 0.01f }.orEmpty()
                             val avgSeam = if (validSeams.isNotEmpty()) validSeams.average().toFloat() else null
@@ -6370,12 +6380,9 @@ class MainActivity : ComponentActivity() {
                                 if (info.size.isNotEmpty()) append(" [${info.size}]")
                             }
                             val fabricLine = "面料: ${info.fabric.ifEmpty { "—" }}"
-                            val seamLine = if (avgSeam != null) {
-                                String.format(Locale.US, "%.0f cm² | 缝%dmm", areaCm2, avgSeam.roundToInt())
-                            } else {
-                                String.format(Locale.US, "%.0f cm²", areaCm2)
-                            }
-                            labels[ent.id] = listOf(nameLine, fabricLine, seamLine)
+                            val lines = mutableListOf(nameLine, fabricLine)
+                            if (avgSeam != null) lines.add(String.format(Locale.US, "缝%dmm", avgSeam.roundToInt()))
+                            labels[ent.id] = lines
                         }
                         labels
                     }
@@ -6479,6 +6486,37 @@ class MainActivity : ComponentActivity() {
                             if (best != null) lines[outer.id] = best.first
                         }
                         lines
+                    }
+
+                    // 需求1：稳定的裁片填色映射。旧版按遍历顺序 pieceColorIndex 递增取色，
+                    // 全码下 entVisible 过滤 + 实体顺序变化会让颜色索引错乱/失效；改为按裁片外轮廓
+                    // （可见集合内）确定性地分配颜色：按裁片=每片一个色，按面料=同面料同色。
+                    val pieceFillColorMap: Map<Int, Color> = remember(
+                        model, pieceInfoMap, gradedVisibleIds, pieceFillMode, pieceInfoLabels
+                    ) {
+                        val m = model ?: return@remember emptyMap()
+                        val outers = m.entities.filterIsInstance<DxfEntity.PolylineEntity>()
+                            .filter { it.points.size >= 3 && isOuterSolidEntity(it) }
+                            .filter { gradedVisibleIds == null || it.id in gradedVisibleIds }
+                            .sortedBy { it.id }
+                        val result = mutableMapOf<Int, Color>()
+                        if (pieceFillMode == 1) {
+                            // 按面料：同面料同色（面料名确定性地映射到调色板）
+                            val fabricIndex = mutableMapOf<String, Int>()
+                            var next = 0
+                            for (ent in outers) {
+                                val fabric = pieceInfoMap[ent.id]?.fabric?.trim().orEmpty()
+                                val key = fabric.ifEmpty { "—" }
+                                val idx = fabricIndex.getOrPut(key) { next++ }
+                                result[ent.id] = PIECE_FILL_PALETTE_BASE[idx % PIECE_FILL_PALETTE_BASE.size]
+                            }
+                        } else {
+                            // 按裁片：每个可见外轮廓一个不同色，按 id 排序保证稳定
+                            outers.forEachIndexed { i, ent ->
+                                result[ent.id] = PIECE_FILL_PALETTE_BASE[i % PIECE_FILL_PALETTE_BASE.size]
+                            }
+                        }
+                        result
                     }
 
                     var measureSubMode by remember { mutableStateOf(MeasureSubMode.TWO_POINTS) }
@@ -6624,10 +6662,25 @@ class MainActivity : ComponentActivity() {
                         }
                         val targets = if (selectedOuterPieceIds.isNotEmpty()) selectedOuterPieceIds else outerIds
                         val groupIds = LinkedHashSet<Int>()
+                        // 需求2：虚线(缝份/内部线)与实线是一个整体。优先复用「选中/移动时」的联动组
+                        // lockedPieceGroupIds——它就是拖动时实线连同虚线一起移动的集合，归位必须用同一个组，
+                        // 否则全码拼接后几何重算会把缝份虚线漏掉，出现「实线归位、虚线留在原地」。
+                        if (selectedOuterPieceIds.isNotEmpty() && lockedPieceGroupIds.isNotEmpty()) {
+                            groupIds.addAll(lockedPieceGroupIds)
+                        }
                         targets.forEach { oid ->
                             val anchor = current.entities.firstOrNull { it.id == oid }
-                            if (anchor != null) groupIds.addAll(collectPieceGroupIds(current.entities, anchor))
+                            if (anchor != null) {
+                                val collected = collectPieceGroupIds(current.entities, anchor)
+                                groupIds.addAll(collected)
+                                // 兜底：按 ownerPieceId 精确归属，确保缝份虚线不因几何误判而漏收
+                                current.entities.forEach { e ->
+                                    if (e.ownerPieceId == oid || e.ownerPieceId == anchor.ownerPieceId) groupIds.add(e.id)
+                                }
+                            }
                         }
+                        // 全码：把同一裁片的所有尺码一起归位（与移动联动一致）
+                        groupIds.addAll(expandPieceIdsToLinkedGroup(current, groupIds))
                         if (groupIds.isEmpty()) {
                             statusText = "未找到这些裁片的初始记录"
                             return
@@ -8923,7 +8976,8 @@ class MainActivity : ComponentActivity() {
                                         unit = currentUnit,
                                         out = os,
                                         includePieceFill = showPieceColorFill,
-                                        fillAlpha = pieceFillAlpha
+                                        fillAlpha = pieceFillAlpha,
+                                        pieceFillColorMap = pieceFillColorMap
                                     )
                                 }
                                 statusText = "已另存 1:1 比例 PDF (${currentUnit.label})"
@@ -10331,10 +10385,29 @@ class MainActivity : ComponentActivity() {
                         )
                         AppDialog(
                             onDismissRequest = { showFillAlphaDialog = false },
-                            title = { Text("裁片填色透明度") },
+                            title = { Text("裁片填色") },
                             text = {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("请选择裁片填色透明度（默认 40%）：", fontSize = 13.sp)
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text("填色方式：", fontSize = 13.sp, color = Color(0xFF94A3B8))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        listOf(0 to "按裁片（每片不同色）", 1 to "按面料（同料同色）").forEach { (mode, label) ->
+                                            val sel = pieceFillMode == mode
+                                            Button(
+                                                onClick = {
+                                                    pieceFillMode = mode
+                                                    showPieceColorFill = true
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = if (sel) Color(0xFF2563EB) else Color(0xFF1F2937),
+                                                    contentColor = if (sel) Color.White else Color(0xFFE5E7EB)
+                                                )
+                                            ) {
+                                                Text(label, fontSize = 12.sp)
+                                            }
+                                        }
+                                    }
+                                    Text("填色透明度（默认 40%）：", fontSize = 13.sp, color = Color(0xFF94A3B8))
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         alphaOptions.forEach { (alphaVal, pctLabel) ->
                                             val sel = abs(pieceFillAlpha - alphaVal) < 0.02f
@@ -10342,8 +10415,7 @@ class MainActivity : ComponentActivity() {
                                                 onClick = {
                                                     pieceFillAlpha = alphaVal
                                                     showPieceColorFill = true
-                                                    showFillAlphaDialog = false
-                                                    statusText = "裁片填色开（透明度 $pctLabel）"
+                                                    statusText = "裁片填色开（${if (pieceFillMode == 1) "按面料" else "按裁片"}，透明度 $pctLabel）"
                                                 },
                                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                                 colors = ButtonDefaults.buttonColors(
@@ -10648,6 +10720,7 @@ class MainActivity : ComponentActivity() {
                             showTexts = showTexts,
                             showPieceColorFill = showPieceColorFill,
                             pieceFillAlpha = pieceFillAlpha,
+                            pieceFillColorMap = pieceFillColorMap,
                             showEndpoints = showEndpoints,
                             showSeamAllowance = showSeamAllowance,
                             seamStyleSwappedIds = seamStyleSwappedIds,
