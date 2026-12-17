@@ -364,7 +364,9 @@ data class DxfModel(
     // （必须在元数据文字被过滤前提取，否则文字过滤后基码会退回 M）
     val detectedBaseSize: String? = null,
     // 裁片名(去尺码) -> 原纸版 Quantity 数量（同样在元数据文字被过滤前从块中提取）
-    val pieceQtyByName: Map<String, Int> = emptyMap()
+    val pieceQtyByName: Map<String, Int> = emptyMap(),
+    // 裁片名(去尺码) -> 原纸版面料 Material（同样在元数据文字被过滤前从块中提取）
+    val pieceFabricByName: Map<String, String> = emptyMap()
 )
 
 // 全码放码：实体 -> (裁片名, 尺码)
@@ -510,6 +512,31 @@ private fun detectPieceQtyFromBlocks(blocks: Map<String, List<DxfEntity>>): Map<
             val m = qtyRe.find(te.text.trim()) ?: continue
             val q = m.groupValues[1].toIntOrNull() ?: continue
             out[base] = q.coerceIn(1, 9999)
+        }
+    }
+    return out
+}
+
+/**
+ * 从全码 DXF 的原始块提取「裁片名 -> 面料 Material/Fabric」映射。
+ * Material 文字会在 stitchFullGradeBlockEntities 里被当作元数据过滤，故必须在过滤前从块中固化。
+ * 块名形如「裁片名_尺码」，同裁片各尺码的面料一致，取首次出现即可。
+ */
+private fun detectPieceFabricFromBlocks(blocks: Map<String, List<DxfEntity>>): Map<String, String> {
+    val matRe = Regex("(?:Material|Fabric)\\s*[:：]\\s*(\\S+)", RegexOption.IGNORE_CASE)
+    val out = linkedMapOf<String, String>()
+    for ((blockName, ents) in blocks) {
+        val parsed = parseGradedBlockName(blockName) ?: continue
+        val base = parsed.first
+        if (out.containsKey(base)) continue
+        for (te in ents) {
+            if (te !is DxfEntity.TextEntity) continue
+            val m = matRe.find(te.text.trim()) ?: continue
+            val fab = m.groupValues[1].trim().trim('"')
+            if (fab.isNotEmpty()) {
+                out[base] = fab
+                break
+            }
         }
     }
     return out
@@ -1197,6 +1224,188 @@ private fun isInnerHoleLine(ent: DxfEntity, entities: List<DxfEntity>): Boolean 
     }
 }
 
+/** 原纸版布纹线图层：5/7 或名称含 GRAIN/布纹/WEFT/WARP。布纹识别与"不作为实线绘制"共用同一判定。 */
+private fun isGrainLayerName(layer: String): Boolean {
+    val up = layer.uppercase(Locale.ROOT)
+    return up == "5" || up == "7" || up.startsWith("5-") || up.startsWith("7-") ||
+        up.contains("GRAIN") || layer.contains("布纹") ||
+        up.contains("WEFT") || up.contains("WARP")
+}
+
+/**
+ * [需求1] 真正可作为"独立裁片"的外轮廓：
+ * 满足基础外轮廓判定，且不能被另一条更大的裁片轮廓包住。
+ * 被包住的闭合实线是"内部线/镂空线"（渲染为红色、不可改色），不能当成单独裁片。
+ */
+private fun isPieceOuter(ent: DxfEntity, entities: List<DxfEntity>): Boolean =
+    isOuterSolidEntity(ent) && !isInnerHoleLine(ent, entities)
+
+/**
+ * 轻量 PDF 矢量路径提取：从 PDF 内容流读取 stroke/fill 路径并转成可编辑折线。
+ * 仅解析矢量绘图命令（m/l/c/v/y/h/re/S/s/f 及 CTM:cm/q/Q），忽略文字与位图；失败返回空模型。
+ */
+private object PdfVectorParser {
+    data class Mat(
+        val a: Float = 1f, val b: Float = 0f, val c: Float = 0f,
+        val d: Float = 1f, val e: Float = 0f, val f: Float = 0f
+    ) {
+        fun apply(x: Float, y: Float): Pt2D = Pt2D(a * x + c * y + e, b * x + d * y + f)
+        // this 先作用，再作用 n（等价于 PDF 的 cm 累加）
+        fun concat(n: Mat): Mat = Mat(
+            a * n.a + c * n.b, b * n.a + d * n.b,
+            a * n.c + c * n.d, b * n.c + d * n.d,
+            a * n.e + c * n.f + e, b * n.e + d * n.f + f
+        )
+    }
+
+    fun isPdf(bytes: ByteArray): Boolean = bytes.size >= 5 &&
+        bytes[0] == 0x25.toByte() && bytes[1] == 0x50.toByte() &&
+        bytes[2] == 0x44.toByte() && bytes[3] == 0x46.toByte() && bytes[4] == 0x2D.toByte()
+
+    fun parse(bytes: ByteArray, startId: Int = 100000): DxfModel {
+        val out = mutableListOf<DxfEntity>()
+        var nextId = startId
+        val latin = String(bytes, Charsets.ISO_8859_1)
+        val streamRe = Regex("stream[^\\S\\n]*\\r?\\n([\\s\\S]*?)\\r?\\nendstream")
+        for (m in streamRe.findAll(latin)) {
+            val dictHead = if (m.range.first > 600) latin.substring(m.range.first - 600, m.range.first)
+                           else latin.substring(0, m.range.first)
+            var content = m.groupValues[1]
+            if (dictHead.contains("FlateDecode", ignoreCase = true)) {
+                try {
+                    val raw = m.groupValues[1].toByteArray(Charsets.ISO_8859_1)
+                    content = java.util.zip.InflaterInputStream(java.io.ByteArrayInputStream(raw))
+                        .use { it.readBytes().toString(Charsets.ISO_8859_1) }
+                } catch (e: Exception) {
+                    continue
+                }
+            }
+            parseContent(content, out) { nid -> nextId = maxOf(nextId, nid) }
+        }
+        val b = if (out.isEmpty()) floatArrayOf(0f, 0f, 100f, 100f) else computeBounds(out)
+        return DxfModel(out, b[0], b[1], b[2], b[3])
+    }
+
+    private fun parseContent(content: String, out: MutableList<DxfEntity>, noteId: (Int) -> Unit) {
+        val toks = content.replace('\r', ' ').replace('\n', ' ')
+            .split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val operands = java.util.ArrayDeque<Float>()
+        val stack = java.util.ArrayDeque<Mat>()
+        var ctm = Mat()
+        val path = mutableListOf<List<Pt2D>>()
+        var cur = mutableListOf<Pt2D>()
+
+        fun submit(sub: List<Pt2D>, close: Boolean) {
+            val pts = if (close && sub.size >= 2 &&
+                (sub.first().x != sub.last().x || sub.first().y != sub.last().y)
+            ) sub + listOf(sub.first()) else sub
+            if (pts.size >= 2) {
+                val eid = 100000 + out.size
+                out.add(
+                    DxfEntity.PolylineEntity(
+                        id = eid, layer = "PDF_IMPORT", points = pts,
+                        closed = close, isInternal = false, lineStyle = PolylineLineStyle.SOLID
+                    )
+                )
+                noteId(eid + 1)
+            }
+        }
+        fun closeCur() { if (cur.isNotEmpty()) { path.add(cur); cur = mutableListOf() } }
+        fun isClosedByRepeat(sub: List<Pt2D>) =
+            sub.size > 2 && sub.first().x == sub.last().x && sub.first().y == sub.last().y
+
+        for (t in toks) {
+            val n = t.toFloatOrNull()
+            if (n != null) { operands.addLast(n); continue }
+            when (t) {
+                "m" -> {
+                    if (operands.size >= 2) {
+                        val y = operands.removeLast(); val x = operands.removeLast()
+                        closeCur(); cur.add(ctm.apply(x, y))
+                    }
+                }
+                "l" -> {
+                    if (operands.size >= 2) {
+                        val y = operands.removeLast(); val x = operands.removeLast()
+                        cur.add(ctm.apply(x, y))
+                    }
+                }
+                "c" -> {
+                    if (operands.size >= 6) {
+                        val y3 = operands.removeLast(); val x3 = operands.removeLast()
+                        val y2 = operands.removeLast(); val x2 = operands.removeLast()
+                        val y1 = operands.removeLast(); val x1 = operands.removeLast()
+                        val p0 = cur.lastOrNull()
+                        if (p0 == null) { operands.clear(); continue }
+                        val p1 = ctm.apply(x1, y1); val p2 = ctm.apply(x2, y2); val p3 = ctm.apply(x3, y3)
+                        for (k in 1..8) {
+                            val u = k / 8f; val v = 1f - u
+                            cur.add(
+                                Pt2D(
+                                    v * v * v * p0.x + 3 * v * v * u * p1.x + 3 * v * u * u * p2.x + u * u * u * p3.x,
+                                    v * v * v * p0.y + 3 * v * v * u * p1.y + 3 * v * u * u * p2.y + u * u * u * p3.y
+                                )
+                            )
+                        }
+                    }
+                }
+                "v", "y" -> {
+                    if (operands.size >= 4) {
+                        val y3 = operands.removeLast(); val x3 = operands.removeLast()
+                        val cy = operands.removeLast(); val cx = operands.removeLast()
+                        val p0 = cur.lastOrNull()
+                        if (p0 == null) { operands.clear(); continue }
+                        val pc = ctm.apply(cx, cy); val p3 = ctm.apply(x3, y3)
+                        for (k in 1..6) {
+                            val u = k / 6f; val v = 1f - u
+                            cur.add(
+                                Pt2D(
+                                    v * v * p0.x + 2 * v * u * pc.x + u * u * p3.x,
+                                    v * v * p0.y + 2 * v * u * pc.y + u * u * p3.y
+                                )
+                            )
+                        }
+                    }
+                }
+                "h" -> closeCur()
+                "re" -> {
+                    if (operands.size >= 4) {
+                        val hh = operands.removeLast(); val w = operands.removeLast()
+                        val yy = operands.removeLast(); val xx = operands.removeLast()
+                        closeCur()
+                        val p1 = ctm.apply(xx, yy); val p2 = ctm.apply(xx + w, yy)
+                        val p3 = ctm.apply(xx + w, yy + hh); val p4 = ctm.apply(xx, yy + hh)
+                        path.add(listOf(p1, p2, p3, p4, p1))
+                    }
+                }
+                "cm" -> {
+                    if (operands.size >= 6) {
+                        val ff = operands.removeLast(); val ee = operands.removeLast()
+                        val dd = operands.removeLast(); val cc = operands.removeLast()
+                        val bb = operands.removeLast(); val aa = operands.removeLast()
+                        ctm = ctm.concat(Mat(aa, bb, cc, dd, ee, ff))
+                    }
+                }
+                "q" -> stack.addLast(ctm)
+                "Q" -> if (stack.isNotEmpty()) ctm = stack.removeLast()
+                "S", "s" -> {
+                    closeCur()
+                    val forceClose = t == "s"
+                    for (sub in path) submit(sub, forceClose || isClosedByRepeat(sub))
+                    path.clear(); cur.clear()
+                }
+                "f", "F", "f*", "B", "B*", "b", "b*" -> {
+                    closeCur()
+                    for (sub in path) submit(sub, isClosedByRepeat(sub))
+                    path.clear(); cur.clear()
+                }
+                "n" -> { path.clear(); cur.clear() }
+                else -> operands.clear()
+            }
+        }
+    }
+}
+
 private fun isPointNearPolygonBoundary(pt: Pt2D, poly: List<Pt2D>, tol: Float): Boolean {
     if (poly.size < 2) return false
     for (i in 0 until poly.size - 1) {
@@ -1649,7 +1858,7 @@ private fun findContainingPieceAtPoint(
     tol: Float = 2.0f
 ): DxfEntity.PolylineEntity? {
     val outerPolys = entities.filterIsInstance<DxfEntity.PolylineEntity>()
-        .filter { it.points.size >= 3 && isOuterSolidEntity(it) }
+        .filter { it.points.size >= 3 && isPieceOuter(it, entities) }
     var bestPoly: DxfEntity.PolylineEntity? = null
     var bestArea = Float.POSITIVE_INFINITY
     for (outer in outerPolys) {
@@ -3547,13 +3756,15 @@ private object DxfParser {
         // 基码必须在 metadata 文字被 stitchFullGradeBlockEntities 过滤前，从原始块提取并固化
         val detectedBase = if (gradedGroups.isNotEmpty()) detectBaseSizeFromBlocks(blocks) else null
         val pieceQty = if (gradedGroups.isNotEmpty()) detectPieceQtyFromBlocks(blocks) else emptyMap()
+        val pieceFabric = if (gradedGroups.isNotEmpty()) detectPieceFabricFromBlocks(blocks) else emptyMap()
         return DxfModel(
             ownedEntities, b[0], b[1], b[2], b[3], isBinaryDxf = false,
             gradedGroups = gradedGroups,
             gradedIdMeta = gradedIdMeta,
             sizeOrder = sizeOrder,
             detectedBaseSize = detectedBase,
-            pieceQtyByName = pieceQty
+            pieceQtyByName = pieceQty,
+            pieceFabricByName = pieceFabric
         ) to nextId
     }
 
@@ -4770,6 +4981,20 @@ fun CadCanvasView(
         }
     }
 
+    // [需求1 + 速度优化] 洞线/内部线判定是 O(n²) 遍历，改为随 model 变化只算一次，
+    // 绘制每帧用集合 O(1) 查表。holeLineIds=内部闭合实线（红色、镂空），
+    // pieceOuterIds=真正独立裁片外轮廓（排除被更大裁片包住的内部线）。
+    val holeLineIds: Set<Int> = remember(model) {
+        val m = model ?: return@remember emptySet()
+        m.entities.filter { isInnerHoleLine(it, m.entities) }.map { it.id }.toSet()
+    }
+    val pieceOuterIds: Set<Int> = remember(model, holeLineIds) {
+        val m = model ?: return@remember emptySet()
+        m.entities.filterIsInstance<DxfEntity.PolylineEntity>()
+            .filter { it.points.size >= 3 && isOuterSolidEntity(it) && it.id !in holeLineIds }
+            .map { it.id }.toSet()
+    }
+
     fun fitToScreen(m: DxfModel, size: Size) {
         if (size.width <= 0f || size.height <= 0f) return
         val b = computeBounds(m.entities, includeTexts = false)
@@ -5400,7 +5625,7 @@ fun CadCanvasView(
                     if (!entVisible(ent)) continue
                     // 需求1：用稳定的 pieceFillColorMap 取色（全码/单码一致），不再依赖遍历顺序递增索引。
                     val baseColor = pieceFillColorMap[ent.id] ?: continue
-                    if (ent is DxfEntity.PolylineEntity && ent.points.size >= 3 && isOuterSolidEntity(ent)) {
+                    if (ent is DxfEntity.PolylineEntity && ent.points.size >= 3 && ent.id in pieceOuterIds) {
                         val fillColor = baseColor.copy(alpha = pieceFillAlpha)
                         val fillPath = Path()
                         val firstS = worldToScreen(ent.points.first())
@@ -5417,7 +5642,7 @@ fun CadCanvasView(
                 val bgColor = Color(0xFF0B1120)
                 for (ent in currentModel.entities) {
                     if (!entVisible(ent)) continue
-                    if (!isInnerHoleLine(ent, currentModel.entities)) continue
+                    if (ent.id !in holeLineIds) continue
                     when (ent) {
                         is DxfEntity.CircleEntity -> {
                             val c = worldToScreen(ent.center)
@@ -5444,9 +5669,12 @@ fun CadCanvasView(
             for (ent in currentModel.entities) {
                 if (!entVisible(ent)) continue
                 if (!showSeamAllowance && isSeamEntity(ent)) continue
+                // [需求2] 布纹线不作为实线绘制：原纸版布纹层(5/7/GRAIN/布纹)的实体线不画，
+                // 仅在下方 pieceGrainLines 里以白色双箭头显示，避免同一条线既是实线又是布纹。
+                if (ent is DxfEntity.LineEntity && isGrainLayerName(ent.layer)) continue
                 val isSelected = ent.id == selectedId || (activeTool == CanvasTool.PIECE_TOOL && ent.id in activePieceIds)
                 val customColor = ent.colorArgb?.let { Color(it) }
-                val isHoleLine = isInnerHoleLine(ent, currentModel.entities)
+                val isHoleLine = ent.id in holeLineIds
 
                 // 尺码分色：实体属于放码组时按所属尺码着色（优先级低于选中/镂空线）
                 val sizeColorOf = currentModel.gradedIdMeta[ent.id]?.let { gradeSizeColors[it.size] }
@@ -6358,6 +6586,42 @@ class MainActivity : ComponentActivity() {
                         visible.toSet()
                     }
 
+                    // 裁片片数统计：全部按「实片数」口径。
+                    //  - 总数 = 当前可见裁片的 Quantity 之和（左右片各算 1 片，不合并成“对/款”）；
+                    //  - 分面料 = 按原纸版 Material 分组，各自累加实片数（如 A料19 B料2 C料10 J料9）。
+                    //  - 放码多码同屏时同一 baseName 只统计一次，避免网状图把不同尺码重复计片。
+                    val pieceCountSummary: String = remember(
+                        model, pieceInfoMap, gradedVisibleIds
+                    ) {
+                        val m = model
+                        if (m == null || pieceInfoMap.isEmpty()) "" else {
+                            val idSet = gradedVisibleIds
+                            val countedBases = HashSet<String>()
+                            var totalPieces = 0
+                            val byFabric = LinkedHashMap<String, Int>()
+                            // 遍历 pieceInfoMap（键即外轮廓 id，已经是合法裁片）
+                            for ((oid, info) in pieceInfoMap) {
+                                if (idSet != null && oid !in idSet) continue
+                                val ref = m.gradedIdMeta[oid]
+                                if (ref != null) {
+                                    // 放码片：同一 baseName 只统计一次（网状图多码同屏不重复计）
+                                    if (!countedBases.add(ref.baseName)) continue
+                                }
+                                val q = info.qty.coerceAtLeast(1)
+                                totalPieces += q
+                                val fab = info.fabric.trim().ifEmpty { "未标" }
+                                byFabric[fab] = (byFabric[fab] ?: 0) + q
+                            }
+                            if (totalPieces == 0) "" else buildString {
+                                append("共 $totalPieces 片")
+                                if (byFabric.isNotEmpty()) {
+                                    append(" · ")
+                                    append(byFabric.entries.joinToString(" ") { "${it.key}${it.value}" })
+                                }
+                            }
+                        }
+                    }
+
                     // 裁片信息标签（图3样式）：裁片名[尺码] / 面料 / 面积cm²|缝mm
                     val pieceInfoLabels: Map<Int, List<String>> = remember(
                         model, pieceInfoMap, currentUnit, pieceEdgeSeamsMm, showPieceInfo, gradedVisibleIds
@@ -6368,7 +6632,7 @@ class MainActivity : ComponentActivity() {
                         for (ent in m.entities) {
                             if (ent !is DxfEntity.PolylineEntity || ent.points.size < 3) continue
                             if (gradedVisibleIds != null && ent.id !in gradedVisibleIds) continue
-                            if (!isOuterSolidEntity(ent)) continue
+                            if (!isPieceOuter(ent, m.entities)) continue
                             val info = pieceInfoMap[ent.id] ?: continue
                             // 需求3：裁片面积不再常驻显示，只有点「面积」测量工具时才标注（见 measuredAreas）。
                             // 这里只保留 名称 / 面料 / 缝份 三行信息。
@@ -6396,7 +6660,7 @@ class MainActivity : ComponentActivity() {
                         val m = model ?: return@remember emptyMap()
                         val lines = mutableMapOf<Int, Pair<Pt2D, Pt2D>>()
                         val outers = m.entities.filterIsInstance<DxfEntity.PolylineEntity>()
-                            .filter { it.points.size >= 3 && isOuterSolidEntity(it) }
+                            .filter { it.points.size >= 3 && isPieceOuter(it, m.entities) }
                         if (outers.isEmpty()) return@remember emptyMap()
                         fun isGrainLayer(layer: String): Boolean {
                             val up = layer.uppercase(Locale.ROOT)
@@ -6496,7 +6760,7 @@ class MainActivity : ComponentActivity() {
                     ) {
                         val m = model ?: return@remember emptyMap()
                         val outers = m.entities.filterIsInstance<DxfEntity.PolylineEntity>()
-                            .filter { it.points.size >= 3 && isOuterSolidEntity(it) }
+                            .filter { it.points.size >= 3 && isPieceOuter(it, m.entities) }
                             .filter { gradedVisibleIds == null || it.id in gradedVisibleIds }
                             .sortedBy { it.id }
                         val result = mutableMapOf<Int, Color>()
@@ -6653,7 +6917,7 @@ class MainActivity : ComponentActivity() {
                     fun restorePiecesToInitialHome() {
                         val current = model ?: return
                         val outerIds = current.entities.filterIsInstance<DxfEntity.PolylineEntity>()
-                            .filter { it.points.size >= 3 && isOuterSolidEntity(it) }
+                            .filter { it.points.size >= 3 && isPieceOuter(it, current.entities) }
                             .map { it.id }
                             .toSet()
                         if (outerIds.isEmpty()) {
@@ -7568,17 +7832,19 @@ class MainActivity : ComponentActivity() {
                         } else null
                         val infos = mutableMapOf<Int, PieceInfo>()
                         if (m.gradedGroups.isNotEmpty()) {
+                            val entityById = m.entities.associateBy { it.id } // O(1) 查表，避免逐实体线性扫描
                             for (g in m.gradedGroups) {
                                 for ((size, ids) in g.sizeEntityIds) {
                                     // 该码该裁片的外轮廓实体（最大闭合多边形）作为信息挂载点
                                     val outer = ids.mapNotNull { id ->
-                                        m.entities.firstOrNull { it.id == id } as? DxfEntity.PolylineEntity
-                                    }.filter { it.points.size >= 3 && isOuterSolidEntity(it) }
+                                        entityById[id] as? DxfEntity.PolylineEntity
+                                    }.filter { it.points.size >= 3 && isPieceOuter(it, m.entities) }
                                         .maxByOrNull { polygonAreaAbs(it.points) }
                                     if (outer != null) {
-                                        // 数量来自原纸版 Quantity（块名已固化）；默认布纹线模式=原纸版
+                                        // 数量、面料来自原纸版（块名/元数据已固化）；默认布纹线模式=原纸版
                                         val q = m.pieceQtyByName[g.baseName] ?: 1
-                                        infos[outer.id] = PieceInfo(name = g.baseName, size = size, qty = q)
+                                        val fab = m.pieceFabricByName[g.baseName] ?: ""
+                                        infos[outer.id] = PieceInfo(name = g.baseName, size = size, fabric = fab, qty = q)
                                     }
                                 }
                             }
@@ -7586,7 +7852,7 @@ class MainActivity : ComponentActivity() {
                         // --- 尽力从导入文字提取裁片名/尺码/面料（两者结合策略）---
                         val texts = m.entities.filterIsInstance<DxfEntity.TextEntity>()
                         for (ent in m.entities) {
-                            if (ent !is DxfEntity.PolylineEntity || ent.points.size < 3 || !isOuterSolidEntity(ent)) continue
+                            if (ent !is DxfEntity.PolylineEntity || ent.points.size < 3 || !isPieceOuter(ent, m.entities)) continue
                             if (infos.containsKey(ent.id)) continue
                             val c = polygonCentroid(cleanClosedPolygonVertices(ent.points))
                             var nm = ""; var sz = ""; var fab = ""; var qty = 1
@@ -7622,7 +7888,7 @@ class MainActivity : ComponentActivity() {
                     fun convertImportedSeamsRoles() {
                         val current = model ?: return
                         val outerIds = current.entities.filterIsInstance<DxfEntity.PolylineEntity>()
-                            .filter { it.points.size >= 3 && isOuterSolidEntity(it) }
+                            .filter { it.points.size >= 3 && isPieceOuter(it, current.entities) }
                             .map { it.id }
                         if (outerIds.isEmpty()) {
                             statusText = "未检测到可转换的裁片轮廓"
@@ -7704,11 +7970,12 @@ class MainActivity : ComponentActivity() {
                         val current0 = model ?: return
                         if (current0.gradedGroups.isEmpty()) return
                         val replace = mutableMapOf<Int, DxfEntity.PolylineEntity>()
+                        val entityById = current0.entities.associateBy { it.id } // O(1) 查表
                         for (g in current0.gradedGroups) {
                             for ((size, ids) in g.sizeEntityIds) {
-                                val ents = ids.mapNotNull { id -> current0.entities.firstOrNull { it.id == id } }
+                                val ents = ids.mapNotNull { entityById[it] }
                                 val hasSolidOuter = ents.any { e ->
-                                    e is DxfEntity.PolylineEntity && e.points.size >= 3 && isOuterSolidEntity(e)
+                                    e is DxfEntity.PolylineEntity && e.points.size >= 3 && isPieceOuter(e, current0.entities)
                                 }
                                 if (hasSolidOuter) continue
                                 val best = ents.filterIsInstance<DxfEntity.PolylineEntity>()
@@ -8772,12 +9039,52 @@ class MainActivity : ComponentActivity() {
                         statusText = "已恢复"
                     }
 
-                    fun openFileWithUnit(uri: Uri, chosenUnit: LengthUnit, convertSeams: Boolean, importFull: Boolean) {
+                    fun openFileWithUnit(uri: Uri, chosenUnit: LengthUnit, convertSeams: Boolean, importFull: Boolean, forcePdf: Boolean = false) {
                         try {
                             val baseName = resolveDisplayName(this@MainActivity, uri)
                             val bytes = contentResolver.openInputStream(uri)?.use { DxfParser.readAllBytes(it) }
                             if (bytes == null || bytes.isEmpty()) {
                                 statusText = "无法读取文件内容"
+                                return
+                            }
+
+                            // [需求4] 打开 PDF：从内容流提取矢量路径，作为可编辑折线导入，
+                            // 后续单位换算/裁片信息初始化与 DXF 完全一致（物理尺寸按所选单位解释）。
+                            if (forcePdf || PdfVectorParser.isPdf(bytes)) {
+                                val pdfModel = PdfVectorParser.parse(bytes, startId = 100000)
+                                val unitRatio = chosenUnit.mmFactor / LengthUnit.CM.mmFactor
+                                val unitModel = normalizeImportedTexts(scaleModel(pdfModel, unitRatio))
+                                currentBaseFileName = baseName
+                                currentUnit = LengthUnit.CM
+                                zipSession = null
+                                model = unitModel
+                                allInitialEntities = unitModel.entities.associateBy { it.id }
+                                nextEntityId = (unitModel.entities.maxOfOrNull { it.id } ?: 100000) + 1
+                                undoStack = emptyList()
+                                redoStack = emptyList()
+                                selectedId = -1
+                                selectedOuterPieceIds = emptySet()
+                                lockedPieceGroupIds = emptySet()
+                                transformPivot = null
+                                selectedControlIdx = null
+                                selectedPointIndices = emptySet()
+                                alignPickMode = false; alignPts = emptyList()
+                                pointToPointPts = emptyList()
+                                measureStart = null; measureEnd = null
+                                measuredSegments = emptyList(); measuredAreas = emptyList()
+                                dividedMarkers = emptyList()
+                                divideTwoPtStart = null; pendingDivideTwoPtEnd = null
+                                drawPoints = emptyList(); snappedPoint = null
+                                fitCounter++
+                                seamSwapUndo.clear()
+                                seamSwapEdgeUndo.clear()
+                                initGradedAndPieceInfo(unitModel)
+                                importedBaseOnly = false
+                                statusText = if (unitModel.entities.isEmpty()) {
+                                    "PDF 未提取到矢量线条（可能是扫描件或纯文字 PDF）"
+                                } else {
+                                    "已导入 PDF：${unitModel.entities.size} 条矢量线 (${chosenUnit.label})"
+                                }
                                 return
                             }
 
@@ -8923,6 +9230,13 @@ class MainActivity : ComponentActivity() {
                             }
                             // 导入一律默认按 MM 解析纸样文件；检测到的文件头单位仅作提示，不改变默认。
                             // 打开后界面显示单位由 openFileWithUnit 统一切到 CM。
+                            if (PdfVectorParser.isPdf(bytes)) {
+                                pendingUri = uri
+                                pendingOpenUnit = LengthUnit.MM
+                                detectedUnitNote = "PDF 矢量文件（提取矢量线条，按所选单位解释坐标）"
+                                showUnitPickerDialog = true
+                                return
+                            }
                             if (isZipBytesOrUri(this@MainActivity, uri, bytes)) {
                                 pendingUri = uri
                                 pendingOpenUnit = LengthUnit.MM
@@ -11172,10 +11486,25 @@ class MainActivity : ComponentActivity() {
                                                 exportPdfLauncher.launch("${currentBaseFileName}_1to1.pdf")
                                             }
                                         )
+                                        DropdownMenuItem(
+                                            text = { Text("取消") },
+                                            onClick = { saveAsMenuExpanded = false }
+                                        )
                                     }
                                 }
                             }
 
+                            if (pieceCountSummary.isNotEmpty()) {
+                                Text(
+                                    text = pieceCountSummary,
+                                    color = Color(0xFF7DD3FC),
+                                    fontSize = 11.sp,
+                                    maxLines = 2,
+                                    softWrap = true,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 4.dp)
+                                )
+                            }
                             Text(
                                 text = statusText,
                                 color = Color(0xFFCBD5E1),
