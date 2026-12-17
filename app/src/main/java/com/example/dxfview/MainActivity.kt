@@ -342,7 +342,10 @@ data class DxfModel(
     // 实体id -> (裁片名, 尺码)
     val gradedIdMeta: Map<Int, GradedPieceRef> = emptyMap(),
     // 全部尺码按从小到大排序
-    val sizeOrder: List<String> = emptyList()
+    val sizeOrder: List<String> = emptyList(),
+    // 基准码：解析阶段从原始块的「SIZE:xx 且最近邻为 Material/Fabric/CATEGORY」识别并固化
+    // （必须在元数据文字被过滤前提取，否则文字过滤后基码会退回 M）
+    val detectedBaseSize: String? = null
 )
 
 // 全码放码：实体 -> (裁片名, 尺码)
@@ -404,6 +407,176 @@ private fun parseGradedBlockName(blockName: String): Pair<String, String>? {
     // 排除误判：后缀是纯数字但长度超过3位（更像是编号而不是码）
     if (size.all { it.isDigit() } && size.length > 3) return null
     return base to size
+}
+
+/**
+ * 判断一段 DXF TEXT 是否为制版软件写入的"元数据标注"（非用户文字）。
+ * 这类文字（SIZE:/Piece Name:/Quantity:/CATEGORY:/Material:/Fabric:/ANNOTATION/#N 等）
+ * 只在源 DXF 里说明裁片属性，导入后由裁片信息面板统一显示，画布上不再重复渲染。
+ */
+private fun isDxfMetaAnnotationText(text: String): Boolean {
+    val t = text.trim()
+    if (t.isEmpty()) return false
+    val metaPrefixes = listOf(
+        "SIZE", "PIECE NAME", "QUANTITY", "CATEGORY", "ANNOTATION",
+        "MATERIAL", "FABRIC", "SIZE:", "STYLE", "PATTERN", "COLOR", "CODE", "ORDER", "SEASON"
+    )
+    val up = t.uppercase(Locale.ROOT)
+    if (metaPrefixes.any { up.startsWith(it) }) return true
+    // "# 1" / "#0" / "P1" 这类序号标注
+    if (Regex("^#\\s*\\d+$").matches(t)) return true
+    return false
+}
+
+/**
+ * 全码 DXF 裁片块整理：解决"全码导入全是虚线、认不出裁片"。
+ *
+ * 服装 CAD 导出的全码 DXF，每个裁片块内的轮廓被拆成同一图层上多条首尾相接的
+ * 开放 POLYLINE（group70=0、密集顶点近似曲线）；常规 isInternalLayer 会把未闭合
+ * 多段线一律判为内部虚线，导致没有实线轮廓。
+ *
+ * 处理：
+ *  1) 按图层把首尾相接（端点距离 < tol）的开放多段线串成闭合轮廓；
+ *  2) 面积最大且闭合的那个图层 = 净样外轮廓（实线、非内部）；
+ *     内缩一圈、与外轮廓近似的闭合图层 = 缝份线（虚线、内部）。
+ *  3) 只有识别为全码块（块名可解析出尺码后缀）时才调用本函数，单码文件不受影响。
+ *
+ * 返回整理后的实体列表（保留 TEXT / LINE / CIRCLE 等原样）。
+ */
+/**
+ * 从全码 DXF 的原始块（文字尚未被过滤）识别基准码。
+ * 制版软件在每个裁片块的标注区列出所有尺码 SIZE:xx，只有基码那一行紧邻 Material/Fabric/CATEGORY 属性。
+ * 取「最近邻文字是 Material/Fabric/CATEGORY」的 SIZE 行，多数投票得出基码（样本 19 块全票 L）。
+ * 必须在元数据文字被过滤之前调用，否则文字过滤后 initGradedAndPieceInfo 会退回默认的 M。
+ */
+private fun detectBaseSizeFromBlocks(blocks: Map<String, List<DxfEntity>>): String? {
+    val sizeRe = Regex("SIZE\\s*[:：]\\s*(\\S+)", RegexOption.IGNORE_CASE)
+    val attrRe = Regex("Material|Fabric|CATEGORY", RegexOption.IGNORE_CASE)
+    val votes = mutableListOf<String>()
+    for ((_, ents) in blocks) {
+        val texts = ents.filterIsInstance<DxfEntity.TextEntity>()
+        if (texts.size < 2) continue
+        for (te in texts) {
+            val m = sizeRe.find(te.text) ?: continue
+            var nearest: DxfEntity.TextEntity? = null
+            var nd = Float.POSITIVE_INFINITY
+            for (o in texts) {
+                if (o.id == te.id) continue
+                val d = hypot(o.position.x - te.position.x, o.position.y - te.position.y)
+                if (d < nd) { nd = d; nearest = o }
+            }
+            val nb = nearest ?: continue
+            if (attrRe.containsMatchIn(nb.text)) {
+                val sz = m.groupValues[1].uppercase().trim().trim('"')
+                if (sz.isNotEmpty()) votes.add(sz)
+            }
+        }
+    }
+    return votes.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+}
+
+private fun stitchFullGradeBlockEntities(src: List<DxfEntity>): List<DxfEntity> {
+    val tol = 1.0f // 端点拼接容差（DXF 单位，通常为 mm；密集点近似曲线的接缝处坐标基本一致）
+
+    // 按图层收集开放多段线（含 >=2 点、未闭合）
+    val byLayer = src.filterIsInstance<DxfEntity.PolylineEntity>()
+        .filter { !it.closed && it.points.size >= 2 }
+        .groupBy { it.layer }
+
+    val stitchedByLayer = linkedMapOf<String, DxfEntity.PolylineEntity>()
+    val consumedIds = mutableSetOf<Int>()
+
+    fun near(a: Pt2D, b: Pt2D) = abs(a.x - b.x) <= tol && abs(a.y - b.y) <= tol
+
+    for ((layer, segs) in byLayer) {
+        if (segs.size < 2) continue
+        val remain = segs.toMutableList()
+        val chains = mutableListOf<List<Pt2D>>()
+        val layerConsumed = mutableSetOf<Int>()
+        while (remain.isNotEmpty()) {
+            val first = remain.removeAt(0)
+            layerConsumed.add(first.id)
+            val pts = first.points.toMutableList()
+            var grew = true
+            while (grew) {
+                grew = false
+                val tail = pts.last()
+                // 在尾部接：找起点接 tail 的段
+                val jTail = remain.indexOfFirst { near(it.points.first(), tail) }
+                if (jTail >= 0) {
+                    val s = remain.removeAt(jTail); layerConsumed.add(s.id)
+                    s.points.drop(1).forEach { pts.add(it) }
+                    grew = true
+                    continue
+                }
+                // 在尾部接反向段：找终点接 tail 的段
+                val jTailR = remain.indexOfFirst { near(it.points.last(), tail) }
+                if (jTailR >= 0) {
+                    val s = remain.removeAt(jTailR); layerConsumed.add(s.id)
+                    s.points.dropLast(1).asReversed().forEach { pts.add(it) }
+                    grew = true
+                    continue
+                }
+                // 在头部接：找终点接 head 的段
+                val head = pts.first()
+                val jHead = remain.indexOfFirst { near(it.points.last(), head) }
+                if (jHead >= 0) {
+                    val s = remain.removeAt(jHead); layerConsumed.add(s.id)
+                    val add = s.points.dropLast(1).asReversed()
+                    add.forEach { pts.add(0, it) }
+                    grew = true
+                    continue
+                }
+            }
+            chains.add(pts)
+        }
+        // 该图层拼出的链：首尾相接（首尾点距离 < tol）且点数>=4 才算闭合轮廓；
+        // 闭合时去掉末尾与首点重复的顶点，作为闭合多边形使用
+        val closed = chains.filter { c ->
+            c.size >= 4 && near(c.first(), c.last())
+        }.map { c -> c.dropLast(1) }
+        if (closed.isEmpty()) continue // 拼不出闭合轮廓：本层碎段保持原样，不删除
+        val best = closed.maxByOrNull { polygonAreaAbs(it) } ?: continue
+        // 只有成功生成闭合轮廓后，才把这层的碎段从原列表移除
+        consumedIds.addAll(layerConsumed)
+        // 用该图层第一条段的模板生成一个闭合轮廓实体
+        val template = segs.first()
+        stitchedByLayer[layer] = template.copy(
+            points = cleanClosedPolygonVertices(best),
+            closed = true,
+            isInternal = false,
+            lineStyle = PolylineLineStyle.SOLID,
+            ownerPieceId = null
+        )
+    }
+
+    if (stitchedByLayer.isEmpty()) return src
+
+    // 找出面积最大的闭合图层 = 净样外轮廓；其余闭合图层（近似大小）判为缝份虚线
+    val outerLayer = stitchedByLayer.maxByOrNull { polygonAreaAbs(it.value.points) }?.key
+    val result = mutableListOf<DxfEntity>()
+    for (e in src) {
+        if (e is DxfEntity.PolylineEntity && e.id in consumedIds) {
+            // 被拼接消费的碎段不再单独输出；闭合轮廓在下面统一插入
+            continue
+        }
+        // 过滤 DXF 自带的元数据标注文字（SIZE:/Piece Name:/CATEGORY:/ANNOTATION/Quantity:/Material: 等）
+        // 这些是制版软件写进块的说明行，不是用户文字；裁片信息由 pieceInfoLabels 统一显示，避免重复杂乱
+        if (e is DxfEntity.TextEntity && isDxfMetaAnnotationText(e.text)) continue
+        result.add(e)
+    }
+    for ((layer, poly) in stitchedByLayer) {
+        val isOuter = layer == outerLayer
+        result.add(
+            poly.copy(
+                layer = if (isOuter) updateLayerWithStyle(layer, PolylineLineStyle.SOLID)
+                        else updateLayerWithStyle(layer, PolylineLineStyle.DASHED),
+                isInternal = !isOuter,
+                lineStyle = if (isOuter) PolylineLineStyle.SOLID else PolylineLineStyle.DASHED
+            )
+        )
+    }
+    return result
 }
 
 /**
@@ -3042,7 +3215,13 @@ private object DxfParser {
 
                     // 记录本次 INSERT 展开生成的实体 id 区间（各实体分支内 nextId++ 连续递增）
                     val idsBeforeInsert = nextId
-                    blocks[blockName]?.forEach { bEnt ->
+                    // 全码块：把同图层首尾相接的开放多段线拼接成闭合净样轮廓，避免出现"全虚线认不出裁片"
+                    val blockSource = if (parseGradedBlockName(blockName) != null) {
+                        stitchFullGradeBlockEntities(blocks[blockName].orEmpty())
+                    } else {
+                        blocks[blockName].orEmpty()
+                    }
+                    blockSource.forEach { bEnt ->
                         val mappedLayer = if (bEnt.layer == "0") layer else bEnt.layer
                         val effArgb = bEnt.colorArgb ?: mappedColor
                         val effIdx = bEnt.dxfColorIndex ?: rawColor
@@ -3219,11 +3398,14 @@ private object DxfParser {
         val b = computeBounds(ownedEntities)
         // 识别全码放码结构（块名「裁片名_尺码」、同裁片≥2个码）
         val (gradedGroups, gradedIdMeta, sizeOrder) = buildGradedGroups(insertedIdsByBlock)
+        // 基码必须在 metadata 文字被 stitchFullGradeBlockEntities 过滤前，从原始块提取并固化
+        val detectedBase = if (gradedGroups.isNotEmpty()) detectBaseSizeFromBlocks(blocks) else null
         return DxfModel(
             ownedEntities, b[0], b[1], b[2], b[3], isBinaryDxf = false,
             gradedGroups = gradedGroups,
             gradedIdMeta = gradedIdMeta,
-            sizeOrder = sizeOrder
+            sizeOrder = sizeOrder,
+            detectedBaseSize = detectedBase
         ) to nextId
     }
 
@@ -5963,9 +6145,11 @@ class MainActivity : ComponentActivity() {
 
                     // 基准码（导入时已设，这里兜底重算）
                     val effectiveBaseSize = remember(model, gradedBaseSize) {
-                        gradedBaseSize ?: model?.sizeOrder?.takeIf { it.isNotEmpty() }?.let {
-                            if ("M" in it) "M" else it[it.size / 2]
-                        }
+                        gradedBaseSize
+                            ?: model?.detectedBaseSize
+                            ?: model?.sizeOrder?.takeIf { it.isNotEmpty() }?.let {
+                                if ("M" in it) "M" else it[it.size / 2]
+                            }
                     }
 
                     // 网状图可见实体集合：
@@ -7124,33 +7308,10 @@ class MainActivity : ComponentActivity() {
                      */
                     fun initGradedAndPieceInfo(m: DxfModel) {
                         // --- 全码：基准码 + 裁片信息 ---
-                        // 基码识别：优先取「最近邻文字是 Material/Fabric/CATEGORY」的 SIZE 行
-                        // （裁片自带属性块，如 SIZE: L / Material: A / CATEGORY: 2）。
-                        // ANNOTATION 尺码列表里的 SIZE 行最近邻是其他 SIZE/ANNOTATION 行，不会被误判。
-                        // 找不到时退回：有 M 用 M，否则取尺码序列中间码。
-                        val texts0 = m.entities.filterIsInstance<DxfEntity.TextEntity>()
-                        val sizeRe0 = Regex("SIZE\\s*[:：]\\s*(\\S+)", RegexOption.IGNORE_CASE)
-                        val attrRe0 = Regex("(Material|Fabric|CATEGORY)", RegexOption.IGNORE_CASE)
-                        val sizeTexts0 = texts0.filter { sizeRe0.containsMatchIn(it.text) }
-                        var textBaseSize: String? = null
-                        run {
-                            val cand = mutableListOf<String>()
-                            for (te in sizeTexts0) {
-                                var nearest: DxfEntity.TextEntity? = null
-                                var nd = Float.POSITIVE_INFINITY
-                                for (o in texts0) {
-                                    if (o.id == te.id) continue
-                                    val d = hypot(o.position.x - te.position.x, o.position.y - te.position.y)
-                                    if (d < nd) { nd = d; nearest = o }
-                                }
-                                val nb = nearest ?: continue
-                                if (attrRe0.containsMatchIn(nb.text)) {
-                                    sizeRe0.find(te.text)?.groupValues?.get(1)?.uppercase()?.trim()?.let { cand.add(it) }
-                                }
-                            }
-                            textBaseSize = cand.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
-                        }
-                        gradedBaseSize = textBaseSize ?: if (m.sizeOrder.isNotEmpty()) {
+                        // 基码由解析阶段 detectBaseSizeFromBlocks 从原始块固化（那时 metadata 文字尚未被过滤）。
+                        // 注意：不能在 m.entities 上找 SIZE 文字——全码块的这些文字已在拼接时被过滤，
+                        // 若退回默认 M 会导致基码错误（用户样本正确基码是 L）。
+                        gradedBaseSize = m.detectedBaseSize ?: if (m.sizeOrder.isNotEmpty()) {
                             if ("M" in m.sizeOrder) "M" else m.sizeOrder[m.sizeOrder.size / 2]
                         } else null
                         val infos = mutableMapOf<Int, PieceInfo>()
