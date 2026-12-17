@@ -619,6 +619,53 @@ private fun buildGradedGroups(
     return Triple(groups, idMeta, allSizes)
 }
 
+/**
+ * 基码模式：把全码模型裁剪为「只含基准码那一套实体 + 所有非放码实体（用户自建文字/图形等）」。
+ * 放码分组元数据保留但每码只留基准码，这样绘制遍历的实体数从数千降到数百，解决手机卡顿。
+ * 基准码来自解析阶段固化的 detectedBaseSize（样本为 L）。
+ */
+private fun trimModelToBaseSize(m: DxfModel): DxfModel {
+    val base = m.detectedBaseSize ?: return m
+    if (m.gradedGroups.isEmpty() || base !in m.sizeOrder) return m
+    val keepIds = LinkedHashSet<Int>()
+    for (g in m.gradedGroups) {
+        g.sizeEntityIds[base]?.let { keepIds.addAll(it) }
+    }
+    // 非放码实体（顶层文字、用户自建图形）始终保留
+    m.entities.forEach { if (it.id !in m.gradedIdMeta) keepIds.add(it.id) }
+    val keptEntities = m.entities.filter { it.id in keepIds }
+    val keptIdMeta = m.gradedIdMeta.filterKeys { it in keepIds }
+    val keptGroups = m.gradedGroups.map { g ->
+        GradedPieceGroup(g.baseName, g.sizeEntityIds[base]?.let { mapOf(base to it) } ?: emptyMap())
+    }
+    val b = computeBounds(keptEntities)
+    return m.copy(
+        entities = keptEntities,
+        minX = b[0], minY = b[1], maxX = b[2], maxY = b[3],
+        gradedGroups = keptGroups,
+        gradedIdMeta = keptIdMeta
+    )
+}
+
+/**
+ * 整体联动：给定若干实体 id，扩展出「同一裁片的所有尺码实体」。
+ * 全码下一个裁片（各尺码）作为整体被选中/移动，而不只动被点到的那一码。
+ * 注意：左右对称片（如 左前/右前）是不同的独立裁片，移动时互不联动——
+ * 对称只用于「镜像补全」功能，绝不在此把左右片并进同一移动组。
+ */
+private fun expandPieceIdsToLinkedGroup(m: DxfModel, seedIds: Set<Int>): Set<Int> {
+    if (m.gradedIdMeta.isEmpty() || m.gradedGroups.isEmpty()) return seedIds
+    val seedBases = LinkedHashSet<String>()
+    seedIds.forEach { m.gradedIdMeta[it]?.baseName?.let { b -> seedBases.add(b) } }
+    if (seedBases.isEmpty()) return seedIds
+    val result = LinkedHashSet<Int>(seedIds)
+    for (g in m.gradedGroups) {
+        // 精确按裁片名匹配：左前与右前是不同裁片，不会被一起纳入
+        if (g.baseName in seedBases) g.sizeEntityIds.values.forEach { result.addAll(it) }
+    }
+    return result
+}
+
 enum class CanvasTool {
     PIECE_TOOL,
     POINT_LINE_TOOL,
@@ -6004,6 +6051,8 @@ class MainActivity : ComponentActivity() {
                     var currentUnit by remember { mutableStateOf(LengthUnit.MM) }
                     var pendingOpenUnit by remember { mutableStateOf(LengthUnit.MM) }
                     var pendingConvertSeams by remember { mutableStateOf(true) }
+                    // 导入范围：false=只导入基准码一套（默认，手机流畅）；true=导入全部码（可用网状图）
+                    var pendingImportFull by remember { mutableStateOf(false) }
                     var detectedUnitNote by remember { mutableStateOf("") }
                     var showUnitPickerDialog by remember { mutableStateOf(false) }
                     var pendingUri by remember { mutableStateOf<Uri?>(null) }
@@ -6117,6 +6166,8 @@ class MainActivity : ComponentActivity() {
                     var meshScopeSelectedOnly by remember { mutableStateOf(false) }
                     // 基准码选择（默认取尺码表中间码，有 M 用 M）
                     var gradedBaseSize by remember { mutableStateOf<String?>(null) }
+                    // 导入范围标记：当前 model 是否只含基准码（用于运行时"载入全码"切换，避免重选文件）
+                    var importedBaseOnly by remember { mutableStateOf(false) }
 
                     // ===== 放码工具 =====
                     var showGradePanel by remember { mutableStateOf(false) }
@@ -6254,18 +6305,33 @@ class MainActivity : ComponentActivity() {
                                 lines[outer.id] = Pt2D(cx - dx, cy - dy) to Pt2D(cx + dx, cy + dy)
                                 continue
                             }
-                            // 自动识别：裁片内部最长的直线段（两端都落在裁片内）
+                            // 自动识别：裁片内部最长的直线段（两端都落在裁片内）。
+                            // 布纹线可能只占裁片一小段（样本约 8.7mm / 对角 31mm），阈值放宽到 0.2。
                             val diag = polyDiagonal(poly)
-                            val minLen = diag * 0.4f
+                            val minLen = diag * 0.2f
                             var best: Pair<Pt2D, Pt2D>? = null
                             var bestLen = 0f
                             for (le in m.entities) {
                                 if (le.id == outer.id) continue
                                 if (le is DxfEntity.TextEntity) continue
+                                // DXF 自带的布纹线在块里通常是「开放且近似直线的多段线」：
+                                // 端点距离≈路径长度（直线度≥0.95），可能含 2~N 个中间点。
                                 val seg: Pair<Pt2D, Pt2D>? = when (le) {
                                     is DxfEntity.LineEntity -> le.start to le.end
-                                    is DxfEntity.PolylineEntity ->
-                                        if (!le.closed && le.points.size == 2) le.points[0] to le.points[1] else null
+                                    is DxfEntity.PolylineEntity -> {
+                                        if (le.closed || le.points.size < 2) null
+                                        else {
+                                            val pts = le.points
+                                            var pathLen = 0f
+                                            for (i in 0 until pts.size - 1) {
+                                                pathLen += hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
+                                            }
+                                            val endDist = hypot(pts.last().x - pts.first().x, pts.last().y - pts.first().y)
+                                            if (pathLen > 0f && endDist / pathLen >= 0.95f) {
+                                                pts.first() to pts.last()
+                                            } else null
+                                        }
+                                    }
                                     else -> null
                                 }
                                 val s = seg ?: continue
@@ -6275,9 +6341,11 @@ class MainActivity : ComponentActivity() {
                                     (s.first.x + s.second.x) * 0.5f,
                                     (s.first.y + s.second.y) * 0.5f
                                 )
-                                if (!isPointInsidePolygon(mid, poly)) continue
-                                if (!isPointInsidePolygon(s.first, poly)) continue
-                                if (!isPointInsidePolygon(s.second, poly)) continue
+                                val edgeTol = diag * 0.06f
+                                val inside = { p: Pt2D ->
+                                    isPointInsidePolygon(p, poly) || isPointNearPolygonBoundary(p, poly, edgeTol)
+                                }
+                                if (!inside(mid) || !inside(s.first) || !inside(s.second)) continue
                                 bestLen = len
                                 best = s
                             }
@@ -6405,10 +6473,15 @@ class MainActivity : ComponentActivity() {
                                     combined.addAll(collectPieceGroupIds(current.entities, anchor))
                                 }
                             }
+                            // 整体联动：全码下把同一裁片的所有尺码实体纳入选中组，移动时整片一起动。
+                            // 左右对称片是独立裁片，不并进来（移动左右片互不干涉）。
+                            val expanded = expandPieceIdsToLinkedGroup(current, combined)
+                            combined.addAll(expanded)
                             selectedId = validOuterIds.first()
                             lockedPieceGroupIds = combined
                             transformPivot = computeGroupAnchor(current.entities, combined)
-                            statusText = "已选 ${validOuterIds.size} 个裁片（${combined.size} 项），单指拖移或双击输数值"
+                            val linkNote = if (current.gradedIdMeta.isNotEmpty()) "（含各尺码）" else ""
+                            statusText = "已选 ${validOuterIds.size} 个裁片（${combined.size} 项）$linkNote，单指拖移或双击输数值"
                         }
                     }
 
@@ -8372,6 +8445,78 @@ class MainActivity : ComponentActivity() {
                         statusText = if (flipHorizontalX) "已左右翻转" else "已上下翻转"
                     }
 
+                    /**
+                     * 对称片补全：把选中的半片裁片沿竖直对称轴镜像复制出另一半，成为完整的对称裁片。
+                     * 对称轴取该裁片布纹线的 x（若有），否则取外轮廓包围盒右边界。
+                     * 镜像复制整组（各尺码），分配新 id 并重建归属，原半片保留。
+                     */
+                    fun mirrorCompleteSelectedPiece() {
+                        val current = model ?: return
+                        val outerIds = selectedOuterPieceIds.filter { oid ->
+                            current.entities.any { it.id == oid }
+                        }
+                        if (outerIds.isEmpty()) {
+                            statusText = "对称补全：请先用「选裁片」点选要补全的半片裁片"
+                            return
+                        }
+                        val added = mutableListOf<DxfEntity>()
+                        var createdPieces = 0
+                        for (oid in outerIds) {
+                            val anchor = current.entities.firstOrNull { it.id == oid }
+                                as? DxfEntity.PolylineEntity ?: continue
+                            // 该半片的所有尺码实体（整片一起镜像）
+                            val groupIds = expandPieceIdsToLinkedGroup(
+                                current,
+                                collectPieceGroupIds(current.entities, anchor)
+                            ).filter { id ->
+                                // 只镜像这一裁片的实体（按 baseName 精确匹配），不碰其它裁片
+                                current.gradedIdMeta[id]?.baseName.let { bn ->
+                                    bn == null || bn == current.gradedIdMeta[oid]?.baseName
+                                }
+                            }.toSet()
+                            val groupEnts = current.entities.filter { it.id in groupIds }
+                            if (groupEnts.isEmpty()) continue
+
+                            // 对称轴：优先布纹线 x，否则外轮廓包围盒右边界 x
+                            val bb = entityBounds(anchor)
+                            var axisX = bb[2]
+                            pieceGrainLines[oid]?.let { axisX = (it.first.x + it.second.x) * 0.5f }
+                            val mirrorPivot = Pt2D(axisX, 0f)
+
+                            // 先为外轮廓分配新 id，作为镜像组的 owner
+                            val idRemap = mutableMapOf<Int, Int>()
+                            groupEnts.forEach { idRemap[it.id] = nextEntityId++ }
+                            val newOuterId = idRemap[oid] ?: continue
+                            for (ent in groupEnts) {
+                                val mirrored = flipEntity(ent = ent, pivot = mirrorPivot, flipHorizontalX = true)
+                                val newId = idRemap[ent.id]!!
+                                val withNewId = when (mirrored) {
+                                    is DxfEntity.LineEntity -> mirrored.copy(id = newId)
+                                    is DxfEntity.PolylineEntity -> mirrored.copy(id = newId)
+                                    is DxfEntity.CircleEntity -> mirrored.copy(id = newId)
+                                    is DxfEntity.ArcEntity -> mirrored.copy(id = newId)
+                                    is DxfEntity.TextEntity -> mirrored.copy(id = newId)
+                                }
+                                added.add(withOwnerPieceId(withNewId, newOuterId))
+                            }
+                            createdPieces++
+                        }
+                        if (added.isEmpty()) {
+                            statusText = "对称补全失败：未找到可镜像的裁片实体"
+                            return
+                        }
+                        // 追加镜像实体到模型；镜像片是独立新裁片，原半片保留、两者可分别移动
+                        val mergedEntities = current.entities + added
+                        val b = computeBounds(mergedEntities)
+                        val nextModel = current.copy(
+                            entities = mergedEntities,
+                            minX = b[0], minY = b[1], maxX = b[2], maxY = b[3]
+                        )
+                        commitModelChange(nextModel)
+                        allInitialEntities = mergedEntities.associateBy { it.id }
+                        statusText = "对称补全完成：已镜像生成 $createdPieces 个对称片（原半片保留，可分别移动）"
+                    }
+
                     fun performUndo() {
                         val current = model ?: return
                         if (undoStack.isEmpty()) return
@@ -8396,7 +8541,7 @@ class MainActivity : ComponentActivity() {
                         statusText = "已恢复"
                     }
 
-                    fun openFileWithUnit(uri: Uri, chosenUnit: LengthUnit, convertSeams: Boolean) {
+                    fun openFileWithUnit(uri: Uri, chosenUnit: LengthUnit, convertSeams: Boolean, importFull: Boolean) {
                         try {
                             val baseName = resolveDisplayName(this@MainActivity, uri)
                             val bytes = contentResolver.openInputStream(uri)?.use { DxfParser.readAllBytes(it) }
@@ -8447,6 +8592,19 @@ class MainActivity : ComponentActivity() {
                                 promoteGradedPieceOutlines()
                                 initGradedAndPieceInfo(model ?: unitModel)
                                 if (convertSeams) convertImportedSeamsRoles()
+                                // 基码模式（默认）：裁剪为只含基准码一套实体，大幅减少绘制遍历、解决手机卡顿
+                                if (!importFull) {
+                                    model?.let { full ->
+                                        val trimmed = trimModelToBaseSize(full)
+                                        if (trimmed.entities.size != full.entities.size) {
+                                            model = trimmed
+                                            allInitialEntities = trimmed.entities.associateBy { it.id }
+                                            importedBaseOnly = true
+                                        }
+                                    }
+                                } else {
+                                    importedBaseOnly = false
+                                }
 
                                 statusText = if (unitModel.entities.isEmpty()) {
                                     if (session.diagnosticNote.isNotBlank()) {
@@ -8502,7 +8660,21 @@ class MainActivity : ComponentActivity() {
                             promoteGradedPieceOutlines()
                             initGradedAndPieceInfo(model ?: unitModel)
                             if (convertSeams) convertImportedSeamsRoles()
-                            statusText = "已加载 ${unitModel.entities.size} 个图元 (${chosenUnit.label})"
+                            // 基码模式（默认）：裁剪为只含基准码一套实体，减少绘制遍历、解决手机卡顿
+                            if (!importFull) {
+                                model?.let { full ->
+                                    val trimmed = trimModelToBaseSize(full)
+                                    if (trimmed.entities.size != full.entities.size) {
+                                        model = trimmed
+                                        allInitialEntities = trimmed.entities.associateBy { it.id }
+                                        importedBaseOnly = true
+                                    }
+                                }
+                            } else {
+                                importedBaseOnly = false
+                            }
+                            statusText = "已加载 ${model?.entities?.size ?: unitModel.entities.size} 个图元 (${chosenUnit.label})" +
+                                (if (importedBaseOnly) "（仅基准码 ${model?.detectedBaseSize ?: ""}，手机流畅模式）" else "（全码）")
                         } catch (e: Exception) {
                             statusText = "打开失败: ${e.message ?: "未知错误"}"
                         }
@@ -8652,6 +8824,25 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     }
+                                    Text(
+                                        text = "导入范围（全码在手机上较慢）：",
+                                        fontSize = 13.sp,
+                                        color = Color(0xFF94A3B8)
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        listOf(false to "基码(推荐)", true to "全码").forEach { (value, label) ->
+                                            val selected = pendingImportFull == value
+                                            Button(
+                                                onClick = { pendingImportFull = value },
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = if (selected) Color(0xFF2563EB) else Color(0xFF1F2937),
+                                                    contentColor = if (selected) Color.White else Color(0xFFE5E7EB)
+                                                )
+                                            ) {
+                                                Text(label)
+                                            }
+                                        }
+                                    }
                                 }
                             },
                             confirmButton = {
@@ -8660,10 +8851,11 @@ class MainActivity : ComponentActivity() {
                                         val targetUri = pendingUri
                                         val chosen = pendingOpenUnit
                                         val convert = pendingConvertSeams
+                                        val full = pendingImportFull
                                         showUnitPickerDialog = false
                                         pendingUri = null
                                         if (targetUri != null) {
-                                            openFileWithUnit(targetUri, chosen, convert)
+                                            openFileWithUnit(targetUri, chosen, convert, full)
                                         }
                                     }
                                 ) {
@@ -11037,6 +11229,14 @@ class MainActivity : ComponentActivity() {
                                         }
                                     )
                                 }
+
+                                FloatingToolButton(
+                                    label = "对称补全",
+                                    active = false,
+                                    activeColor = Color(0xFF06B6D4),
+                                    enabled = selectedOuterPieceIds.isNotEmpty(),
+                                    onClick = { mirrorCompleteSelectedPiece() }
+                                )
 
                                 FloatingToolButton(
                                     label = "删裁片",
