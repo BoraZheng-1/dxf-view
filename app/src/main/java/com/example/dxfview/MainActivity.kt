@@ -1607,7 +1607,7 @@ private fun assignPieceOwnershipOnLoad(entities: List<DxfEntity>): List<DxfEntit
                 }
             }
             if (chosenId != null) withOwnerPieceId(ent, chosenId)
-            else if (ent.closed && ent.points.size >= 3 &&
+            else if (ent is DxfEntity.PolylineEntity && ent.closed && ent.points.size >= 3 &&
                 (ent.lineStyle == PolylineLineStyle.DASHED || ent.isInternal || isSeamEntity(ent))
             ) {
                 // 缝份圈兜底归属：毛样虚线圈通常比净样实线大一圈（向外放缝），
@@ -1624,7 +1624,7 @@ private fun assignPieceOwnershipOnLoad(entities: List<DxfEntity>): List<DxfEntit
                         if (area < pArea * 0.30f || area > pArea * 1.80f) continue
                         val c2 = polygonCentroid(cleanClosedPolygonVertices(poly2.points))
                         val d = hypot(center.x - c2.x, center.y - c2.y)
-                        val score = abs(area - pArea) + d * max(polyDiagonal(poly2), 1f) * 0.5f
+                        val score = abs(area - pArea) + d * max(polyDiagonal(poly2.points), 1f) * 0.5f
                         if (score < bestScore) {
                             bestScore = score
                             bestId = poly2.id
