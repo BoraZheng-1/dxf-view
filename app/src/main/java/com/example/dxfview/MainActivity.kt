@@ -8588,10 +8588,13 @@ class MainActivity : ComponentActivity() {
                     ): MirrorAxis {
                         // 先用整组；未果则用同 baseName 全集（含被判 internal 的 M 线）
                         detectMirrorAxisFromGroup(anchor, groupEnts)?.let { return it }
-                        val bn = model?.gradedIdMeta?.get(anchor.id)?.baseName
-                        if (bn != null) {
-                            val pool = model?.entities?.filter { model.gradedIdMeta[it.id]?.baseName == bn }.orEmpty()
-                            detectMirrorAxisFromGroup(anchor, pool)?.let { return it }
+                        val safeModel = model
+                        if (safeModel != null) {
+                            val bn = safeModel.gradedIdMeta[anchor.id]?.baseName
+                            if (bn != null) {
+                                val pool = safeModel.entities.filter { safeModel.gradedIdMeta[it.id]?.baseName == bn }
+                                detectMirrorAxisFromGroup(anchor, pool)?.let { return it }
+                            }
                         }
                         // 兜底：没有几何对称线时，用布纹线/包围盒中心，默认左右镜像
                         val bb = entityBounds(anchor)
@@ -8604,9 +8607,9 @@ class MainActivity : ComponentActivity() {
                         val current = model ?: return
                         // 判定哪些裁片需要对称：以原纸版的对称线(M线)为客观依据。
                         // 手动选中优先；未选中时自动对所有带 M 线的半片（前后片垂直M线、领子水平M线）补全，袖子无M线不补。
-                        var outerIds = selectedOuterPieceIds.filter { oid ->
+                        var outerIds: Set<Int> = selectedOuterPieceIds.filter { oid ->
                             current.entities.any { it.id == oid }
-                        }
+                        }.toSet()
                         var autoDetected = false
                         if (outerIds.isEmpty()) {
                             // 按 baseName 收集同一裁片的所有实体（含被判为 internal 的 M 线），逐个锚点检测对称线
