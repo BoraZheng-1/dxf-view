@@ -1,3 +1,19 @@
+// [FIX ROUND 4] 本轮（单位/原纸版信息/布纹线/对称/跳码）：
+// 1) 单位：DXF 导入一律按 mm 解析（弹窗默认 mm、文件头检测仅提示），打开后界面统一以 cm 显示，
+//    坐标按 chosenUnit.mmFactor/CM.mmFactor 换算，物理尺寸不变；放码档差输入单位跟随 currentUnit。
+// 2) 导入弹窗移除“缝份交换（转换/不转换）”选项，导入时不转换、保留原纸版轮廓/缝份角色。
+// 3) 原纸版信息：解析阶段从块的 Quantity 文字固化“裁片名→数量”，裁片信息默认读取。
+//    布纹线：改用原纸版真正的布纹线——图层 5/7 的固定短垂直线（层5/6/7/8几何已核对：
+//    层1净样轮廓、层14缝份、层5/7布纹线、层6领子水平对称线、层8前后片垂直对称线+标注）。
+//    层5/7不受最小长度限制（领子布纹仅9mm）；识别时排除对称线；水平/垂直/手动模式按质心即时生成，调整即生效。
+// 4) 对称补全：按原纸版“对称线(M线)”客观判定需对称的半片，不再靠名称猜“领”。
+//    - 前后片：层8 贯穿高度的垂直中线 → 绕该线左右镜像；
+//    - 领子：层6 横跨全宽的水平线 → 绕该线上下镜像；
+//    - 袖子：无对称线 → 不补全。
+//    检测纯用几何特征（贯穿高度≥60%且居中 / 横跨宽度≥85%），不依赖图层号，兼容不同款式文件。
+//    未选中裁片时自动对所有带M线的半片补全；手动选中仍优先。原半片保留、镜像片可分别移动。
+// 5) 跳码弹窗：限制最大高度+可滚动；单位跟随 currentUnit；新增“一键等差”按码序填满档差。
+//
 // [FIX ROUND 3]
 // 1) 归位按钮位于右侧裁片工具栏第一位（已完成，本轮保留并支持只归位选中裁片）。
 // 2) 单位切换后自动居中（fitCounter++）。
@@ -52,6 +68,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -345,7 +362,9 @@ data class DxfModel(
     val sizeOrder: List<String> = emptyList(),
     // 基准码：解析阶段从原始块的「SIZE:xx 且最近邻为 Material/Fabric/CATEGORY」识别并固化
     // （必须在元数据文字被过滤前提取，否则文字过滤后基码会退回 M）
-    val detectedBaseSize: String? = null
+    val detectedBaseSize: String? = null,
+    // 裁片名(去尺码) -> 原纸版 Quantity 数量（同样在元数据文字被过滤前从块中提取）
+    val pieceQtyByName: Map<String, Int> = emptyMap()
 )
 
 // 全码放码：实体 -> (裁片名, 尺码)
@@ -372,7 +391,7 @@ data class PieceInfo(
     // 1对X翻转分成左右片：X=对折后的裁片对数（如 1对2 → 左右各1片，共2片）
     val pairFlip: Boolean = false,
     val pairCount: Int = 2,
-    // 布纹线：0=水平 1=垂直 2=手动（角度 grainAngleDeg）
+    // 布纹线：0=原纸版(优先用 DXF 自带布纹线) 1=水平 2=垂直 3=手动（角度 grainAngleDeg）
     val grainMode: Int = 0,
     val grainAngleDeg: Float = 0f
 )
@@ -473,6 +492,27 @@ private fun detectBaseSizeFromBlocks(blocks: Map<String, List<DxfEntity>>): Stri
         }
     }
     return votes.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+}
+
+/**
+ * 从全码 DXF 的原始块提取「裁片名 -> Quantity 数量」。
+ * Quantity 文字会在 stitchFullGradeBlockEntities 里被当作元数据过滤，故必须在过滤前从块中固化。
+ * 块名形如「裁片名_尺码」，同一裁片各尺码的 Quantity 一致，取最后一次出现即可。
+ */
+private fun detectPieceQtyFromBlocks(blocks: Map<String, List<DxfEntity>>): Map<String, Int> {
+    val qtyRe = Regex("Quantity\\s*[:：]\\s*(\\d+)", RegexOption.IGNORE_CASE)
+    val out = linkedMapOf<String, Int>()
+    for ((blockName, ents) in blocks) {
+        val parsed = parseGradedBlockName(blockName) ?: continue
+        val base = parsed.first
+        for (te in ents) {
+            if (te !is DxfEntity.TextEntity) continue
+            val m = qtyRe.find(te.text.trim()) ?: continue
+            val q = m.groupValues[1].toIntOrNull() ?: continue
+            out[base] = q.coerceIn(1, 9999)
+        }
+    }
+    return out
 }
 
 private fun stitchFullGradeBlockEntities(src: List<DxfEntity>): List<DxfEntity> {
@@ -1961,6 +2001,65 @@ private fun flipEntity(
     }
 }
 
+// 对称线(M线)信息：vertical=true 表示垂直对称轴(左右镜像)，false 表示水平对称轴(上下镜像)
+private data class MirrorAxis(val pivot: Pt2D, val vertical: Boolean)
+
+/**
+ * 从裁片实体组里检测原纸版的对称线（M线）。不依赖图层编号，纯用几何特征，兼容不同款式文件：
+ *  - 垂直M线：贯穿裁片高度≥60%、且水平位置落在轮廓正中附近（前后片对折线）→ 左右镜像
+ *  - 水平M线：横跨裁片宽度≥85% 的水平长线（领子对折线）→ 上下镜像
+ * 返回 null 表示该裁片没有对称线（如袖子）。
+ */
+private fun detectMirrorAxisFromGroup(
+    anchor: DxfEntity.PolylineEntity,
+    group: List<DxfEntity>
+): MirrorAxis? {
+    val bb = entityBounds(anchor)
+    val w = bb[2] - bb[0]
+    val h = bb[3] - bb[1]
+    if (w <= 0f || h <= 0f) return null
+    val cx = (bb[0] + bb[2]) * 0.5f
+    val tolX = w * 0.06f
+    var vert: DxfEntity.LineEntity? = null
+    var vertLen = 0f
+    var horiz: DxfEntity.LineEntity? = null
+    var horizLen = 0f
+    for (le in group) {
+        if (le !is DxfEntity.LineEntity) continue
+        val dx = abs(le.end.x - le.start.x)
+        val dy = abs(le.end.y - le.start.y)
+        val len = hypot(dx, dy)
+        // 垂直贯穿中线
+        if (dx <= dy * 0.06f && dy >= h * 0.6f) {
+            val lx = (le.start.x + le.end.x) * 0.5f
+            if (abs(lx - cx) <= tolX && len > vertLen) {
+                vert = le; vertLen = len
+            }
+        }
+        // 水平横跨长线（贯穿宽度）
+        if (dy <= dx * 0.06f && dx >= w * 0.85f && len > horizLen) {
+            horiz = le; horizLen = len
+        }
+    }
+    if (vert != null) return MirrorAxis(Pt2D((vert.start.x + vert.end.x) * 0.5f, 0f), true)
+    if (horiz != null) return MirrorAxis(Pt2D(0f, (horiz.start.y + horiz.end.y) * 0.5f), false)
+    return null
+}
+
+// 判断一条线段是否"像对称线"（用于布纹线识别时排除：避免把对称中线/横跨线误当布纹线）
+private fun isMirrorLikeSegment(
+    seg: Pair<Pt2D, Pt2D>,
+    cx: Float,
+    w: Float,
+    h: Float
+): Boolean {
+    val dx = abs(seg.second.x - seg.first.x)
+    val dy = abs(seg.second.y - seg.first.y)
+    if (dx <= dy * 0.06f && dy >= h * 0.6f && abs((seg.first.x + seg.second.x) * 0.5f - cx) <= w * 0.06f) return true
+    if (dy <= dx * 0.06f && dx >= w * 0.85f) return true
+    return false
+}
+
 private fun resamplePolylineUniformly(
     pts: List<Pt2D>,
     closed: Boolean,
@@ -3447,12 +3546,14 @@ private object DxfParser {
         val (gradedGroups, gradedIdMeta, sizeOrder) = buildGradedGroups(insertedIdsByBlock)
         // 基码必须在 metadata 文字被 stitchFullGradeBlockEntities 过滤前，从原始块提取并固化
         val detectedBase = if (gradedGroups.isNotEmpty()) detectBaseSizeFromBlocks(blocks) else null
+        val pieceQty = if (gradedGroups.isNotEmpty()) detectPieceQtyFromBlocks(blocks) else emptyMap()
         return DxfModel(
             ownedEntities, b[0], b[1], b[2], b[3], isBinaryDxf = false,
             gradedGroups = gradedGroups,
             gradedIdMeta = gradedIdMeta,
             sizeOrder = sizeOrder,
-            detectedBaseSize = detectedBase
+            detectedBaseSize = detectedBase,
+            pieceQtyByName = pieceQty
         ) to nextId
     }
 
@@ -6050,7 +6151,6 @@ class MainActivity : ComponentActivity() {
                     var statusText by remember { mutableStateOf("请选择 DXF 或 Gerber ZIP 文件") }
                     var currentUnit by remember { mutableStateOf(LengthUnit.MM) }
                     var pendingOpenUnit by remember { mutableStateOf(LengthUnit.MM) }
-                    var pendingConvertSeams by remember { mutableStateOf(true) }
                     // 导入范围：false=只导入基准码一套（默认，手机流畅）；true=导入全部码（可用网状图）
                     var pendingImportFull by remember { mutableStateOf(false) }
                     var detectedUnitNote by remember { mutableStateOf("") }
@@ -6179,6 +6279,9 @@ class MainActivity : ComponentActivity() {
                     var showGradePointDialog by remember { mutableStateOf(false) }
                     var showGradeLineDialog by remember { mutableStateOf(false) }
                     var gradeSizeInputs by remember { mutableStateOf<Map<String, Pair<String, String>>>(emptyMap()) }
+                    // 一键等差填充：输入相邻码 X/Y 步长，按尺码序号相对基准码自动填满所有码
+                    var gradeStepXInput by remember { mutableStateOf("0.5") }
+                    var gradeStepYInput by remember { mutableStateOf("0") }
 
                     // ===== 裁片信息（名称/尺码/面料/数量/布纹线）=====
                     var showPieceInfo by remember { mutableStateOf(true) }
@@ -6288,34 +6391,61 @@ class MainActivity : ComponentActivity() {
                         val outers = m.entities.filterIsInstance<DxfEntity.PolylineEntity>()
                             .filter { it.points.size >= 3 && isOuterSolidEntity(it) }
                         if (outers.isEmpty()) return@remember emptyMap()
+                        fun isGrainLayer(layer: String): Boolean {
+                            val up = layer.uppercase(Locale.ROOT)
+                            // 原纸版布纹线：本套纸样在图层 5/7（每片一条固定短垂直线）。
+                            // 注意：图层 8 是对称/标注线（含前后片对称中线），不能再当布纹层，否则会把对称中线误认成布纹。
+                            return up == "5" || up == "7" || up.startsWith("5-") || up.startsWith("7-") ||
+                                up.contains("GRAIN") || layer.contains("布纹") ||
+                                up.contains("WEFT") || up.contains("WARP")
+                        }
                         for (outer in outers) {
                             if (gradedVisibleIds != null && outer.id !in gradedVisibleIds) continue
                             val info = pieceInfoMap[outer.id]
                             val poly = cleanClosedPolygonVertices(outer.points)
                             if (poly.size < 3) continue
-                            if (info != null && info.grainMode == 2) {
-                                // 手动布纹：按设置的角度在裁片中心生成
-                                val bb = entityBounds(outer)
-                                val cx = (bb[0] + bb[2]) * 0.5f
-                                val cy = (bb[1] + bb[3]) * 0.5f
+                            val bb = entityBounds(outer)
+                            val cx = (bb[0] + bb[2]) * 0.5f
+                            val cy = (bb[1] + bb[3]) * 0.5f
+                            val diag = polyDiagonal(poly)
+                            val grainMode = info?.grainMode ?: 0
+
+                            // ---- 手动模式(3)：按设置角度在质心生成 ----
+                            if (grainMode == 3) {
                                 val len = min(bb[2] - bb[0], bb[3] - bb[1]) * 0.3f
-                                val rad = info.grainAngleDeg * (PI / 180.0).toFloat()
+                                val rad = info!!.grainAngleDeg * (PI / 180.0).toFloat()
                                 val dx = cos(rad) * len
                                 val dy = sin(rad) * len
                                 lines[outer.id] = Pt2D(cx - dx, cy - dy) to Pt2D(cx + dx, cy + dy)
                                 continue
                             }
-                            // 自动识别：裁片内部最长的直线段（两端都落在裁片内）。
-                            // 布纹线可能只占裁片一小段（样本约 8.7mm / 对角 31mm），阈值放宽到 0.2。
-                            val diag = polyDiagonal(poly)
-                            val minLen = diag * 0.2f
-                            var best: Pair<Pt2D, Pt2D>? = null
-                            var bestLen = 0f
+                            // ---- 水平(1) / 垂直(2)：按质心生成对应方向，长度用原纸版布纹线(若识别到) ----
+                            if (grainMode == 1 || grainMode == 2) {
+                                val half = min(bb[2] - bb[0], bb[3] - bb[1]) * 0.3f
+                                lines[outer.id] = if (grainMode == 1) {
+                                    Pt2D(cx - half, cy) to Pt2D(cx + half, cy)
+                                } else {
+                                    Pt2D(cx, cy - half) to Pt2D(cx, cy + half)
+                                }
+                                continue
+                            }
+                            // ---- 原纸版模式(0)：优先识别原纸版自带布纹线（层5/7 的固定短垂直线） ----
+                            // 布纹线只占裁片一小段，阈值放宽到 0.15；关键是要排除对称中线（贯穿高度≥60%）与横跨长线。
+                            val minLen = diag * 0.15f
+                            val edgeTol = diag * 0.06f
+                            val inside = { p: Pt2D ->
+                                isPointInsidePolygon(p, poly) || isPointNearPolygonBoundary(p, poly, edgeTol)
+                            }
+                            // Triple = (线段, 长度, 是否原纸版布纹图层)
+                            val candidates = mutableListOf<Triple<Pair<Pt2D, Pt2D>, Float, Boolean>>()
                             for (le in m.entities) {
                                 if (le.id == outer.id) continue
                                 if (le is DxfEntity.TextEntity) continue
-                                // DXF 自带的布纹线在块里通常是「开放且近似直线的多段线」：
-                                // 端点距离≈路径长度（直线度≥0.95），可能含 2~N 个中间点。
+                                val src = when (le) {
+                                    is DxfEntity.LineEntity -> isGrainLayer(le.layer)
+                                    is DxfEntity.PolylineEntity -> isGrainLayer(le.layer)
+                                    else -> false
+                                }
                                 val seg: Pair<Pt2D, Pt2D>? = when (le) {
                                     is DxfEntity.LineEntity -> le.start to le.end
                                     is DxfEntity.PolylineEntity -> {
@@ -6327,29 +6457,26 @@ class MainActivity : ComponentActivity() {
                                                 pathLen += hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
                                             }
                                             val endDist = hypot(pts.last().x - pts.first().x, pts.last().y - pts.first().y)
-                                            if (pathLen > 0f && endDist / pathLen >= 0.95f) {
-                                                pts.first() to pts.last()
-                                            } else null
+                                            if (pathLen > 0f && endDist / pathLen >= 0.95f) pts.first() to pts.last() else null
                                         }
                                     }
                                     else -> null
                                 }
                                 val s = seg ?: continue
                                 val len = hypot(s.first.x - s.second.x, s.first.y - s.second.y)
-                                if (len < minLen || len <= bestLen) continue
-                                val mid = Pt2D(
-                                    (s.first.x + s.second.x) * 0.5f,
-                                    (s.first.y + s.second.y) * 0.5f
-                                )
-                                val edgeTol = diag * 0.06f
-                                val inside = { p: Pt2D ->
-                                    isPointInsidePolygon(p, poly) || isPointNearPolygonBoundary(p, poly, edgeTol)
-                                }
+                                // 原纸版布纹图层(5/7)的线不受 minLen 限制（领子布纹线仅 9mm，远小于通用阈值）；
+                                // 非布纹层的兜底直线才要求足够长，避免噪声线段被误认。
+                                if (!src && len < minLen) continue
+                                val mid = Pt2D((s.first.x + s.second.x) * 0.5f, (s.first.y + s.second.y) * 0.5f)
                                 if (!inside(mid) || !inside(s.first) || !inside(s.second)) continue
-                                bestLen = len
-                                best = s
+                                // 排除对称线（M线）：层8垂直中线 / 层6横跨长线，不能当布纹
+                                if (isMirrorLikeSegment(s, cx, bb[2] - bb[0], bb[3] - bb[1])) continue
+                                candidates.add(Triple(s, len, src))
                             }
-                            if (best != null) lines[outer.id] = best
+                            // 优先原纸版布纹图层(5/7)的线（层5/7为重合副本，取最长即可）；其次取内部最长直线段
+                            val best = candidates.filter { it.third }.maxByOrNull { it.second }
+                                ?: candidates.maxByOrNull { it.second }
+                            if (best != null) lines[outer.id] = best.first
                         }
                         lines
                     }
@@ -7160,7 +7287,7 @@ class MainActivity : ComponentActivity() {
                             }
                             gradeTargetPieceId = pe.id
                             gradeTargetPointIdx = bestIdx
-                            // 预填：各码对应点相对基准点的实际偏移（mm）
+                            // 预填：各码对应点相对基准点的实际偏移（与界面单位 currentUnit 一致）
                             val basePt = pe.points[bestIdx]
                             val inputs = mutableMapOf<String, Pair<String, String>>()
                             for ((size, entId) in pair.second) {
@@ -7168,8 +7295,8 @@ class MainActivity : ComponentActivity() {
                                 if (se != null && bestIdx < se.points.size) {
                                     val sp = se.points[bestIdx]
                                     inputs[size] =
-                                        String.format(Locale.US, "%.2f", (sp.x - basePt.x) * currentUnit.mmFactor) to
-                                        String.format(Locale.US, "%.2f", (sp.y - basePt.y) * currentUnit.mmFactor)
+                                        String.format(Locale.US, "%.2f", (sp.x - basePt.x)) to
+                                        String.format(Locale.US, "%.2f", (sp.y - basePt.y))
                                 } else {
                                     inputs[size] = "0.00" to "0.00"
                                 }
@@ -7219,7 +7346,7 @@ class MainActivity : ComponentActivity() {
                             }
                             gradeTargetPieceId = pe.id
                             gradeTargetSegment = pe.id to bestSeg
-                            // 预填：各码该边中点相对基准边的法向偏移（mm，外正内负）
+                            // 预填：各码该边中点相对基准边的法向偏移（与界面单位 currentUnit 一致，外正内负）
                             val a = pe.points[bestSeg]
                             val bIdx = (bestSeg + 1) % pe.points.size
                             val b = pe.points[bIdx]
@@ -7243,7 +7370,7 @@ class MainActivity : ComponentActivity() {
                                     val sb = se.points[(bestSeg + 1) % sn]
                                     val off = ((sa.x + sb.x) * 0.5f - (a.x + b.x) * 0.5f) * nx +
                                         ((sa.y + sb.y) * 0.5f - (a.y + b.y) * 0.5f) * ny
-                                    inputs[size] = String.format(Locale.US, "%.2f", off * currentUnit.mmFactor) to "0"
+                                    inputs[size] = String.format(Locale.US, "%.2f", off) to "0"
                                 } else {
                                     inputs[size] = "0.00" to "0"
                                 }
@@ -7262,7 +7389,6 @@ class MainActivity : ComponentActivity() {
                         val idx = gradeTargetPointIdx
                         if (idx < 0 || idx >= poly.points.size) return
                         val pair = gradedPairEntities(poly.id) ?: return
-                        val mmF = currentUnit.mmFactor
                         val basePt = poly.points[idx]
                         val updates = mutableListOf<DxfEntity>()
                         for ((size, entId) in pair.second) {
@@ -7270,10 +7396,11 @@ class MainActivity : ComponentActivity() {
                             val se = m.entities.firstOrNull { it.id == entId } as? DxfEntity.PolylineEntity ?: continue
                             if (idx >= se.points.size) continue
                             val inp = gradeSizeInputs[size] ?: continue
+                            // 档差输入框单位已跟随 currentUnit，坐标本身也以 currentUnit 为单位，直接相加
                             val dx = inp.first.trim().toFloatOrNull() ?: 0f
                             val dy = inp.second.trim().toFloatOrNull() ?: 0f
                             val newPts = se.points.toMutableList()
-                            newPts[idx] = Pt2D(basePt.x + dx / mmF, basePt.y + dy / mmF)
+                            newPts[idx] = Pt2D(basePt.x + dx, basePt.y + dy)
                             updates.add(se.copy(points = newPts))
                         }
                         if (updates.isEmpty()) {
@@ -7297,14 +7424,13 @@ class MainActivity : ComponentActivity() {
                         val basePts = poly.points
                         if (basePts.size < 3) return
                         val c = polygonCentroid(cleanClosedPolygonVertices(basePts))
-                        val mmF = currentUnit.mmFactor
                         val updates = mutableListOf<DxfEntity>()
                         for ((size, entId) in gradedPairEntities(poly.id)?.second ?: emptyMap()) {
                             if (entId < 0) continue
                             val se = m.entities.firstOrNull { it.id == entId } as? DxfEntity.PolylineEntity ?: continue
                             if (se.points.size < 3) continue
-                            val inp = gradeSizeInputs[size]?.first?.trim()?.toFloatOrNull() ?: 0f
-                            val delta = inp / mmF
+                            // 档差单位已跟随 currentUnit，与坐标单位一致，直接使用
+                            val delta = gradeSizeInputs[size]?.first?.trim()?.toFloatOrNull() ?: 0f
                             val sp = se.points
                             val sn = sp.size
                             val i0 = seg.second % sn
@@ -7397,7 +7523,9 @@ class MainActivity : ComponentActivity() {
                                     }.filter { it.points.size >= 3 && isOuterSolidEntity(it) }
                                         .maxByOrNull { polygonAreaAbs(it.points) }
                                     if (outer != null) {
-                                        infos[outer.id] = PieceInfo(name = g.baseName, size = size)
+                                        // 数量来自原纸版 Quantity（块名已固化）；默认布纹线模式=原纸版
+                                        val q = m.pieceQtyByName[g.baseName] ?: 1
+                                        infos[outer.id] = PieceInfo(name = g.baseName, size = size, qty = q)
                                     }
                                 }
                             }
@@ -7408,7 +7536,8 @@ class MainActivity : ComponentActivity() {
                             if (ent !is DxfEntity.PolylineEntity || ent.points.size < 3 || !isOuterSolidEntity(ent)) continue
                             if (infos.containsKey(ent.id)) continue
                             val c = polygonCentroid(cleanClosedPolygonVertices(ent.points))
-                            var nm = ""; var sz = ""; var fab = ""
+                            var nm = ""; var sz = ""; var fab = ""; var qty = 1
+                            val qtyRe = Regex("Quantity\\s*[:：]\\s*(\\d+)", RegexOption.IGNORE_CASE)
                             texts.forEach { te ->
                                 val t = te.text.trim()
                                 val d = hypot(te.position.x - c.x, te.position.y - c.y)
@@ -7417,13 +7546,15 @@ class MainActivity : ComponentActivity() {
                                     val nameM = Regex("Piece\\s*Name\\s*[:：]\\s*(.+)", RegexOption.IGNORE_CASE).find(t)
                                     val sizeM = Regex("SIZE\\s*[:：]\\s*(\\S+)", RegexOption.IGNORE_CASE).find(t)
                                     val fabM = Regex("(Fabric|Material)\\s*[:：]\\s*(.+)", RegexOption.IGNORE_CASE).find(t)
+                                    val qtyM = qtyRe.find(t)
                                     if (nameM != null) nm = nameM.groupValues[1].trim()
                                     if (sizeM != null) sz = sizeM.groupValues[1].trim()
                                     if (fabM != null) fab = fabM.groupValues[2].trim()
+                                    if (qtyM != null) qty = qtyM.groupValues[1].toIntOrNull()?.coerceIn(1, 9999) ?: 1
                                 }
                             }
                             if (nm.isNotEmpty() || sz.isNotEmpty() || fab.isNotEmpty()) {
-                                infos[ent.id] = PieceInfo(name = nm, size = sz, fabric = fab)
+                                infos[ent.id] = PieceInfo(name = nm, size = sz, fabric = fab, qty = qty)
                             }
                         }
                         pieceInfoMap = infos
@@ -8450,13 +8581,55 @@ class MainActivity : ComponentActivity() {
                      * 对称轴取该裁片布纹线的 x（若有），否则取外轮廓包围盒右边界。
                      * 镜像复制整组（各尺码），分配新 id 并重建归属，原半片保留。
                      */
+                    // 解析某裁片锚点的对称线(M线)：先用整组实体几何检测，失败再退回原纸版布纹线/边界
+                    fun resolveMirrorAxis(
+                        anchor: DxfEntity.PolylineEntity,
+                        groupEnts: List<DxfEntity>
+                    ): MirrorAxis {
+                        // 先用整组；未果则用同 baseName 全集（含被判 internal 的 M 线）
+                        detectMirrorAxisFromGroup(anchor, groupEnts)?.let { return it }
+                        val bn = model?.gradedIdMeta?.get(anchor.id)?.baseName
+                        if (bn != null) {
+                            val pool = model?.entities?.filter { model.gradedIdMeta[it.id]?.baseName == bn }.orEmpty()
+                            detectMirrorAxisFromGroup(anchor, pool)?.let { return it }
+                        }
+                        // 兜底：没有几何对称线时，用布纹线/包围盒中心，默认左右镜像
+                        val bb = entityBounds(anchor)
+                        var axisX = (bb[0] + bb[2]) * 0.5f
+                        pieceGrainLines[anchor.id]?.let { axisX = (it.first.x + it.second.x) * 0.5f }
+                        return MirrorAxis(Pt2D(axisX, 0f), true)
+                    }
+
                     fun mirrorCompleteSelectedPiece() {
                         val current = model ?: return
-                        val outerIds = selectedOuterPieceIds.filter { oid ->
+                        // 判定哪些裁片需要对称：以原纸版的对称线(M线)为客观依据。
+                        // 手动选中优先；未选中时自动对所有带 M 线的半片（前后片垂直M线、领子水平M线）补全，袖子无M线不补。
+                        var outerIds = selectedOuterPieceIds.filter { oid ->
                             current.entities.any { it.id == oid }
                         }
+                        var autoDetected = false
                         if (outerIds.isEmpty()) {
-                            statusText = "对称补全：请先用「选裁片」点选要补全的半片裁片"
+                            // 按 baseName 收集同一裁片的所有实体（含被判为 internal 的 M 线），逐个锚点检测对称线
+                            val groupByBase = current.entities.groupBy { current.gradedIdMeta[it.id]?.baseName }
+                            val withMirror = current.entities.filterIsInstance<DxfEntity.PolylineEntity>()
+                                .filter { it.points.size >= 3 && isOuterSolidEntity(it) }
+                                .filter { pe -> gradedVisibleIds == null || pe.id in gradedVisibleIds }
+                                .filter { pe ->
+                                    val bn = current.gradedIdMeta[pe.id]?.baseName
+                                    val pool = if (bn != null) (groupByBase[bn].orEmpty()) else {
+                                        val gids = collectPieceGroupIds(current.entities, pe)
+                                        current.entities.filter { it.id in gids }
+                                    }
+                                    detectMirrorAxisFromGroup(pe, pool) != null
+                                }
+                                .map { it.id }
+                            if (withMirror.isNotEmpty()) {
+                                outerIds = withMirror.toSet()
+                                autoDetected = true
+                            }
+                        }
+                        if (outerIds.isEmpty()) {
+                            statusText = "对称补全：未检测到带对称线的半片，请先用「选裁片」点选要补全的裁片"
                             return
                         }
                         val added = mutableListOf<DxfEntity>()
@@ -8477,18 +8650,17 @@ class MainActivity : ComponentActivity() {
                             val groupEnts = current.entities.filter { it.id in groupIds }
                             if (groupEnts.isEmpty()) continue
 
-                            // 对称轴：优先布纹线 x，否则外轮廓包围盒右边界 x
-                            val bb = entityBounds(anchor)
-                            var axisX = bb[2]
-                            pieceGrainLines[oid]?.let { axisX = (it.first.x + it.second.x) * 0.5f }
-                            val mirrorPivot = Pt2D(axisX, 0f)
+                            // 对称线与方向：垂直M线→绕 x 左右镜像；水平M线→绕 y 上下镜像
+                            val axis = resolveMirrorAxis(anchor, groupEnts)
+                            val mirrorPivot = axis.pivot
+                            val flipX = axis.vertical
 
                             // 先为外轮廓分配新 id，作为镜像组的 owner
                             val idRemap = mutableMapOf<Int, Int>()
                             groupEnts.forEach { idRemap[it.id] = nextEntityId++ }
                             val newOuterId = idRemap[oid] ?: continue
                             for (ent in groupEnts) {
-                                val mirrored = flipEntity(ent = ent, pivot = mirrorPivot, flipHorizontalX = true)
+                                val mirrored = flipEntity(ent = ent, pivot = mirrorPivot, flipHorizontalX = flipX)
                                 val newId = idRemap[ent.id]!!
                                 val withNewId = when (mirrored) {
                                     is DxfEntity.LineEntity -> mirrored.copy(id = newId)
@@ -8514,7 +8686,10 @@ class MainActivity : ComponentActivity() {
                         )
                         commitModelChange(nextModel)
                         allInitialEntities = mergedEntities.associateBy { it.id }
-                        statusText = "对称补全完成：已镜像生成 $createdPieces 个对称片（原半片保留，可分别移动）"
+                        statusText = if (autoDetected)
+                            "对称补全完成：按原纸版对称线自动补全 $createdPieces 个半片（前后片左右/领子上下，原片保留）"
+                        else
+                            "对称补全完成：已镜像生成 $createdPieces 个对称片（原半片保留，可分别移动）"
                     }
 
                     fun performUndo() {
@@ -8555,10 +8730,11 @@ class MainActivity : ComponentActivity() {
                                     ByteArrayInputStream(bytes),
                                     startId = 100000
                                 )
-                                val unitRatio = 1f / chosenUnit.mmFactor
+                                // 导入按文件单位解析，打开后统一以 cm 显示（物理尺寸不变）
+                                val unitRatio = chosenUnit.mmFactor / LengthUnit.CM.mmFactor
                                 val unitModel = normalizeImportedTexts(scaleModel(rawModel, unitRatio))
                                 currentBaseFileName = baseName
-                                currentUnit = chosenUnit
+                                currentUnit = LengthUnit.CM
                                 zipSession = session
                                 model = unitModel
                                 allInitialEntities = unitModel.entities.associateBy { it.id }
@@ -8624,10 +8800,12 @@ class MainActivity : ComponentActivity() {
                                 statusText = "暂不支持二进制 DXF，请导出 ASCII DXF"
                                 return
                             }
-                            val unitRatio = 1f / chosenUnit.mmFactor
+                            // 导入按所选文件单位解析，但打开后统一以 cm 显示（物理尺寸不变）：
+                            // 文件数值(chosenUnit) × chosenUnit.mmFactor / 10 = cm 数值
+                            val unitRatio = chosenUnit.mmFactor / LengthUnit.CM.mmFactor
                             val unitModel = normalizeImportedTexts(scaleModel(parsed, unitRatio))
                             currentBaseFileName = baseName
-                            currentUnit = chosenUnit
+                            currentUnit = LengthUnit.CM
                             zipSession = null
                             model = unitModel
                             allInitialEntities = unitModel.entities.associateBy { it.id }
@@ -8687,17 +8865,19 @@ class MainActivity : ComponentActivity() {
                                 statusText = "无法读取文件内容"
                                 return
                             }
+                            // 导入一律默认按 MM 解析纸样文件；检测到的文件头单位仅作提示，不改变默认。
+                            // 打开后界面显示单位由 openFileWithUnit 统一切到 CM。
                             if (isZipBytesOrUri(this@MainActivity, uri, bytes)) {
                                 pendingUri = uri
-                                pendingOpenUnit = currentUnit
-                                detectedUnitNote = "Gerber ZIP 包（默认 ${currentUnit.label}）"
+                                pendingOpenUnit = LengthUnit.MM
+                                detectedUnitNote = "Gerber ZIP 包（导入按 mm，打开后显示 cm）"
                                 showUnitPickerDialog = true
                                 return
                             }
                             val (detected, note) = DxfParser.detectInsUnitsFromBytes(bytes)
                             pendingUri = uri
-                            pendingOpenUnit = detected ?: currentUnit
-                            detectedUnitNote = note
+                            pendingOpenUnit = LengthUnit.MM
+                            detectedUnitNote = if (detected != null) "$note（导入仍默认按 mm）" else note
                             showUnitPickerDialog = true
                         } catch (e: Exception) {
                             statusText = "读取文件头失败: ${e.message ?: "未知错误"}"
@@ -8787,7 +8967,7 @@ class MainActivity : ComponentActivity() {
                                         color = Color(0xFF334155)
                                     )
                                     Text(
-                                        text = "请选择导入时的长度单位（默认已按文件头匹配）：",
+                                        text = "导入单位（默认 mm，打开后界面按 cm 显示）：",
                                         fontSize = 13.sp,
                                         color = Color(0xFF94A3B8)
                                     )
@@ -8802,25 +8982,6 @@ class MainActivity : ComponentActivity() {
                                                 )
                                             ) {
                                                 Text(u.label)
-                                            }
-                                        }
-                                    }
-                                    Text(
-                                        text = "缝份交换（外实线→缝份线，内线→裁片轮廓）：",
-                                        fontSize = 13.sp,
-                                        color = Color(0xFF94A3B8)
-                                    )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        listOf(true to "转换", false to "不转换").forEach { (value, label) ->
-                                            val selected = pendingConvertSeams == value
-                                            Button(
-                                                onClick = { pendingConvertSeams = value },
-                                                colors = ButtonDefaults.buttonColors(
-                                                    containerColor = if (selected) Color(0xFF2563EB) else Color(0xFF1F2937),
-                                                    contentColor = if (selected) Color.White else Color(0xFFE5E7EB)
-                                                )
-                                            ) {
-                                                Text(label)
                                             }
                                         }
                                     }
@@ -8850,13 +9011,14 @@ class MainActivity : ComponentActivity() {
                                     onClick = {
                                         val targetUri = pendingUri
                                         val chosen = pendingOpenUnit
-                                        val convert = pendingConvertSeams
                                         val full = pendingImportFull
                                         showUnitPickerDialog = false
                                         pendingUri = null
                                         if (targetUri != null) {
-                                            openFileWithUnit(targetUri, chosen, convert, full)
+                                            // 导入弹窗已移除“缝份交换”选项：导入时不转换，保留原纸版轮廓/缝份属性
+                                            openFileWithUnit(targetUri, chosen, false, full)
                                         }
+
                                     }
                                 ) {
                                     Text("确定打开")
@@ -9599,47 +9761,87 @@ class MainActivity : ComponentActivity() {
                     // ===== 点放码弹窗：各尺码 X/Y 档差 =====
                     if (showGradePointDialog) {
                         val pieceName = pieceInfoMap[gradeTargetPieceId]?.name ?: "裁片"
+                        val uLabel = currentUnit.label
+                        val allSizes = model?.sizeOrder ?: emptyList()
+                        val baseSize = effectiveBaseSize
+                        val baseIdx = allSizes.indexOf(baseSize)
+                        fun fillGradeByStep() {
+                            val sx = gradeStepXInput.trim().toFloatOrNull() ?: 0f
+                            val sy = gradeStepYInput.trim().toFloatOrNull() ?: 0f
+                            val next = mutableMapOf<String, Pair<String, String>>()
+                            allSizes.filter { it != baseSize }.forEach { size ->
+                                val step = (allSizes.indexOf(size) - baseIdx).toFloat()
+                                next[size] = String.format(Locale.US, "%.2f", sx * step) to
+                                    String.format(Locale.US, "%.2f", sy * step)
+                            }
+                            gradeSizeInputs = next
+                        }
                         AppDialog(
                             onDismissRequest = { showGradePointDialog = false },
                             title = { Text("点放码：$pieceName 第${gradeTargetPointIdx + 1}点") },
                             text = {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(
+                                    modifier = Modifier
+                                        .heightIn(max = 380.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
                                     Text(
-                                        "输入各尺码相对基准码的 X/Y 档差（mm）。已预填当前实际档差：",
-                                        fontSize = 12.sp,
+                                        "各尺码相对基准码($baseSize)的 X/Y 档差（$uLabel）。已按预填：",
+                                        fontSize = 11.sp,
                                         color = Color(0xFF94A3B8)
                                     )
-                                    (model?.sizeOrder ?: emptyList()).filter { it != effectiveBaseSize }
-                                        .forEach { size ->
-                                            val inp = gradeSizeInputs[size] ?: ("0" to "0")
-                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                                Text(size, fontSize = 14.sp, color = Color(0xFFFDE68A), modifier = Modifier.width(48.dp))
-                                                AppNumField(
-                                                    value = inp.first,
-                                                    onValueChange = { v ->
-                                                        gradeSizeInputs = gradeSizeInputs.toMutableMap().apply {
-                                                            put(size, v to (gradeSizeInputs[size]?.second ?: "0"))
-                                                        }
-                                                    },
-                                                    singleLine = true,
-                                                    modifier = Modifier.weight(1f),
-                                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                                    label = { Text("X(mm)") }
-                                                )
-                                                AppNumField(
-                                                    value = inp.second,
-                                                    onValueChange = { v ->
-                                                        gradeSizeInputs = gradeSizeInputs.toMutableMap().apply {
-                                                            put(size, (gradeSizeInputs[size]?.first ?: "0") to v)
-                                                        }
-                                                    },
-                                                    singleLine = true,
-                                                    modifier = Modifier.weight(1f),
-                                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                                    label = { Text("Y(mm)") }
-                                                )
-                                            }
+                                    // 一键等差：输入相邻码步长，按码序自动填满
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Text("步长", fontSize = 11.sp, color = Color(0xFFFDE68A), modifier = Modifier.width(30.dp))
+                                        AppNumField(
+                                            value = gradeStepXInput,
+                                            onValueChange = { gradeStepXInput = it },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f),
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            label = { Text("X/$uLabel") }
+                                        )
+                                        AppNumField(
+                                            value = gradeStepYInput,
+                                            onValueChange = { gradeStepYInput = it },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f),
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            label = { Text("Y/$uLabel") }
+                                        )
+                                        TextButton(onClick = { fillGradeByStep() }) { Text("一键等差") }
+                                    }
+                                    allSizes.filter { it != baseSize }.forEach { size ->
+                                        val inp = gradeSizeInputs[size] ?: ("0" to "0")
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Text(size, fontSize = 13.sp, color = Color(0xFFFDE68A), modifier = Modifier.width(40.dp))
+                                            AppNumField(
+                                                value = inp.first,
+                                                onValueChange = { v ->
+                                                    gradeSizeInputs = gradeSizeInputs.toMutableMap().apply {
+                                                        put(size, v to (gradeSizeInputs[size]?.second ?: "0"))
+                                                    }
+                                                },
+                                                singleLine = true,
+                                                modifier = Modifier.weight(1f),
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                label = { Text("X($uLabel)") }
+                                            )
+                                            AppNumField(
+                                                value = inp.second,
+                                                onValueChange = { v ->
+                                                    gradeSizeInputs = gradeSizeInputs.toMutableMap().apply {
+                                                        put(size, (gradeSizeInputs[size]?.first ?: "0") to v)
+                                                    }
+                                                },
+                                                singleLine = true,
+                                                modifier = Modifier.weight(1f),
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                label = { Text("Y($uLabel)") }
+                                            )
                                         }
+                                    }
                                 }
                             },
                             confirmButton = {
@@ -9661,35 +9863,64 @@ class MainActivity : ComponentActivity() {
                     // ===== 线放码弹窗：各尺码垂直放码量 =====
                     if (showGradeLineDialog) {
                         val pieceName = pieceInfoMap[gradeTargetPieceId]?.name ?: "裁片"
+                        val uLabel = currentUnit.label
+                        val allSizes = model?.sizeOrder ?: emptyList()
+                        val baseSize = effectiveBaseSize
+                        val baseIdx = allSizes.indexOf(baseSize)
+                        fun fillLineGradeByStep() {
+                            val step = gradeStepXInput.trim().toFloatOrNull() ?: 0f
+                            val next = mutableMapOf<String, Pair<String, String>>()
+                            allSizes.filter { it != baseSize }.forEach { size ->
+                                val n = (allSizes.indexOf(size) - baseIdx).toFloat()
+                                next[size] = String.format(Locale.US, "%.2f", step * n) to "0"
+                            }
+                            gradeSizeInputs = next
+                        }
                         AppDialog(
                             onDismissRequest = { showGradeLineDialog = false },
                             title = { Text("线放码：$pieceName 第${(gradeTargetSegment?.second ?: -1) + 1}边") },
                             text = {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(
+                                    modifier = Modifier
+                                        .heightIn(max = 380.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
                                     Text(
-                                        "输入各尺码该边的垂直放码量（mm，向外为正、向内为负）：",
-                                        fontSize = 12.sp,
+                                        "各尺码相对基准码($baseSize)的垂直放码量（$uLabel，外正内负）：",
+                                        fontSize = 11.sp,
                                         color = Color(0xFF94A3B8)
                                     )
-                                    (model?.sizeOrder ?: emptyList()).filter { it != effectiveBaseSize }
-                                        .forEach { size ->
-                                            val inp = gradeSizeInputs[size] ?: ("0" to "0")
-                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                                Text(size, fontSize = 14.sp, color = Color(0xFFFDE68A), modifier = Modifier.width(48.dp))
-                                                AppNumField(
-                                                    value = inp.first,
-                                                    onValueChange = { v ->
-                                                        gradeSizeInputs = gradeSizeInputs.toMutableMap().apply {
-                                                            put(size, v to (gradeSizeInputs[size]?.second ?: "0"))
-                                                        }
-                                                    },
-                                                    singleLine = true,
-                                                    modifier = Modifier.weight(1f),
-                                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                                    label = { Text("放码量(mm)") }
-                                                )
-                                            }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Text("步长", fontSize = 11.sp, color = Color(0xFFFDE68A), modifier = Modifier.width(30.dp))
+                                        AppNumField(
+                                            value = gradeStepXInput,
+                                            onValueChange = { gradeStepXInput = it },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f),
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            label = { Text("放码量/$uLabel") }
+                                        )
+                                        TextButton(onClick = { fillLineGradeByStep() }) { Text("一键等差") }
+                                    }
+                                    allSizes.filter { it != baseSize }.forEach { size ->
+                                        val inp = gradeSizeInputs[size] ?: ("0" to "0")
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Text(size, fontSize = 13.sp, color = Color(0xFFFDE68A), modifier = Modifier.width(40.dp))
+                                            AppNumField(
+                                                value = inp.first,
+                                                onValueChange = { v ->
+                                                    gradeSizeInputs = gradeSizeInputs.toMutableMap().apply {
+                                                        put(size, v to (gradeSizeInputs[size]?.second ?: "0"))
+                                                    }
+                                                },
+                                                singleLine = true,
+                                                modifier = Modifier.weight(1f),
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                label = { Text("放码量($uLabel)") }
+                                            )
                                         }
+                                    }
                                 }
                             },
                             confirmButton = {
