@@ -4331,6 +4331,8 @@ fun CadCanvasView(
     pieceInfoLabels: Map<Int, List<String>> = emptyMap(),
     // 布纹线：裁片外轮廓id -> (起点, 终点) 世界坐标
     pieceGrainLines: Map<Int, Pair<Pt2D, Pt2D>> = emptyMap(),
+    // 尺码分色显示（网状图开启时每个尺码一种颜色）
+    gradeColoringEnabled: Boolean = false,
     // 放码模式激活（点放码/线放码）：onTap 拦截交给 onGradeTap
     gradeModeActive: Boolean = false,
     onGradeTap: (Pt2D) -> Unit = {},
@@ -5042,6 +5044,18 @@ fun CadCanvasView(
             }
             // 网状图过滤：全码文件下只绘制可见集合内的实体（基准码或筛选尺码）
             fun entVisible(e: DxfEntity): Boolean = gradedVisibleIds?.contains(e.id) ?: true
+
+            // 尺码分色：网状图开启时，每个尺码一种颜色，叠加显示时能区分各码裁片
+            val gradeSizeColors: Map<String, Color> = if (gradeColoringEnabled && currentModel.sizeOrder.isNotEmpty()) {
+                val pal = listOf(
+                    Color(0xFF38BDF8), Color(0xFFF97316), Color(0xFF22C55E), Color(0xFFE879F9),
+                    Color(0xFFFACC15), Color(0xFFEF4444), Color(0xFF818CF8), Color(0xFF2DD4BF),
+                    Color(0xFFFB7185), Color(0xFFA3E635), Color(0xFFC084FC), Color(0xFF60A5FA)
+                )
+                currentModel.sizeOrder.mapIndexed { i, s -> s to pal[i % pal.size] }.toMap()
+            } else {
+                emptyMap()
+            }
             if (showPieceColorFill) {
                 var pieceColorIndex = 0
                 for (ent in currentModel.entities) {
@@ -5095,9 +5109,12 @@ fun CadCanvasView(
                 val customColor = ent.colorArgb?.let { Color(it) }
                 val isHoleLine = isInnerHoleLine(ent, currentModel.entities)
 
+                // 尺码分色：实体属于放码组时按所属尺码着色（优先级低于选中/镂空线）
+                val sizeColorOf = currentModel.gradedIdMeta[ent.id]?.let { gradeSizeColors[it.size] }
                 val strokeColor = when {
                     isHoleLine -> Color(0xFFEF4444) // 镂空线固定红色，不可改色
                     isSelected -> Color(0xFFFACC15)
+                    sizeColorOf != null -> sizeColorOf
                     customColor != null -> customColor
                     else -> Color(0xFF38BDF8)
                 }
@@ -5352,7 +5369,16 @@ fun CadCanvasView(
                     if (lines3.isEmpty()) continue
                     val cleanPts = cleanClosedPolygonVertices(ent.points)
                     if (cleanPts.size < 3) continue
-                    val c = polygonCentroid(cleanPts)
+                    // 文字跟随布纹线：有识别/手动布纹线时锚定在布纹线中点，否则用裁片质心
+                    val grainInfo = pieceGrainLines[ent.id]
+                    val c = if (grainInfo != null) {
+                        Pt2D(
+                            (grainInfo.first.x + grainInfo.second.x) * 0.5f,
+                            (grainInfo.first.y + grainInfo.second.y) * 0.5f
+                        )
+                    } else {
+                        polygonCentroid(cleanPts)
+                    }
                     val sp = worldToScreen(c)
                     pieceInfoPaint.textSize = (26f / scale).coerceIn(14f, 34f)
                     val lineGap = pieceInfoPaint.textSize * 1.3f
@@ -5958,9 +5984,8 @@ class MainActivity : ComponentActivity() {
                         val minS = sizes.first()
                         val maxS = sizes.last()
                         val wanted: (String) -> Boolean = when (meshSizeMode) {
-                            1 -> { s -> s == minS }
-                            2 -> { s -> s == base }
-                            3 -> { s -> s == maxS }
+                            // 1 = 最小码/基准码/最大码 三个码同屏显示
+                            1 -> { s -> s == minS || s == base || s == maxS }
                             else -> { _ -> true }
                         }
                         val selectedBases = if (meshScopeSelectedOnly && selectedOuterPieceIds.isNotEmpty()) {
@@ -6017,42 +6042,62 @@ class MainActivity : ComponentActivity() {
                         labels
                     }
 
-                    // 布纹线两端点（世界坐标）：水平/垂直/手动角度，长度取裁片包围盒短边的 60%
+                    // 布纹线：优先识别 DXF 自带的布纹线（裁片内部最长的直线段，两端落在裁片内、
+                    // 长度≥裁片对角线40%）。识别不到时不再自动生成（裁片中间的虚线本身就是布纹线）。
+                    // 双击裁片设置“手动角度”布纹的，仍按设置在裁片中心生成。
                     val pieceGrainLines: Map<Int, Pair<Pt2D, Pt2D>> = remember(
                         model, pieceInfoMap, gradedVisibleIds
                     ) {
                         val m = model ?: return@remember emptyMap()
-                        if (pieceInfoMap.isEmpty()) return@remember emptyMap()
                         val lines = mutableMapOf<Int, Pair<Pt2D, Pt2D>>()
-                        for (ent in m.entities) {
-                            if (ent !is DxfEntity.PolylineEntity || ent.points.size < 3) continue
-                            if (gradedVisibleIds != null && ent.id !in gradedVisibleIds) continue
-                            if (!isOuterSolidEntity(ent)) continue
-                            val info = pieceInfoMap[ent.id] ?: continue
-                            val pts = cleanClosedPolygonVertices(ent.points)
-                            if (pts.size < 3) continue
-                            var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE
-                            var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
-                            pts.forEach { p ->
-                                if (p.x < minX) minX = p.x
-                                if (p.x > maxX) maxX = p.x
-                                if (p.y < minY) minY = p.y
-                                if (p.y > maxY) maxY = p.y
+                        val outers = m.entities.filterIsInstance<DxfEntity.PolylineEntity>()
+                            .filter { it.points.size >= 3 && isOuterSolidEntity(it) }
+                        if (outers.isEmpty()) return@remember emptyMap()
+                        for (outer in outers) {
+                            if (gradedVisibleIds != null && outer.id !in gradedVisibleIds) continue
+                            val info = pieceInfoMap[outer.id]
+                            val poly = cleanClosedPolygonVertices(outer.points)
+                            if (poly.size < 3) continue
+                            if (info != null && info.grainMode == 2) {
+                                // 手动布纹：按设置的角度在裁片中心生成
+                                val bb = entityBounds(outer)
+                                val cx = (bb[0] + bb[2]) * 0.5f
+                                val cy = (bb[1] + bb[3]) * 0.5f
+                                val len = min(bb[2] - bb[0], bb[3] - bb[1]) * 0.3f
+                                val rad = info.grainAngleDeg * (PI / 180.0).toFloat()
+                                val dx = cos(rad) * len
+                                val dy = sin(rad) * len
+                                lines[outer.id] = Pt2D(cx - dx, cy - dy) to Pt2D(cx + dx, cy + dy)
+                                continue
                             }
-                            val cx = (minX + maxX) * 0.5f
-                            val cy = (minY + maxY) * 0.5f
-                            val halfW = (maxX - minX) * 0.3f
-                            val halfH = (maxY - minY) * 0.3f
-                            val len = min(halfW, halfH)
-                            val angle = when (info.grainMode) {
-                                0 -> 0f                    // 水平
-                                1 -> 90f                   // 垂直
-                                else -> info.grainAngleDeg // 手动角度
+                            // 自动识别：裁片内部最长的直线段（两端都落在裁片内）
+                            val diag = polyDiagonal(poly)
+                            val minLen = diag * 0.4f
+                            var best: Pair<Pt2D, Pt2D>? = null
+                            var bestLen = 0f
+                            for (le in m.entities) {
+                                if (le.id == outer.id) continue
+                                if (le is DxfEntity.TextEntity) continue
+                                val seg: Pair<Pt2D, Pt2D>? = when (le) {
+                                    is DxfEntity.LineEntity -> le.start to le.end
+                                    is DxfEntity.PolylineEntity ->
+                                        if (!le.closed && le.points.size == 2) le.points[0] to le.points[1] else null
+                                    else -> null
+                                }
+                                val s = seg ?: continue
+                                val len = hypot(s.first.x - s.second.x, s.first.y - s.second.y)
+                                if (len < minLen || len <= bestLen) continue
+                                val mid = Pt2D(
+                                    (s.first.x + s.second.x) * 0.5f,
+                                    (s.first.y + s.second.y) * 0.5f
+                                )
+                                if (!isPointInsidePolygon(mid, poly)) continue
+                                if (!isPointInsidePolygon(s.first, poly)) continue
+                                if (!isPointInsidePolygon(s.second, poly)) continue
+                                bestLen = len
+                                best = s
                             }
-                            val rad = angle * (PI / 180.0).toFloat()
-                            val dx = cos(rad) * len
-                            val dy = sin(rad) * len
-                            lines[ent.id] = Pt2D(cx - dx, cy - dy) to Pt2D(cx + dx, cy + dy)
+                            if (best != null) lines[outer.id] = best
                         }
                         lines
                     }
@@ -7079,7 +7124,33 @@ class MainActivity : ComponentActivity() {
                      */
                     fun initGradedAndPieceInfo(m: DxfModel) {
                         // --- 全码：基准码 + 裁片信息 ---
-                        gradedBaseSize = if (m.sizeOrder.isNotEmpty()) {
+                        // 基码识别：优先取「最近邻文字是 Material/Fabric/CATEGORY」的 SIZE 行
+                        // （裁片自带属性块，如 SIZE: L / Material: A / CATEGORY: 2）。
+                        // ANNOTATION 尺码列表里的 SIZE 行最近邻是其他 SIZE/ANNOTATION 行，不会被误判。
+                        // 找不到时退回：有 M 用 M，否则取尺码序列中间码。
+                        val texts0 = m.entities.filterIsInstance<DxfEntity.TextEntity>()
+                        val sizeRe0 = Regex("SIZE\\s*[:：]\\s*(\\S+)", RegexOption.IGNORE_CASE)
+                        val attrRe0 = Regex("(Material|Fabric|CATEGORY)", RegexOption.IGNORE_CASE)
+                        val sizeTexts0 = texts0.filter { sizeRe0.containsMatchIn(it.text) }
+                        var textBaseSize: String? = null
+                        run {
+                            val cand = mutableListOf<String>()
+                            for (te in sizeTexts0) {
+                                var nearest: DxfEntity.TextEntity? = null
+                                var nd = Float.POSITIVE_INFINITY
+                                for (o in texts0) {
+                                    if (o.id == te.id) continue
+                                    val d = hypot(o.position.x - te.position.x, o.position.y - te.position.y)
+                                    if (d < nd) { nd = d; nearest = o }
+                                }
+                                val nb = nearest ?: continue
+                                if (attrRe0.containsMatchIn(nb.text)) {
+                                    sizeRe0.find(te.text)?.groupValues?.get(1)?.uppercase()?.trim()?.let { cand.add(it) }
+                                }
+                            }
+                            textBaseSize = cand.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+                        }
+                        gradedBaseSize = textBaseSize ?: if (m.sizeOrder.isNotEmpty()) {
                             if ("M" in m.sizeOrder) "M" else m.sizeOrder[m.sizeOrder.size / 2]
                         } else null
                         val infos = mutableMapOf<Int, PieceInfo>()
@@ -7202,6 +7273,45 @@ class MainActivity : ComponentActivity() {
                         seamPickPieceId = -1
                         seamPickEdgeIdx = -1
                         statusText = "导入转换完成：已将 $swapped 个裁片的外实线设为缝份、内线设为轮廓（形状不变）"
+                    }
+
+                    /**
+                     * 全码文件的裁片轮廓升级：
+                     * 有些全码 DXF 每个码的轮廓线全部是虚线（毛样画法），isOuterSolidEntity 判不出裁片，
+                     * 导致"没有实线认为不是裁片"。这里对每个放码组（同名裁片）的每个尺码：
+                     * 若该码内没有任何实线外轮廓，就把该码最大的闭合多段线升级为实线外轮廓（形状不变）。
+                     * 在 initGradedAndPieceInfo 之前调用，保证全码也能识别出裁片并挂上信息。
+                     */
+                    fun promoteGradedPieceOutlines() {
+                        val current0 = model ?: return
+                        if (current0.gradedGroups.isEmpty()) return
+                        val replace = mutableMapOf<Int, DxfEntity.PolylineEntity>()
+                        for (g in current0.gradedGroups) {
+                            for ((size, ids) in g.sizeEntityIds) {
+                                val ents = ids.mapNotNull { id -> current0.entities.firstOrNull { it.id == id } }
+                                val hasSolidOuter = ents.any { e ->
+                                    e is DxfEntity.PolylineEntity && e.points.size >= 3 && isOuterSolidEntity(e)
+                                }
+                                if (hasSolidOuter) continue
+                                val best = ents.filterIsInstance<DxfEntity.PolylineEntity>()
+                                    .filter { it.points.size >= 3 && it.closed }
+                                    .maxByOrNull { polygonAreaAbs(it.points) } ?: continue
+                                replace[best.id] = best.copy(
+                                    lineStyle = PolylineLineStyle.SOLID,
+                                    isInternal = false,
+                                    ownerPieceId = best.id
+                                )
+                            }
+                        }
+                        if (replace.isEmpty()) return
+                        val nextEntities = current0.entities.map { replace[it.id] ?: it }
+                        val b = computeBounds(nextEntities)
+                        val nextModel = current0.copy(
+                            entities = nextEntities,
+                            minX = b[0], minY = b[1], maxX = b[2], maxY = b[3]
+                        )
+                        commitModelChange(nextModel)
+                        statusText = "全码识别：已把 ${replace.size} 个虚线轮廓升级为裁片实线"
                     }
 
                     // 缝份跟随实线：实线轮廓被拖动/加减点后，自动按当前轮廓重算缝份，
@@ -8172,7 +8282,9 @@ class MainActivity : ComponentActivity() {
                                 // 先清空历史转换记录，避免旧裁片 id 撞上导致"点了转换没反应"。
                                 seamSwapUndo.clear()
                                 seamSwapEdgeUndo.clear()
-                                initGradedAndPieceInfo(unitModel)
+                                // 全码文件：先把虚线轮廓升级为实线裁片，再初始化裁片信息/基码
+                                promoteGradedPieceOutlines()
+                                initGradedAndPieceInfo(model ?: unitModel)
                                 if (convertSeams) convertImportedSeamsRoles()
 
                                 statusText = if (unitModel.entities.isEmpty()) {
@@ -8225,7 +8337,9 @@ class MainActivity : ComponentActivity() {
                             // 缝份转换改在导入窗口内选择：导入即按选择执行，不再单独弹窗。
                             seamSwapUndo.clear()
                             seamSwapEdgeUndo.clear()
-                            initGradedAndPieceInfo(unitModel)
+                            // 全码文件：先把虚线轮廓升级为实线裁片，再初始化裁片信息/基码
+                            promoteGradedPieceOutlines()
+                            initGradedAndPieceInfo(model ?: unitModel)
                             if (convertSeams) convertImportedSeamsRoles()
                             statusText = "已加载 ${unitModel.entities.size} 个图元 (${chosenUnit.label})"
                         } catch (e: Exception) {
@@ -10273,6 +10387,7 @@ class MainActivity : ComponentActivity() {
                             gradedVisibleIds = gradedVisibleIds,
                             pieceInfoLabels = pieceInfoLabels,
                             pieceGrainLines = pieceGrainLines,
+                            gradeColoringEnabled = showGradedMesh,
                             gradeModeActive = gradePointMode || gradeLineMode,
                             onGradeTap = { pt -> handleGradeTap(pt) }
                         )
@@ -10570,9 +10685,7 @@ class MainActivity : ComponentActivity() {
                             // 网状图开关：全码文件下，字隐下面显示（关闭=只显示基准码，打开=按筛选叠加多码）
                             if (model != null && (model?.gradedGroups?.isNotEmpty() == true)) {
                                 val meshFilterLabel = when (meshSizeMode) {
-                                    1 -> "最小码"
-                                    2 -> "基准码"
-                                    3 -> "最大码"
+                                    1 -> "最小/基准/最大"
                                     else -> "全部码"
                                 }
                                 FloatingToolButton(
@@ -10583,21 +10696,15 @@ class MainActivity : ComponentActivity() {
                                         if (!showGradedMesh) {
                                             showGradedMesh = true
                                             meshSizeMode = 0
-                                            statusText = "网状图已开：显示全部尺码；再点循环切换 最小码/基准码/最大码"
+                                            statusText = "网状图已开：显示全部尺码；再点切换 最小/基准/最大码 同屏"
+                                        } else if (meshSizeMode == 0) {
+                                            meshSizeMode = 1
+                                            statusText = "网状图：最小码、基准码、最大码 同屏显示" +
+                                                if (meshScopeSelectedOnly) "（仅选中裁片）" else "（全部裁片）"
                                         } else {
-                                            meshSizeMode = (meshSizeMode + 1) % 4
-                                            if (meshSizeMode == 0) {
-                                                showGradedMesh = false
-                                                statusText = "网状图已关：只显示基准码裁片"
-                                            } else {
-                                                val lbl = when (meshSizeMode) {
-                                                    1 -> "最小码"
-                                                    2 -> "基准码"
-                                                    else -> "最大码"
-                                                }
-                                                statusText = "网状图筛选：$lbl" +
-                                                    if (meshScopeSelectedOnly) "（仅选中裁片）" else "（全部裁片）"
-                                            }
+                                            showGradedMesh = false
+                                            meshSizeMode = 0
+                                            statusText = "网状图已关：只显示基准码裁片"
                                         }
                                     }
                                 )
@@ -10948,11 +11055,12 @@ class MainActivity : ComponentActivity() {
                         // 文字显示开关"字显"已移到左侧工具栏"缝份显"下面。
 
                         // 右侧放码面板：点放码 / 线放码
+                        // 面板放在主工具栏左侧（主按钮宽 58dp + 边距 8dp + 间隔 8dp = 74dp），避免两列重叠
                         if (showGradePanel && (model?.gradedGroups?.isNotEmpty() == true)) {
                             Column(
                                 modifier = Modifier
                                     .align(Alignment.CenterEnd)
-                                    .padding(end = 8.dp)
+                                    .padding(end = 74.dp)
                                     .verticalScroll(rememberScrollState()),
                                 verticalArrangement = Arrangement.spacedBy(5.dp),
                                 horizontalAlignment = Alignment.End
