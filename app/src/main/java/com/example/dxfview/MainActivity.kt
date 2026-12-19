@@ -1257,12 +1257,30 @@ private fun cleanPolygonPoints(pts: List<Pt2D>): List<Pt2D> {
 private fun splitPolygonByPolyline(poly: List<Pt2D>, cut: List<Pt2D>): PolygonSplitResult? {
     if (poly.size < 3 || cut.size < 2) return null
     val m = poly.size
-    val cum = FloatArray(cut.size)
-    for (i in 1 until cut.size) cum[i] = cum[i - 1] + hypot(cut[i].x - cut[i - 1].x, cut[i].y - cut[i - 1].y)
+    val bb = computeBounds(listOf(DxfEntity.PolylineEntity(id = 0, layer = "", points = poly, closed = true)))
+    val diag = hypot(bb[2] - bb[0], bb[3] - bb[1])
+
+    // [线分割] 把切割线沿首尾方向各延长一段（对角线×3），这样即使画在裁片内部、
+    // 没延伸到周边，也能与裁片两侧边界相交、切成两块。折线中间形状保持不变。
+    var workCut = cut
+    val first = cut.first(); val second = cut[1]
+    val last = cut.last(); val prev = cut[cut.size - 2]
+    val ext = max(diag * 3f, 1f)
+    fun extendFrom(p: Pt2D, toward: Pt2D): Pt2D {
+        val dx = p.x - toward.x; val dy = p.y - toward.y
+        val len = hypot(dx, dy)
+        return if (len < 1e-6f) p else Pt2D(p.x + dx / len * ext, p.y + dy / len * ext)
+    }
+    val extendedHead = extendFrom(first, second)
+    val extendedTail = extendFrom(last, prev)
+    workCut = listOf(extendedHead) + cut + listOf(extendedTail)
+
+    val cum = FloatArray(workCut.size)
+    for (i in 1 until workCut.size) cum[i] = cum[i - 1] + hypot(workCut[i].x - workCut[i - 1].x, workCut[i].y - workCut[i - 1].y)
 
     val raw = mutableListOf<SplitCutHit>()
-    for (ci in 0 until cut.size - 1) {
-        val a = cut[ci]; val b = cut[ci + 1]
+    for (ci in 0 until workCut.size - 1) {
+        val a = workCut[ci]; val b = workCut[ci + 1]
         val segLen = cum[ci + 1] - cum[ci]
         for (pi in 0 until m) {
             val c = poly[pi]; val d = poly[(pi + 1) % m]
@@ -1277,8 +1295,6 @@ private fun splitPolygonByPolyline(poly: List<Pt2D>, cut: List<Pt2D>): PolygonSp
     }
     if (raw.size < 2) return null
 
-    val bb = computeBounds(listOf(DxfEntity.PolylineEntity(id = 0, layer = "", points = poly, closed = true)))
-    val diag = hypot(bb[2] - bb[0], bb[3] - bb[1])
     val eps = max(1e-4f, diag * 1e-5f)
 
     // 按沿折线弧长排序并去重（折线端点落在多边形顶点时会与两条边各产生一个交点）
@@ -1295,7 +1311,7 @@ private fun splitPolygonByPolyline(poly: List<Pt2D>, cut: List<Pt2D>): PolygonSp
     // 切割边：折线上 ha → hb 的部分（保留中间折线顶点）
     val cutEdge = mutableListOf<Pt2D>()
     cutEdge += ha.point
-    for (k in (ha.cutSeg + 1)..hb.cutSeg) if (k < cut.size) cutEdge += cut[k]
+    for (k in (ha.cutSeg + 1)..hb.cutSeg) if (k < workCut.size) cutEdge += workCut[k]
     cutEdge += hb.point
 
     val arcAB = boundaryArcBetween(poly, ha, hb)
@@ -1439,6 +1455,9 @@ private fun isInnerHoleLine(ent: DxfEntity, entities: List<DxfEntity>): Boolean 
     // 上下叠放时不再互相判为洞（否则周边轮廓会变红并丢失裁片信息）。
     return entities.any { outer ->
         if (outer.id == ent.id) return@any false
+        // [红线修复] 同一图层的闭合线互不算洞：DXF 净样层(层1)的每个闭合线都是同级独立裁片，
+        // 大裁片包住小裁片（如口袋布、贴边放在主片内）时不应把小片判成红色镂空洞。
+        if (outer.layer == ent.layer) return@any false
         if (outer !is DxfEntity.PolylineEntity || outer.points.size < 3 || !isOuterSolidEntity(outer)) return@any false
         val ob = computeBounds(listOf(outer))
         // 外轮廓包围盒必须能把被判定实体的包围盒整个装下，才可能是“洞”
@@ -1446,8 +1465,8 @@ private fun isInnerHoleLine(ent: DxfEntity, entities: List<DxfEntity>): Boolean 
             return@any false
         }
         val outerArea = polygonAreaAbs(cleanClosedPolygonVertices(outer.points))
-        // 真正镂空应显著小于外轮廓；面积接近（>55%）说明是另一片同级裁片，不是洞。
-        if (outerArea > 1e-3f && entArea > outerArea * 0.55f) return@any false
+        // 真正镂空须显著小于外轮廓；阈值收紧到 30%，避免面积接近的同级裁片互判为洞。
+        if (outerArea > 1e-3f && entArea > outerArea * 0.30f) return@any false
         samples.count { p -> isPointInsidePolygon(p, outer.points) } * 2 >= samples.size
     }
 }
@@ -1470,6 +1489,7 @@ private fun computeHoleLineIds(entities: List<DxfEntity>): Set<Int> {
     // 候选外轮廓：必须是实线、非缝份、非内部标记、闭合且点数>=3（与 isInnerHoleLine 内外层判定一致）
     data class Outer(
         val id: Int,
+        val layer: String,
         val pts: List<Pt2D>,
         val b: FloatArray,
         val area: Float
@@ -1492,7 +1512,7 @@ private fun computeHoleLineIds(entities: List<DxfEntity>): Set<Int> {
         for (p in e.controlPoints) inc(p)
         e.centerPoint?.let(::inc)
         if (!minX.isFinite()) continue
-        outers.add(Outer(e.id, e.points, floatArrayOf(minX, minY, maxX, maxY), polygonAreaAbs(clean)))
+        outers.add(Outer(e.id, e.layer, e.points, floatArrayOf(minX, minY, maxX, maxY), polygonAreaAbs(clean)))
     }
     if (outers.isEmpty()) return emptySet()
 
@@ -1561,11 +1581,13 @@ private fun computeHoleLineIds(entities: List<DxfEntity>): Set<Int> {
             val bucket = grid[keyOf(gx, gy)]
             for (o in bucket) {
                 if (o.id == ent.id) continue
+                // [红线修复] 与 isInnerHoleLine 一致：同图层闭合线互不算洞；洞须显著小于外轮廓。
+                if (o.layer == ent.layer) continue
                 val b = o.b
                 if (sbMinX < b[0] - 1e-3f || sbMinY < b[1] - 1e-3f ||
                     sbMaxX > b[2] + 1e-3f || sbMaxY > b[3] + 1e-3f
                 ) continue
-                if (o.area > 1e-3f && entArea > o.area * 0.55f) continue
+                if (o.area > 1e-3f && entArea > o.area * 0.30f) continue
                 if (samples.count { p -> isPointInsidePolygon(p, o.pts) } * 2 >= samples.size) {
                     isHole = true
                     break@outerLoop
@@ -1615,10 +1637,69 @@ private object PdfVectorParser {
         bytes[0] == 0x25.toByte() && bytes[1] == 0x50.toByte() &&
         bytes[2] == 0x44.toByte() && bytes[3] == 0x46.toByte() && bytes[4] == 0x2D.toByte()
 
+    // PDF 字体 ToUnicode CMap：把字符码映射为 Unicode。Type3/CID 字体都靠它还原文字。
+    private fun hexToUnicode(hex: String): String {
+        val clean = hex.trim().trim('<', '>')
+        if (clean.isEmpty() || clean.length % 2 != 0) return ""
+        return try {
+            String(clean.chunked(2).map { it.toInt(16).toByte() }.toByteArray(), Charsets.UTF_16BE)
+        } catch (e: Exception) { "" }
+    }
+
+    // 扫描所有 /ToUnicode 引用对象，解析 bfchar/bfrange，合并为 code -> 字符串。
+    private fun parseUnicodeMaps(latin: String, bytes: ByteArray): Map<Int, String> {
+        val result = mutableMapOf<Int, String>()
+        val refRe = Regex("/ToUnicode\\s+(\\d+)\\s+0\\s+R")
+        for (m in refRe.findAll(latin)) {
+            val objNum = m.groupValues[1].toInt()
+            val objRe = Regex("(?:^|[^\\d])$objNum\\s+0\\s+obj\\b")
+            val om = objRe.find(latin) ?: continue
+            val stIdx = latin.indexOf("stream", om.range.last + 1)
+            if (stIdx < 0) continue
+            var dataStart = stIdx + 6
+            if (dataStart < latin.length && latin[dataStart] == '\r') dataStart++
+            if (dataStart < latin.length && latin[dataStart] == '\n') dataStart++
+            val dictOpen = latin.lastIndexOf("<<", stIdx)
+            val dict = if (dictOpen >= 0 && stIdx - dictOpen < 512) latin.substring(dictOpen, stIdx) else ""
+            var dataEnd = latin.indexOf("endstream", dataStart)
+            if (dataEnd < 0) break
+            val lm = Regex("/Length\\s+(\\d+)(?!\\s+\\d+\\s+R)").find(dict)
+            if (lm != null) {
+                val n = lm.groupValues[1].toIntOrNull()
+                if (n != null && n > 0 && dataStart + n <= bytes.size) dataEnd = dataStart + n
+            }
+            val cmapText = try {
+                val raw = bytes.copyOfRange(dataStart, dataEnd)
+                if (dict.contains("FlateDecode", ignoreCase = true))
+                    String(java.util.zip.InflaterInputStream(java.io.ByteArrayInputStream(raw)).use { it.readBytes() }, Charsets.ISO_8859_1)
+                else String(raw, Charsets.ISO_8859_1)
+            } catch (e: Exception) { continue }
+            for (blk in Regex("beginbfchar([\\s\\S]*?)endbfchar").findAll(cmapText)) {
+                for (p in Regex("<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>").findAll(blk.groupValues[1])) {
+                    val code = p.groupValues[1].toInt(16)
+                    val uni = hexToUnicode(p.groupValues[2])
+                    if (uni.isNotEmpty()) result[code] = uni
+                }
+            }
+            for (blk in Regex("beginbfrange([\\s\\S]*?)endbfrange").findAll(cmapText)) {
+                for (p in Regex("<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>").findAll(blk.groupValues[1])) {
+                    val lo = p.groupValues[1].toInt(16); val hi = p.groupValues[2].toInt(16)
+                    val base = p.groupValues[3].toInt(16)
+                    if (hi - lo > 256) continue
+                    for (c in lo..hi) {
+                        try { result[c] = String(Character.toChars(base + (c - lo))) } catch (e: Exception) {}
+                    }
+                }
+            }
+        }
+        return result
+    }
+
     fun parse(bytes: ByteArray, startId: Int = 100000): DxfModel {
         val out = mutableListOf<DxfEntity>()
         var nextId = startId
         val latin = String(bytes, Charsets.ISO_8859_1)
+        val cmap = parseUnicodeMaps(latin, bytes)
         // 字节级定位 stream 数据：优先用字典里的 /Length N 精确截取（Skia/PdfDocument 均为内联数字），
         // 这样即使压缩二进制里偶然出现 "endstream" 字样也不会被提前截断（这是旧实现提取为空的根因之一）。
         // /Length 缺失或为间接引用时，退回搜索 endstream。
@@ -1675,7 +1756,7 @@ private object PdfVectorParser {
                 } else {
                     content = latin.substring(dataStart, dataEnd)
                 }
-                parseContent(content, out) { nid -> nextId = maxOf(nextId, nid) }
+                parseContent(content, out, cmap) { nid -> nextId = maxOf(nextId, nid) }
             } catch (e: Exception) {
                 // 单个流解析失败不影响其它流
                 continue
@@ -1685,7 +1766,7 @@ private object PdfVectorParser {
         return DxfModel(out, b[0], b[1], b[2], b[3])
     }
 
-    private fun parseContent(content: String, out: MutableList<DxfEntity>, noteId: (Int) -> Unit) {
+    private fun parseContent(content: String, out: MutableList<DxfEntity>, cmap: Map<Int, String>, noteId: (Int) -> Unit) {
         val toks = content.replace('\r', ' ').replace('\n', ' ')
             .split(Regex("\\s+")).filter { it.isNotEmpty() }
         val operands = java.util.ArrayDeque<Float>()
@@ -1693,6 +1774,74 @@ private object PdfVectorParser {
         var ctm = Mat()
         val path = mutableListOf<List<Pt2D>>()
         var cur = mutableListOf<Pt2D>()
+
+        // ---- PDF 文本状态 ----
+        var textMat = Mat()          // 当前文本矩阵
+        var lineMat = Mat()          // 文本行矩阵
+        var fontSize = 9f
+        var leading = 0f
+        var inText = false
+        val textBuf = StringBuilder()
+        var textStartPt: Pt2D? = null
+        var textHeight = 9f
+        var textRotDeg = 0f
+        var pendingStr: String? = null
+        val twoByteCmap = cmap.keys.any { it > 0xFF }
+
+        fun decodeStr(raw: String): String {
+            val s = raw.trim()
+            if (s.startsWith("<") && s.endsWith(">") && s.length >= 2) {
+                val hex = s.substring(1, s.length - 1).filter {
+                    it.isDigit() || it in 'a'..'f' || it in 'A'..'F'
+                }
+                val sb = StringBuilder()
+                val step = if (twoByteCmap) 4 else 2
+                var i = 0
+                while (i + step <= hex.length) {
+                    val code = hex.substring(i, i + step).toInt(16)
+                    cmap[code]?.let { sb.append(it) }
+                    i += step
+                }
+                return sb.toString()
+            }
+            if (s.startsWith("(") && s.endsWith(")")) {
+                return s.substring(1, s.length - 1)
+                    .replace("\\(", "(").replace("\\)", ")").replace("\\\\", "\\")
+            }
+            return ""
+        }
+
+        fun flushText() {
+            inText = false
+            val txt = textBuf.toString().trim()
+            val p = textStartPt
+            if (txt.isNotEmpty() && p != null) {
+                val eid = 100000 + out.size
+                out.add(
+                    DxfEntity.TextEntity(
+                        id = eid, layer = "PDF_IMPORT", position = p,
+                        text = txt, height = textHeight, rotationDeg = textRotDeg,
+                        isInternal = false, userText = true
+                    )
+                )
+                noteId(eid + 1)
+            }
+            textBuf.setLength(0)
+            textStartPt = null
+        }
+
+        fun addTextChar(raw: String?) {
+            if (raw == null || !inText) return
+            val decoded = decodeStr(raw)
+            if (decoded.isEmpty()) return
+            if (textStartPt == null) {
+                val local = textMat.apply(0f, 0f)
+                textStartPt = ctm.apply(local.x, local.y)
+                textHeight = fontSize
+                textRotDeg = (kotlin.math.atan2(textMat.b.toDouble(), textMat.a.toDouble()) * 180.0 / PI).toFloat()
+            }
+            textBuf.append(decoded)
+        }
 
         fun submit(sub: List<Pt2D>, close: Boolean) {
             val pts = if (close && sub.size >= 2 &&
@@ -1714,9 +1863,50 @@ private object PdfVectorParser {
             sub.size > 2 && sub.first().x == sub.last().x && sub.first().y == sub.last().y
 
         for (t in toks) {
+            // PDF 文本字符串操作数：<hex> 或 (literal)；字典 <<...>> 不当字符串。
+            if ((t.startsWith("<") && !t.startsWith("<<") && t.endsWith(">") && t.length >= 2) ||
+                (t.startsWith("(") && t.endsWith(")"))
+            ) {
+                pendingStr = t
+                continue
+            }
             val n = t.toFloatOrNull()
             if (n != null) { operands.addLast(n); continue }
             when (t) {
+                // ---- 文本对象命令 ----
+                "BT" -> {
+                    flushText()
+                    inText = true; textMat = Mat(); lineMat = Mat()
+                    leading = 0f; fontSize = 9f; pendingStr = null
+                }
+                "ET" -> { flushText(); pendingStr = null }
+                "Tf" -> {
+                    if (operands.isNotEmpty()) fontSize = operands.removeLast()
+                }
+                "Tm" -> {
+                    if (operands.size >= 6) {
+                        val f = operands.removeLast(); val e = operands.removeLast()
+                        val d = operands.removeLast(); val c = operands.removeLast()
+                        val b = operands.removeLast(); val a = operands.removeLast()
+                        textMat = Mat(a, b, c, d, e, f); lineMat = textMat
+                    }
+                }
+                "Td", "TD" -> {
+                    if (operands.size >= 2) {
+                        val ty = operands.removeLast(); val tx = operands.removeLast()
+                        if (t == "TD") leading = -ty
+                        lineMat = Mat(1f, 0f, 0f, 1f, tx, ty).concat(lineMat)
+                        textMat = lineMat
+                    }
+                }
+                "T*" -> {
+                    lineMat = Mat(1f, 0f, 0f, 1f, 0f, -leading).concat(lineMat)
+                    textMat = lineMat
+                }
+                "Tj", "TJ", "'", "\"" -> {
+                    addTextChar(pendingStr)
+                    pendingStr = null
+                }
                 "m" -> {
                     if (operands.size >= 2) {
                         val y = operands.removeLast(); val x = operands.removeLast()
@@ -4594,6 +4784,7 @@ private object DxfParser {
             if (info.size.isNotBlank()) metaText("SIZE: ${info.size}", textH * 2.0f)
             if (info.fabric.isNotBlank()) metaText("Material: ${info.fabric}", textH * 0.4f)
             metaText("Quantity: ${info.qty}", -textH * 1.2f)
+            if (info.pairFlip) metaText("PairFlip: ${info.pairCount}", -textH * 2.4f)
         }
 
         pair(0, "ENDSEC")
@@ -6986,6 +7177,8 @@ class MainActivity : ComponentActivity() {
                     var symAxisEnd by remember { mutableStateOf<Pt2D?>(null) }
                     // 对称轴实体 id：完成后把这条线改成虚线（对称轴线约定为虚线）
                     var symAxisEntId by remember { mutableStateOf<Int?>(null) }
+                    // 对称镜像出的外轮廓 id：这些片不重复画布纹线（一个对称裁片只保留一条布纹线）
+                    var symMirrorOuterIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
 
                     // 创样片子菜单（把矩形/圆/多边形收纳进来）
                     var showCreatePieceMenu by remember { mutableStateOf(false) }
@@ -7169,7 +7362,8 @@ class MainActivity : ComponentActivity() {
                     }
 
                     // 裁片片数统计：全部按「实片数」口径。
-                    //  - 总数 = 当前可见裁片的 Quantity 之和（左右片各算 1 片，不合并成“对/款”）；
+                    //  - 每片实片数 = Quantity × (勾选"1对X翻转" ? pairCount : 1)；左右片各算 1 片。
+                    //  - 例：数量1 + 1对X翻转(X=2) → 2片。
                     //  - 分面料 = 按原纸版 Material 分组，各自累加实片数（如 A料19 B料2 C料10 J料9）。
                     //  - 放码多码同屏时同一 baseName 只统计一次，避免网状图把不同尺码重复计片。
                     val pieceCountSummary: String = remember(
@@ -7189,7 +7383,10 @@ class MainActivity : ComponentActivity() {
                                     // 放码片：同一 baseName 只统计一次（网状图多码同屏不重复计）
                                     if (!countedBases.add(ref.baseName)) continue
                                 }
-                                val q = info.qty.coerceAtLeast(1)
+                                // 实片数口径：数量 × (1对X翻转则为 pairCount，否则 1)。
+                                // 例：数量1 + 勾选"1对X翻转" + X=2 → 1×2 = 2片（左右各1片），不是1片也不是3片。
+                                val perPiece = if (info.pairFlip) info.pairCount.coerceAtLeast(1) else 1
+                                val q = info.qty.coerceAtLeast(1) * perPiece
                                 totalPieces += q
                                 val fab = info.fabric.trim().ifEmpty { "未标" }
                                 byFabric[fab] = (byFabric[fab] ?: 0) + q
@@ -7214,7 +7411,7 @@ class MainActivity : ComponentActivity() {
                         for (ent in m.entities) {
                             if (ent !is DxfEntity.PolylineEntity || ent.points.size < 3) continue
                             if (gradedVisibleIds != null && ent.id !in gradedVisibleIds) continue
-                            if (!isPieceOuter(ent, m.entities)) continue
+                            if (ent.id !in pieceOuterIds) continue
                             val info = pieceInfoMap[ent.id] ?: continue
                             // 需求3：裁片面积不再常驻显示，只有点「面积」测量工具时才标注（见 measuredAreas）。
                             // 这里只保留 名称 / 面料 / 缝份 三行信息。
@@ -7237,12 +7434,15 @@ class MainActivity : ComponentActivity() {
                     // 长度≥裁片对角线40%）。识别不到时不再自动生成（裁片中间的虚线本身就是布纹线）。
                     // 双击裁片设置“手动角度”布纹的，仍按设置在裁片中心生成。
                     val pieceGrainLines: Map<Int, Pair<Pt2D, Pt2D>> = remember(
-                        model, pieceInfoMap, gradedVisibleIds
+                        model, pieceInfoMap, gradedVisibleIds, symMirrorOuterIds
                     ) {
                         val m = model ?: return@remember emptyMap()
+                        // PDF 矢量导入无裁片/布纹语义：直接跳过，避免数千条线逐 outer 全表扫描的 O(n²) 卡死主线程。
+                        if (m.entities.firstOrNull()?.layer == "PDF_IMPORT") return@remember emptyMap()
                         val lines = mutableMapOf<Int, Pair<Pt2D, Pt2D>>()
+                        // 复用预计算的 pieceOuterIds，避免 PDF 数千条线逐条 isPieceOuter 的 O(n²) 卡顿。
                         val outers = m.entities.filterIsInstance<DxfEntity.PolylineEntity>()
-                            .filter { it.points.size >= 3 && isPieceOuter(it, m.entities) }
+                            .filter { it.points.size >= 3 && it.id in pieceOuterIds }
                         if (outers.isEmpty()) return@remember emptyMap()
                         fun isGrainLayer(layer: String): Boolean {
                             val up = layer.uppercase(Locale.ROOT)
@@ -7254,6 +7454,8 @@ class MainActivity : ComponentActivity() {
                         }
                         for (outer in outers) {
                             if (gradedVisibleIds != null && outer.id !in gradedVisibleIds) continue
+                            // 对称镜像出的外轮廓不重复画布纹线：一个对称裁片只保留原片的一条布纹线。
+                            if (outer.id in symMirrorOuterIds) continue
                             val info = pieceInfoMap[outer.id]
                             val poly = cleanClosedPolygonVertices(outer.points)
                             if (poly.size < 3) continue
@@ -7355,8 +7557,12 @@ class MainActivity : ComponentActivity() {
                         model, pieceInfoMap, gradedVisibleIds, pieceFillMode, pieceInfoLabels
                     ) {
                         val m = model ?: return@remember emptyMap()
+                        // PDF 矢量导入无裁片填色语义：直接跳过，避免数千条线的无谓计算。
+                        if (m.entities.firstOrNull()?.layer == "PDF_IMPORT") return@remember emptyMap()
+                        // 复用预计算的 pieceOuterIds（O(1) 查表），避免对 PDF 数千条线逐条
+                        // 调 isPieceOuter 造成 O(n²) 卡死主线程（PDF 打不开的根因之一）。
                         val outers = m.entities.filterIsInstance<DxfEntity.PolylineEntity>()
-                            .filter { it.points.size >= 3 && isPieceOuter(it, m.entities) }
+                            .filter { it.points.size >= 3 && it.id in pieceOuterIds }
                             .filter { gradedVisibleIds == null || it.id in gradedVisibleIds }
                             .sortedBy { it.id }
                         val result = mutableMapOf<Int, Color>()
@@ -8452,6 +8658,7 @@ class MainActivity : ComponentActivity() {
                             if (infos.containsKey(ent.id)) continue
                             val c = polygonCentroid(cleanClosedPolygonVertices(ent.points))
                             var nm = ""; var sz = ""; var fab = ""; var qty = 1
+                            var pairFlip = false; var pairCount = 2
                             val qtyRe = Regex("Quantity\\s*[:：]\\s*(\\d+)", RegexOption.IGNORE_CASE)
                             texts.forEach { te ->
                                 val t = te.text.trim()
@@ -8462,14 +8669,17 @@ class MainActivity : ComponentActivity() {
                                     val sizeM = Regex("SIZE\\s*[:：]\\s*(\\S+)", RegexOption.IGNORE_CASE).find(t)
                                     val fabM = Regex("(Fabric|Material)\\s*[:：]\\s*(.+)", RegexOption.IGNORE_CASE).find(t)
                                     val qtyM = qtyRe.find(t)
+                                    val pairM = Regex("PairFlip\\s*[:：]\\s*(\\d+)", RegexOption.IGNORE_CASE).find(t)
                                     if (nameM != null) nm = nameM.groupValues[1].trim()
                                     if (sizeM != null) sz = sizeM.groupValues[1].trim()
                                     if (fabM != null) fab = fabM.groupValues[2].trim()
                                     if (qtyM != null) qty = qtyM.groupValues[1].toIntOrNull()?.coerceIn(1, 9999) ?: 1
+                                    if (pairM != null) { pairFlip = true; pairCount = pairM.groupValues[1].toIntOrNull()?.coerceIn(1, 99) ?: 2 }
                                 }
                             }
-                            if (nm.isNotEmpty() || sz.isNotEmpty() || fab.isNotEmpty()) {
-                                infos[ent.id] = PieceInfo(name = nm, size = sz, fabric = fab, qty = qty)
+                            if (nm.isNotEmpty() || sz.isNotEmpty() || fab.isNotEmpty() || pairFlip) {
+                                infos[ent.id] = PieceInfo(name = nm, size = sz, fabric = fab, qty = qty,
+                                    pairFlip = pairFlip, pairCount = pairCount)
                             }
                         }
                         pieceInfoMap = infos
@@ -9662,6 +9872,7 @@ class MainActivity : ComponentActivity() {
                             .maxByOrNull { polygonAreaAbs(it.points) }
                         val ownerId = outer?.id ?: srcEnts.first().id
                         val mirroredIds = mutableSetOf<Int>()
+                        val mirrorOuterIds = mutableSetOf<Int>()
                         // 布纹线不参与镜像：对称后仍是一个裁片，只需一条布纹线，
                         // 镜像出第二条会造成同一裁片两条布纹线（截图问题2）。
                         val added = buildList {
@@ -9677,11 +9888,28 @@ class MainActivity : ComponentActivity() {
                                     is DxfEntity.ArcEntity -> refl.copy(id = nid)
                                     is DxfEntity.TextEntity -> refl.copy(id = nid)
                                 }
+                                // 记录镜像外轮廓：这些片不重复画布纹线
+                                if (withNewId is DxfEntity.PolylineEntity && withNewId.points.size >= 3 && withNewId.closed) {
+                                    mirrorOuterIds.add(nid)
+                                }
                                 // 与原片共用 ownerPieceId → 逻辑上是同一个对称裁片
                                 add(withOwnerPieceId(withNewId, ownerId))
                             }
                         }
-                        // 对称轴线改为虚线：把用户点选作轴的那条实体统一设为虚线（截图问题2）。
+                        // [对称轴线虚线] 显式沿对称轴生成一条虚线实体，确保一定可见为虚线；
+                        // 不再依赖改现有轴实体（可能被 pieceOuter/isHoleLine 逻辑覆盖回实线）。
+                        val axisLine = DxfEntity.LineEntity(
+                            id = nextEntityId++,
+                            layer = "SYM_AXIS_DASH",
+                            start = a,
+                            end = b,
+                            isInternal = true,
+                            lineStyle = PolylineLineStyle.DASHED,
+                            strokeWidthPx = activeLineThickness.pxWidth,
+                            ownerPieceId = ownerId
+                        )
+                        added.add(axisLine)
+                        // 若用户点选的轴是已存在实体，也把它改为虚线（双保险）。
                         val axisId = symAxisEntId
                         val merged = (current.entities + added).map { e ->
                             if (axisId != null && e.id == axisId) entityWithDashedLine(e) else e
@@ -9689,6 +9917,8 @@ class MainActivity : ComponentActivity() {
                         val bb = computeBounds(merged)
                         commitModelChange(current.copy(entities = merged, minX = bb[0], minY = bb[1], maxX = bb[2], maxY = bb[3]))
                         allInitialEntities = merged.associateBy { it.id }
+                        // 镜像外轮廓不重复画布纹线
+                        symMirrorOuterIds = symMirrorOuterIds + mirrorOuterIds
                         // 选中整个对称片：原片实体 + 镜像实体作为一个整体联动
                         val wholeGroup = symPieceIds + mirroredIds
                         lockedPieceGroupIds = wholeGroup
@@ -9838,7 +10068,6 @@ class MainActivity : ComponentActivity() {
                         val demoted = mutableMapOf<Int, DxfEntity>() // 保留原片时需要降级的原片实体
                         val newOuterIds = mutableSetOf<Int>()
                         val newInfos = mutableMapOf<Int, PieceInfo>()
-                        val seamOffsetUnit = seamAllowanceMm / currentUnit.mmFactor
                         val defaultZipEntry = zipSession?.entries?.firstOrNull { it.parsedAsText }?.name
                         val strokeW = activeLineThickness.pxWidth
                         var splitCount = 0
@@ -9872,29 +10101,8 @@ class MainActivity : ComponentActivity() {
                                         ownerPieceId = pid
                                     )
                                 )
-                                // [缝份只加在分割线上] 沿切割边向外偏移生成一条开放缝份线，
-                                // 不再对新片四周整体外扩（四周缝份沿用原片已有的，避免重复套一圈）。
-                                val pieceCentroid = polygonCentroid(cleanClosedPolygonVertices(pts))
-                                val seamPts = offsetCutEdgeSeamLine(result.cutEdge, pieceCentroid, seamOffsetUnit)
-                                if (seamPts.size >= 2) {
-                                    added.add(
-                                        DxfEntity.PolylineEntity(
-                                            id = nextEntityId++,
-                                            layer = "NEW_PIECE_SEAM_DASH",
-                                            points = seamPts,
-                                            closed = false,
-                                            isInternal = true,
-                                            colorArgb = color,
-                                            dxfColorIndex = dxfIdx,
-                                            controlPoints = seamPts,
-                                            arcControlFlags = List(seamPts.size) { false },
-                                            sourceZipEntry = defaultZipEntry,
-                                            lineStyle = PolylineLineStyle.DASHED,
-                                            strokeWidthPx = strokeW,
-                                            ownerPieceId = pid
-                                        )
-                                    )
-                                }
+                                // [不再生成多余缝份] 分割只生成两个新裁片的实线外轮廓，
+                                // 缝份由用户后续按需添加，避免每次分割都多出一圈缝份虚线。
                                 // 配套水平布纹线
                                 val bb = computeBounds(
                                     listOf(DxfEntity.PolylineEntity(id = 0, layer = "", points = pts, closed = true))
@@ -10319,7 +10527,8 @@ class MainActivity : ComponentActivity() {
                                         pendingUri = null
                                         if (targetUri != null) {
                                             // 导入弹窗已移除“缝份交换”选项：导入时不转换，保留原纸版轮廓/缝份属性
-                                            openFileWithUnit(targetUri, chosen, false, full)
+                                            // 传 forcePdf：确保按 prepareOpenUri 的检测结果走 PDF 分支，不因二次字节检测偏差误入 DXF。
+                                            openFileWithUnit(targetUri, chosen, false, full, forcePdf = pendingIsPdf)
                                         }
 
                                     }
