@@ -7320,6 +7320,20 @@ class MainActivity : ComponentActivity() {
                             }
                     }
 
+                    // 裁片外轮廓集合（onCreate 作用域）：供下方 pieceInfoLabels/pieceGrainLines/
+                    // pieceFillColorMap 三处 O(1) 查表，避免对 PDF 数千条线逐条 isPieceOuter 的 O(n²) 卡顿。
+                    // 注意：PatternCanvas 内另有一份同名局部值，两者作用域独立，互不影响。
+                    val holeLineIds: Set<Int> = remember(model) {
+                        val m = model ?: return@remember emptySet()
+                        computeHoleLineIds(m.entities)
+                    }
+                    val pieceOuterIds: Set<Int> = remember(model, holeLineIds) {
+                        val m = model ?: return@remember emptySet()
+                        m.entities.filterIsInstance<DxfEntity.PolylineEntity>()
+                            .filter { it.points.size >= 3 && isOuterSolidEntity(it) && it.id !in holeLineIds }
+                            .map { it.id }.toSet()
+                    }
+
                     // 网状图可见实体集合：
                     //  - 无放码结构 → null（全部显示，行为与旧版一致）
                     //  - 网状图关 → 只显示基准码那套实体（图2干净裁片效果）
@@ -9875,7 +9889,7 @@ class MainActivity : ComponentActivity() {
                         val mirrorOuterIds = mutableSetOf<Int>()
                         // 布纹线不参与镜像：对称后仍是一个裁片，只需一条布纹线，
                         // 镜像出第二条会造成同一裁片两条布纹线（截图问题2）。
-                        val added = buildList {
+                        val added = mutableListOf<DxfEntity>().apply {
                             for (ent in srcEnts) {
                                 if (isGrainEntity(ent)) continue
                                 val refl = reflectEntityAboutLine(ent, a, b)
