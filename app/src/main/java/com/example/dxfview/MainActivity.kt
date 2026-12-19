@@ -628,7 +628,9 @@ private fun stitchFullGradeBlockEntities(src: List<DxfEntity>): List<DxfEntity> 
 
     if (stitchedByLayer.isEmpty()) return src
 
-    // 找出面积最大的闭合图层 = 净样外轮廓；其余闭合图层（近似大小）判为缝份虚线
+    // 面积最大的闭合圈 = 缝份毛样(外框)，其余较小的闭合圈 = 净样裁片线(内框)。
+    // 需求：内框(净样)→实线，外框(缝份毛样)→虚线，形状(顶点坐标)完全不变。
+    // 注意：服装纸样里缝份圈比净样圈大，因此"面积最大"对应外框缝份，不能当净样。
     val outerLayer = stitchedByLayer.maxByOrNull { polygonAreaAbs(it.value.points) }?.key
     val result = mutableListOf<DxfEntity>()
     for (e in src) {
@@ -645,10 +647,11 @@ private fun stitchFullGradeBlockEntities(src: List<DxfEntity>): List<DxfEntity> 
         val isOuter = layer == outerLayer
         result.add(
             poly.copy(
-                layer = if (isOuter) updateLayerWithStyle(layer, PolylineLineStyle.SOLID)
-                        else updateLayerWithStyle(layer, PolylineLineStyle.DASHED),
-                isInternal = !isOuter,
-                lineStyle = if (isOuter) PolylineLineStyle.SOLID else PolylineLineStyle.DASHED
+                // 外框(缝份)虚线、内框(净样)实线；只改线型与图层后缀，坐标不变。
+                layer = if (isOuter) updateLayerWithStyle(layer, PolylineLineStyle.DASHED)
+                        else updateLayerWithStyle(layer, PolylineLineStyle.SOLID),
+                isInternal = isOuter,
+                lineStyle = if (isOuter) PolylineLineStyle.DASHED else PolylineLineStyle.SOLID
             )
         )
     }
@@ -1101,6 +1104,36 @@ private fun scaleModel(model: DxfModel, ratio: Float): DxfModel {
         maxX = b[2],
         maxY = b[3]
     )
+}
+
+/**
+ * 插入文件：把 incoming 实体重新编号（从 nextId 起，避免与当前文件 id 冲突），
+ * 并重映射 ownerPieceId / 引用，然后追加到当前 model。返回新 model 与下一个可用 id。
+ */
+private fun reIdAndAppend(
+    cur: DxfModel,
+    incoming: List<DxfEntity>,
+    nextId: Int
+): Pair<DxfModel, Int> {
+    val idMap = HashMap<Int, Int>()
+    var nid = nextId
+    for (e in incoming) idMap[e.id] = nid++
+    val remapped = incoming.map { e ->
+        val newOwner = e.ownerPieceId?.let { idMap[it] ?: it }
+        when (e) {
+            is DxfEntity.LineEntity -> e.copy(id = idMap[e.id]!!, ownerPieceId = newOwner)
+            is DxfEntity.PolylineEntity -> e.copy(id = idMap[e.id]!!, ownerPieceId = newOwner)
+            is DxfEntity.CircleEntity -> e.copy(id = idMap[e.id]!!, ownerPieceId = newOwner)
+            is DxfEntity.ArcEntity -> e.copy(id = idMap[e.id]!!, ownerPieceId = newOwner)
+            is DxfEntity.TextEntity -> e.copy(id = idMap[e.id]!!, ownerPieceId = newOwner)
+        }
+    }
+    val all = cur.entities + remapped
+    val b = computeBounds(all)
+    return cur.copy(
+        entities = all,
+        minX = b[0], minY = b[1], maxX = b[2], maxY = b[3]
+    ) to nid
 }
 
 /**
@@ -1756,14 +1789,44 @@ private object PdfVectorParser {
                 } else {
                     content = latin.substring(dataStart, dataEnd)
                 }
+                // Type3 字形 CharProc 流含 d0/d1 度量命令且无正文 BT：其轮廓已由文字对象表达，
+                // 跳过可避免把每个字的笔画再导成碎线（多余且拖慢绘制）。
+                val isGlyphProc = content.length < 20000 && !content.contains("BT") &&
+                    Regex("\\bd[01]\\b").containsMatchIn(content)
+                if (isGlyphProc) continue
                 parseContent(content, out, cmap) { nid -> nextId = maxOf(nextId, nid) }
             } catch (e: Exception) {
                 // 单个流解析失败不影响其它流
                 continue
             }
         }
-        val b = if (out.isEmpty()) floatArrayOf(0f, 0f, 100f, 100f) else computeBounds(out)
-        return DxfModel(out, b[0], b[1], b[2], b[3])
+        return buildPdfModel(out, startId)
+    }
+
+    /**
+     * PDF 折线清理：只做"完全相同折线去重"，绝不改变任何保留线段的几何形状。
+     * Type3 字形轮廓流已在 parse() 中按内容特征跳过；这里再对页面流里被重复描边的
+     * 相同路径去重，减少实体数、加快绘制，且不移动/拼接任何点。
+     */
+    private fun buildPdfModel(raw: List<DxfEntity>, startId: Int): DxfModel {
+        if (raw.isEmpty()) return DxfModel(emptyList(), 0f, 0f, 100f, 100f)
+        val tol = 0.6f // pt，仅用于去重的坐标量化
+        fun k(p: Pt2D) = "${Math.round(p.x / tol)},${Math.round(p.y / tol)}"
+        val seen = HashSet<String>()
+        val unique = mutableListOf<DxfEntity>()
+        for (ent in raw) {
+            val sig = when (ent) {
+                is DxfEntity.PolylineEntity -> buildString {
+                    append('P').append(if (ent.closed) 1 else 0)
+                    for (pt in ent.points) append(k(pt)).append(';')
+                }
+                is DxfEntity.LineEntity -> "L${k(ent.start)}>${k(ent.end)}"
+                else -> null // 文字等不去重
+            }
+            if (sig == null || seen.add(sig)) unique.add(ent)
+        }
+        val b = computeBounds(unique)
+        return DxfModel(unique, b[0], b[1], b[2], b[3])
     }
 
     private fun parseContent(content: String, out: MutableList<DxfEntity>, cmap: Map<Int, String>, noteId: (Int) -> Unit) {
@@ -7152,6 +7215,9 @@ class MainActivity : ComponentActivity() {
                     // 避免同一文件被 readAllBytes 读两次（大 DXF 上这是实打实的耗时）。
                     var pendingBytes by remember { mutableStateOf<ByteArray?>(null) }
                     var saveAsMenuExpanded by remember { mutableStateOf(false) }
+                    var openMenuExpanded by remember { mutableStateOf(false) }
+                    // 打开下拉：false=打开(替换当前文件)，true=插入(把新文件实体追加到当前文件)
+                    var pendingIsInsert by remember { mutableStateOf(false) }
 
                     var showControlCountDialog by remember { mutableStateOf(false) }
                     var controlCountInput by remember { mutableStateOf("") }
@@ -10242,8 +10308,11 @@ class MainActivity : ComponentActivity() {
                                     // 界面就永远停在“正在解析 PDF，请稍候…”（截图现象）。
                                     val parsedModel: DxfModel? = try {
                                         val pdfModel = PdfVectorParser.parse(bytes, startId = 100000)
-                                        val unitRatio = chosenUnit.mmFactor / LengthUnit.CM.mmFactor
-                                        normalizeImportedTexts(scaleModel(pdfModel, unitRatio))
+                                        // PDF 内容流坐标单位固定为 pt（1/72 英寸），与单位对话框选择无关。
+                                        // 旧版把 pt 当 chosenUnit(mm) 处理，导致尺寸放大 1/0.3528≈2.83 倍
+                                        // （实测同一裁片 43.47cm 应为 15.34cm）。这里固定 pt→cm：25.4/72/10。
+                                        val ptToCm = 25.4f / 72f / 10f
+                                        normalizeImportedTexts(scaleModel(pdfModel, ptToCm))
                                     } catch (t: Throwable) {
                                         null
                                     }
@@ -10254,6 +10323,23 @@ class MainActivity : ComponentActivity() {
                                             return@post
                                         }
                                         val unitModel = parsedModel
+                                        if (pendingIsInsert) {
+                                            val cur = model
+                                            if (cur == null) {
+                                                statusText = "插入失败：请先打开一个文件"
+                                                pendingIsInsert = false
+                                                return@post
+                                            }
+                                            val (inserted, newNextId) = reIdAndAppend(cur, unitModel.entities, nextEntityId)
+                                            model = inserted
+                                            allInitialEntities = inserted.entities.associateBy { it.id }
+                                            nextEntityId = newNextId
+                                            pendingIsInsert = false
+                                            undoStack = emptyList(); redoStack = emptyList()
+                                            fitCounter++
+                                            statusText = "已插入 ${unitModel.entities.size} 条 PDF 矢量线到当前文件"
+                                            return@post
+                                        }
                                         currentBaseFileName = baseName
                                         currentUnit = LengthUnit.CM
                                         zipSession = null
@@ -10287,7 +10373,7 @@ class MainActivity : ComponentActivity() {
                                         statusText = if (unitModel.entities.isEmpty()) {
                                             "PDF 未提取到矢量线条（可能是扫描件/纯文字 PDF，或页面被栅格化）"
                                         } else {
-                                            "已导入 PDF：${unitModel.entities.size} 条矢量线 (${chosenUnit.label})"
+                                            "已导入 PDF：${unitModel.entities.size} 条矢量线 (cm)"
                                         }
                                     }
                                 }.start()
@@ -10312,6 +10398,25 @@ class MainActivity : ComponentActivity() {
                             // 文件数值(chosenUnit) × chosenUnit.mmFactor / 10 = cm 数值
                             val unitRatio = chosenUnit.mmFactor / LengthUnit.CM.mmFactor
                             val unitModel = normalizeImportedTexts(scaleModel(parsed, unitRatio))
+                            // [插入] 把新文件实体追加到当前 model：重新编号避免 id 冲突，
+                            // 并保留当前文件状态（不重置 undo/selection/单位）。
+                            if (pendingIsInsert) {
+                                val cur = model
+                                if (cur == null) {
+                                    statusText = "插入失败：请先打开一个文件"
+                                    pendingIsInsert = false
+                                    return
+                                }
+                                val (inserted, newNextId) = reIdAndAppend(cur, unitModel.entities, nextEntityId)
+                                model = inserted
+                                allInitialEntities = inserted.entities.associateBy { it.id }
+                                nextEntityId = newNextId
+                                pendingIsInsert = false
+                                undoStack = emptyList(); redoStack = emptyList()
+                                fitCounter++
+                                statusText = "已插入 ${unitModel.entities.size} 个图元到当前文件"
+                                return
+                            }
                             currentBaseFileName = baseName
                             currentUnit = LengthUnit.CM
                             zipSession = null
@@ -10367,7 +10472,8 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    fun prepareOpenUri(uri: Uri) {
+                    fun prepareOpenUri(uri: Uri, isInsert: Boolean = false) {
+                        pendingIsInsert = isInsert
                         try {
                             val bytes = contentResolver.openInputStream(uri)?.use { DxfParser.readAllBytes(it) }
                             if (bytes == null || bytes.isEmpty()) {
@@ -10406,7 +10512,15 @@ class MainActivity : ComponentActivity() {
                         contract = ActivityResultContracts.OpenDocument()
                     ) { uri: Uri? ->
                         if (uri != null) {
-                            prepareOpenUri(uri)
+                            prepareOpenUri(uri, isInsert = false)
+                        }
+                    }
+                    // 插入：选文件后走同一套单位对话框/解析流程，最后把实体追加到当前文件。
+                    val insertDxfLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.OpenDocument()
+                    ) { uri: Uri? ->
+                        if (uri != null) {
+                            prepareOpenUri(uri, isInsert = true)
                         }
                     }
 
@@ -12602,19 +12716,46 @@ class MainActivity : ComponentActivity() {
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Button(
-                                    onClick = {
-                                        openDxfLauncher.launch(arrayOf("*/*"))
-                                    },
-                                    shape = RoundedCornerShape(16.dp),
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = Color(0xFF4F46E5),
-                                        contentColor = Color.White
-                                    ),
-                                    modifier = Modifier.weight(1f).height(38.dp)
-                                ) {
-                                    Text("打开", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                                Box(modifier = Modifier.weight(1f)) {
+                                    Button(
+                                        onClick = { openMenuExpanded = true },
+                                        shape = RoundedCornerShape(16.dp),
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = Color(0xFF4F46E5),
+                                            contentColor = Color.White
+                                        ),
+                                        modifier = Modifier.fillMaxWidth().height(38.dp)
+                                    ) {
+                                        Text("打开", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                                    }
+                                    DropdownMenu(
+                                        expanded = openMenuExpanded,
+                                        onDismissRequest = { openMenuExpanded = false }
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("打开") },
+                                            onClick = {
+                                                openMenuExpanded = false
+                                                openDxfLauncher.launch(arrayOf("*/*"))
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("插入") },
+                                            onClick = {
+                                                openMenuExpanded = false
+                                                if (model == null) {
+                                                    statusText = "插入前请先打开一个文件"
+                                                } else {
+                                                    insertDxfLauncher.launch(arrayOf("*/*"))
+                                                }
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("取消") },
+                                            onClick = { openMenuExpanded = false }
+                                        )
+                                    }
                                 }
 
                                 Button(
@@ -13108,8 +13249,7 @@ class MainActivity : ComponentActivity() {
                                 if (showCreatePieceMenu) {
                                     Column(
                                         horizontalAlignment = Alignment.End,
-                                        verticalArrangement = Arrangement.spacedBy(3.dp),
-                                        modifier = Modifier.padding(end = 60.dp)
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
                                     ) {
                                         listOf(
                                             PieceToolSubMode.PIECE_RECTANGLE,
