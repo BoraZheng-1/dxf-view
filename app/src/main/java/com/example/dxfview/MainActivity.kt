@@ -40,6 +40,8 @@ import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -337,7 +339,10 @@ sealed class DxfEntity {
         override val colorArgb: Int? = null,
         override val dxfColorIndex: Int? = null,
         override val sourceZipEntry: String? = null,
-        override val ownerPieceId: Int? = null
+        override val ownerPieceId: Int? = null,
+        // 文字来源标记：false=DXF/其他文件自带标注（导出 PDF 时过滤），
+        // true=用户在软件内新建/编辑/复制的文字（导出 PDF 时保留）。
+        val userText: Boolean = false
     ) : DxfEntity()
 }
 
@@ -1140,6 +1145,137 @@ private fun isPointInsidePolygon(pt: Pt2D, poly: List<Pt2D>): Boolean {
     return inside
 }
 
+// ===== 折线切割多边形（线分割）几何工具 =====
+
+/** 交点记录：point=坐标, cutSeg=折线段索引, tSeg=该段参数0..1, arcLen=沿折线累计弧长, polyEdge=多边形边索引, sPoly=边上参数0..1 */
+private data class SplitCutHit(
+    val point: Pt2D,
+    val cutSeg: Int,
+    val tSeg: Float,
+    val arcLen: Float,
+    val polyEdge: Int,
+    val sPoly: Float
+)
+
+private data class PolygonSplitResult(
+    val pieces: List<List<Pt2D>>,
+    val cutEdge: List<Pt2D>
+)
+
+/** 线段 a-b 与 c-d 的交点，返回 (t: a→b 参数, u: c→d 参数)；平行/共线返回 null */
+private fun segIntersectPoint(a: Pt2D, b: Pt2D, c: Pt2D, d: Pt2D): Pair<Float, Float>? {
+    val rx = b.x - a.x; val ry = b.y - a.y
+    val sx = d.x - c.x; val sy = d.y - c.y
+    val denom = rx * sy - ry * sx
+    if (abs(denom) < 1e-9f) return null
+    val qpx = c.x - a.x; val qpy = c.y - a.y
+    val t = (qpx * sy - qpy * sx) / denom
+    val u = (qpx * ry - qpy * rx) / denom
+    if (t in 0f..1f && u in 0f..1f) return t to u
+    return null
+}
+
+/** 从 from 交点沿多边形正向（索引+1）走到 to 交点，返回边界弧点列（含首尾交点） */
+private fun boundaryArcBetween(poly: List<Pt2D>, from: SplitCutHit, to: SplitCutHit): List<Pt2D> {
+    val m = poly.size
+    // 同一条边：按边上参数决定走短弧还是绕行长弧，保证 from→to 与 to→from 互补
+    if (from.polyEdge == to.polyEdge && from.sPoly <= to.sPoly) {
+        return listOf(from.point, to.point)
+    }
+    val result = mutableListOf<Pt2D>()
+    result += from.point
+    var edge = (from.polyEdge + 1) % m
+    var guard = 0
+    while (guard <= m) {
+        result += poly[edge]
+        if (edge == to.polyEdge) break
+        edge = (edge + 1) % m
+        guard++
+    }
+    result += to.point
+    return result
+}
+
+/** 边界弧 + 切割边拼成闭合多边形；connector 方向由 arc 与 cutEdge 是否同向决定 */
+private fun assembleSplitPoly(arc: List<Pt2D>, cutEdge: List<Pt2D>, arcForward: Boolean): List<Pt2D> {
+    val result = arc.toMutableList()
+    val connector = if (arcForward) cutEdge.asReversed() else cutEdge
+    for (i in 1 until connector.size - 1) result += connector[i]
+    return result
+}
+
+/** 去相邻重复点与首尾重复点 */
+private fun cleanPolygonPoints(pts: List<Pt2D>): List<Pt2D> {
+    if (pts.size < 3) return pts
+    val out = mutableListOf<Pt2D>()
+    for (p in pts) {
+        if (out.isEmpty() || hypot(out.last().x - p.x, out.last().y - p.y) > 1e-4f) out += p
+    }
+    if (out.size >= 2 && hypot(out.first().x - out.last().x, out.first().y - out.last().y) < 1e-4f) {
+        out.removeAt(out.lastIndex)
+    }
+    return out
+}
+
+/**
+ * 用开放折线 cut 切割闭合多边形 poly，返回切开后的两个新多边形。
+ * 取折线与边界沿折线方向最靠外的一对交点作为切入口/出口，中间折线顶点保留在切割边上。
+ * 交点不足、或切出碎片过小则返回 null（视为未切中）。
+ */
+private fun splitPolygonByPolyline(poly: List<Pt2D>, cut: List<Pt2D>): PolygonSplitResult? {
+    if (poly.size < 3 || cut.size < 2) return null
+    val m = poly.size
+    val cum = FloatArray(cut.size)
+    for (i in 1 until cut.size) cum[i] = cum[i - 1] + hypot(cut[i].x - cut[i - 1].x, cut[i].y - cut[i - 1].y)
+
+    val raw = mutableListOf<SplitCutHit>()
+    for (ci in 0 until cut.size - 1) {
+        val a = cut[ci]; val b = cut[ci + 1]
+        val segLen = cum[ci + 1] - cum[ci]
+        for (pi in 0 until m) {
+            val c = poly[pi]; val d = poly[(pi + 1) % m]
+            val tu = segIntersectPoint(a, b, c, d) ?: continue
+            val t = tu.first; val u = tu.second
+            raw += SplitCutHit(
+                point = Pt2D(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)),
+                cutSeg = ci, tSeg = t, arcLen = cum[ci] + t * segLen,
+                polyEdge = pi, sPoly = u
+            )
+        }
+    }
+    if (raw.size < 2) return null
+
+    val bb = computeBounds(listOf(DxfEntity.PolylineEntity(id = 0, layer = "", points = poly, closed = true)))
+    val diag = hypot(bb[2] - bb[0], bb[3] - bb[1])
+    val eps = max(1e-4f, diag * 1e-5f)
+
+    // 按沿折线弧长排序并去重（折线端点落在多边形顶点时会与两条边各产生一个交点）
+    val uniq = mutableListOf<SplitCutHit>()
+    for (h in raw.sortedBy { it.arcLen }) {
+        if (uniq.any { hypot(it.point.x - h.point.x, it.point.y - h.point.y) < eps }) continue
+        uniq += h
+    }
+    if (uniq.size < 2) return null
+    val ha = uniq.first()
+    val hb = uniq.last()
+    if (hypot(ha.point.x - hb.point.x, ha.point.y - hb.point.y) < eps) return null
+
+    // 切割边：折线上 ha → hb 的部分（保留中间折线顶点）
+    val cutEdge = mutableListOf<Pt2D>()
+    cutEdge += ha.point
+    for (k in (ha.cutSeg + 1)..hb.cutSeg) if (k < cut.size) cutEdge += cut[k]
+    cutEdge += hb.point
+
+    val arcAB = boundaryArcBetween(poly, ha, hb)
+    val arcBA = boundaryArcBetween(poly, hb, ha)
+    val p1 = cleanPolygonPoints(assembleSplitPoly(arcAB, cutEdge, true))
+    val p2 = cleanPolygonPoints(assembleSplitPoly(arcBA, cutEdge, false))
+    val minArea = max(diag * diag * 0.001f, 1e-3f)
+    if (p1.size < 3 || p2.size < 3) return null
+    if (polygonAreaAbs(p1) < minArea || polygonAreaAbs(p2) < minArea) return null
+    return PolygonSplitResult(listOf(p1, p2), cutEdge)
+}
+
 private fun entitySamplePoints(ent: DxfEntity): List<Pt2D> = when (ent) {
     is DxfEntity.LineEntity -> listOf(
         ent.start,
@@ -1266,21 +1402,63 @@ private object PdfVectorParser {
         val out = mutableListOf<DxfEntity>()
         var nextId = startId
         val latin = String(bytes, Charsets.ISO_8859_1)
-        val streamRe = Regex("stream[^\\S\\n]*\\r?\\n([\\s\\S]*?)\\r?\\nendstream")
-        for (m in streamRe.findAll(latin)) {
-            val dictHead = if (m.range.first > 600) latin.substring(m.range.first - 600, m.range.first)
-                           else latin.substring(0, m.range.first)
-            var content = m.groupValues[1]
-            if (dictHead.contains("FlateDecode", ignoreCase = true)) {
-                try {
-                    val raw = m.groupValues[1].toByteArray(Charsets.ISO_8859_1)
-                    content = java.util.zip.InflaterInputStream(java.io.ByteArrayInputStream(raw))
-                        .use { it.readBytes().toString(Charsets.ISO_8859_1) }
-                } catch (e: Exception) {
-                    continue
-                }
+        // 字节级定位 stream 数据：优先用字典里的 /Length N 精确截取（Skia/PdfDocument 均为内联数字），
+        // 这样即使压缩二进制里偶然出现 "endstream" 字样也不会被提前截断（这是旧实现提取为空的根因之一）。
+        // /Length 缺失或为间接引用时，退回搜索 endstream。
+        var pos = 0
+        val maxDecompressed = 40 * 1024 * 1024 // 单个流解压上限 40MB，防止异常大流卡死/OOM
+        val lenRe = Regex("/Length\\s+(\\d+)(?!\\s+\\d+\\s+R)")
+        while (true) {
+            val sIdx = latin.indexOf("stream", pos)
+            if (sIdx < 0) break
+            // 排除把 "endstream" 里的 "stream" 当成新流起点（多流 PDF 常见）
+            if (sIdx > 0 && latin[sIdx - 1] == 'd') {
+                pos = sIdx + 6
+                continue
             }
-            parseContent(content, out) { nid -> nextId = maxOf(nextId, nid) }
+            // stream 关键字后应跟 EOL（\r\n 或 \n）
+            var dataStart = sIdx + 6
+            if (dataStart < latin.length && latin[dataStart] == '\r') dataStart++
+            if (dataStart < latin.length && latin[dataStart] == '\n') dataStart++
+
+            // 取 stream 前的字典头（放宽到 1200 字符，兼容 Skia/PdfDocument 的字典）
+            val dictStart = maxOf(0, sIdx - 1200)
+            val dictHead = latin.substring(dictStart, sIdx)
+            val useFlate = dictHead.contains("FlateDecode", ignoreCase = true)
+
+            // 精确数据末端：优先 /Length
+            val lenMatch = lenRe.find(dictHead)
+            var dataEnd = -1
+            if (lenMatch != null) {
+                val n = lenMatch.groupValues[1].toLongOrNull()
+                if (n != null && n > 0 && dataStart + n <= latin.length) dataEnd = dataStart + n.toInt()
+            }
+            if (dataEnd < 0) {
+                val eIdx = latin.indexOf("endstream", dataStart)
+                if (eIdx < 0) break
+                dataEnd = eIdx
+                while (dataEnd > dataStart && (latin[dataEnd - 1] == '\n' || latin[dataEnd - 1] == '\r')) dataEnd--
+            }
+            // 下一轮从本流数据末端之后继续
+            val nextSearch = maxOf(dataEnd, dataStart)
+            pos = nextSearch
+
+            try {
+                var content: String
+                if (useFlate) {
+                    val raw = latin.substring(dataStart, dataEnd).toByteArray(Charsets.ISO_8859_1)
+                    val inf = java.util.zip.InflaterInputStream(java.io.ByteArrayInputStream(raw))
+                    val buf = inf.use { it.readBytes() }
+                    if (buf.size > maxDecompressed) continue
+                    content = String(buf, Charsets.ISO_8859_1)
+                } else {
+                    content = latin.substring(dataStart, dataEnd)
+                }
+                parseContent(content, out) { nid -> nextId = maxOf(nextId, nid) }
+            } catch (e: Exception) {
+                // 单个流解析失败不影响其它流
+                continue
+            }
         }
         val b = if (out.isEmpty()) floatArrayOf(0f, 0f, 100f, 100f) else computeBounds(out)
         return DxfModel(out, b[0], b[1], b[2], b[3])
@@ -4295,8 +4473,12 @@ private object DxfParser {
                     canvas.drawArc(cx - rPt, cy - rPt, cx + rPt, cy + rPt, -ent.endAngleDeg, sweep, false, p)
                 }
                 is DxfEntity.TextEntity -> {
-                    val (tx, ty) = toPt(ent.position)
-                    canvas.drawText(ent.text.replace("\n", " "), tx, ty, textPaint)
+                    // 只导出用户在软件内新建/编辑/复制的文字；
+                    // DXF/PDF 原文件自带的标注（NM、0.80、#序号、元数据等）不写入 PDF。
+                    if (ent.userText) {
+                        val (tx, ty) = toPt(ent.position)
+                        canvas.drawText(ent.text.replace("\n", " "), tx, ty, textPaint)
+                    }
                 }
             }
         }
@@ -6427,6 +6609,8 @@ class MainActivity : ComponentActivity() {
 
                     var showPieceRotateDialog by remember { mutableStateOf(false) }
                     var showPieceFlipDialog by remember { mutableStateOf(false) }
+                    // 线分割：用点线工具画好的折线切开选中裁片
+                    var showLineSplitDialog by remember { mutableStateOf(false) }
 
                     var seamAllowanceMm by remember { mutableFloatStateOf(10f) }
                     // 单边缝份选点记忆：记录最近一次命中的裁片与边序号，
@@ -8078,7 +8262,8 @@ class MainActivity : ComponentActivity() {
                         val gap = max(src.height * 1.6f, src.height + 0.2f)
                         val copy = src.copy(
                             id = nextEntityId++,
-                            position = Pt2D(src.position.x + gap, src.position.y - gap)
+                            position = Pt2D(src.position.x + gap, src.position.y - gap),
+                            userText = true
                         )
                         commitModelChange(cur.copy(entities = cur.entities + copy))
                         selectedId = copy.id
@@ -8106,7 +8291,8 @@ class MainActivity : ComponentActivity() {
                             height = newHeight ?: target.height,
                             rotationDeg = newRot ?: target.rotationDeg,
                             position = newPosition ?: target.position,
-                            ownerPieceId = newOwnerPieceId ?: target.ownerPieceId
+                            ownerPieceId = newOwnerPieceId ?: target.ownerPieceId,
+                            userText = true
                         )
                         commitModelChange(cur.copy(entities = cur.entities.map { if (it.id == textId) updated else it }))
                         showTexts = true
@@ -9035,6 +9221,161 @@ class MainActivity : ComponentActivity() {
                             "对称补全完成：已镜像生成 $createdPieces 个对称片（原半片保留，可分别移动）"
                     }
 
+                    /**
+                     * 线分割：用点线工具画好的开放折线切开当前选中的裁片。
+                     * - 切割线取最近一条 CUSTOM_LINE 图层、非闭合、≥2点的折线；
+                     * - 被切裁片取当前选中的外轮廓（selectedOuterPieceIds，回退 selectedId）；
+                     * - keepOriginal=false 时删除原裁片整组，=true 时保留原片；
+                     * - 切割线本身在分割后删除（已完成使命）。
+                     */
+                    fun splitSelectedPieceByLine(keepOriginal: Boolean) {
+                        val current = model ?: return
+                        // 1) 切割线：最近一条用户画的开放折线
+                        val cutEnt = current.entities.filterIsInstance<DxfEntity.PolylineEntity>()
+                            .filter { it.layer.startsWith("CUSTOM_LINE") && !it.closed && it.points.size >= 2 }
+                            .maxByOrNull { it.id }
+                        if (cutEnt == null) {
+                            statusText = "线分割：请先用「点线工具→折线」画一条切割线，切回裁片工具后再分割"
+                            return
+                        }
+
+                        // 2) 被切裁片外轮廓 id
+                        val targetOuterIds = LinkedHashSet<Int>()
+                        selectedOuterPieceIds.forEach { oid ->
+                            val e = current.entities.firstOrNull { it.id == oid }
+                            if (e is DxfEntity.PolylineEntity && e.points.size >= 3 && isPieceOuter(e, current.entities)) {
+                                targetOuterIds.add(oid)
+                            }
+                        }
+                        if (targetOuterIds.isEmpty()) {
+                            val sel = current.entities.firstOrNull { it.id == selectedId }
+                            if (sel is DxfEntity.PolylineEntity && sel.points.size >= 3 && isPieceOuter(sel, current.entities)) {
+                                targetOuterIds.add(sel.id)
+                            }
+                        }
+                        if (targetOuterIds.isEmpty()) {
+                            statusText = "线分割：请先用「选裁片」点选要切开的一块裁片"
+                            return
+                        }
+
+                        val added = mutableListOf<DxfEntity>()
+                        val removeIds = mutableSetOf<Int>()
+                        val newOuterIds = mutableSetOf<Int>()
+                        val newInfos = mutableMapOf<Int, PieceInfo>()
+                        val seamOffsetUnit = seamAllowanceMm / currentUnit.mmFactor
+                        val foldThresholdUnit = SEAM_FOLDBACK_MM / currentUnit.mmFactor
+                        val defaultZipEntry = zipSession?.entries?.firstOrNull { it.parsedAsText }?.name
+                        val strokeW = activeLineThickness.pxWidth
+                        var splitCount = 0
+
+                        for (oid in targetOuterIds) {
+                            val outer = current.entities.firstOrNull { it.id == oid }
+                                as? DxfEntity.PolylineEntity ?: continue
+                            val result = splitPolygonByPolyline(outer.points, cutEnt.points)
+                            if (result == null) continue
+                            val baseInfo = pieceInfoMap[oid] ?: PieceInfo()
+                            result.pieces.forEachIndexed { idx, pts ->
+                                val pid = nextEntityId++
+                                newOuterIds.add(pid)
+                                val color = outer.colorArgb
+                                val dxfIdx = outer.dxfColorIndex
+                                // 新外轮廓（实线）——决定独立裁片身份
+                                added.add(
+                                    DxfEntity.PolylineEntity(
+                                        id = pid,
+                                        layer = "NEW_PIECE_SOLID",
+                                        points = pts,
+                                        closed = true,
+                                        isInternal = false,
+                                        colorArgb = color,
+                                        dxfColorIndex = dxfIdx,
+                                        controlPoints = pts,
+                                        arcControlFlags = List(pts.size) { false },
+                                        sourceZipEntry = defaultZipEntry,
+                                        lineStyle = PolylineLineStyle.SOLID,
+                                        strokeWidthPx = strokeW,
+                                        ownerPieceId = pid
+                                    )
+                                )
+                                // 配套缝份虚线
+                                val rawSeam = offsetClosedPolygonOutward(pts, seamOffsetUnit, foldThresholdUnit)
+                                val seamPts = if (rawSeam.size >= 3) rawSeam else pts
+                                added.add(
+                                    DxfEntity.PolylineEntity(
+                                        id = nextEntityId++,
+                                        layer = "NEW_PIECE_SEAM_DASH",
+                                        points = seamPts,
+                                        closed = true,
+                                        isInternal = true,
+                                        colorArgb = color,
+                                        dxfColorIndex = dxfIdx,
+                                        controlPoints = seamPts,
+                                        arcControlFlags = List(seamPts.size) { false },
+                                        sourceZipEntry = defaultZipEntry,
+                                        lineStyle = PolylineLineStyle.DASHED,
+                                        strokeWidthPx = strokeW,
+                                        ownerPieceId = pid
+                                    )
+                                )
+                                // 配套水平布纹线
+                                val bb = computeBounds(
+                                    listOf(DxfEntity.PolylineEntity(id = 0, layer = "", points = pts, closed = true))
+                                )
+                                val midY = (bb[1] + bb[3]) * 0.5f
+                                val spanX = max(bb[2] - bb[0], 0.5f)
+                                val grainMargin = spanX * 0.18f
+                                added.add(
+                                    DxfEntity.LineEntity(
+                                        id = nextEntityId++,
+                                        layer = "GRAINLINE_ARROW",
+                                        start = Pt2D(bb[0] + grainMargin, midY),
+                                        end = Pt2D(bb[2] - grainMargin, midY),
+                                        isInternal = true,
+                                        colorArgb = DrawColorPreset.ORANGE.color.toArgb(),
+                                        dxfColorIndex = DrawColorPreset.ORANGE.dxfColorIndex,
+                                        sourceZipEntry = defaultZipEntry,
+                                        lineStyle = PolylineLineStyle.ARROW,
+                                        strokeWidthPx = strokeW,
+                                        ownerPieceId = pid
+                                    )
+                                )
+                                newInfos[pid] = baseInfo.copy(
+                                    name = "${baseInfo.name.ifEmpty { "裁片" }}-${idx + 1}",
+                                    qty = 1,
+                                    grainMode = 1
+                                )
+                                pieceEdgeSeamsMm = pieceEdgeSeamsMm + (pid to List(pts.size) { seamAllowanceMm })
+                            }
+                            if (!keepOriginal) {
+                                removeIds.addAll(collectPieceGroupIds(current.entities, outer))
+                            }
+                            splitCount++
+                        }
+
+                        if (splitCount == 0 || newOuterIds.isEmpty()) {
+                            statusText = "线分割失败：切割线未与选中裁片有效相交（需从裁片一侧穿入、另一侧穿出）"
+                            return
+                        }
+
+                        // 切割线完成使命后删除
+                        removeIds.add(cutEnt.id)
+                        val merged = current.entities.filterNot { it.id in removeIds } + added
+                        val b = computeBounds(merged)
+                        val nextModel = current.copy(
+                            entities = merged,
+                            minX = b[0], minY = b[1], maxX = b[2], maxY = b[3]
+                        )
+                        commitModelChange(nextModel)
+                        allInitialEntities = merged.associateBy { it.id }
+                        pieceInfoMap = pieceInfoMap + newInfos
+                        activePieceSubMode = PieceToolSubMode.SELECT_PIECE
+                        rebuildPieceSelectionFromOuterIds(nextModel, newOuterIds)
+                        statusText = if (keepOriginal)
+                            "线分割完成：新增 ${newOuterIds.size} 个裁片，原裁片保留"
+                        else
+                            "线分割完成：原裁片已拆成 ${newOuterIds.size} 个新裁片"
+                    }
+
                     fun performUndo() {
                         val current = model ?: return
                         if (undoStack.isEmpty()) return
@@ -9070,41 +9411,57 @@ class MainActivity : ComponentActivity() {
 
                             // [需求4] 打开 PDF：从内容流提取矢量路径，作为可编辑折线导入，
                             // 后续单位换算/裁片信息初始化与 DXF 完全一致（物理尺寸按所选单位解释）。
+                            // PDF 解析放到后台线程执行，避免大内容流卡住主线程触发 ANR（截图场景）。
                             if (forcePdf || PdfVectorParser.isPdf(bytes)) {
-                                val pdfModel = PdfVectorParser.parse(bytes, startId = 100000)
-                                val unitRatio = chosenUnit.mmFactor / LengthUnit.CM.mmFactor
-                                val unitModel = normalizeImportedTexts(scaleModel(pdfModel, unitRatio))
-                                currentBaseFileName = baseName
-                                currentUnit = LengthUnit.CM
-                                zipSession = null
-                                model = unitModel
-                                allInitialEntities = unitModel.entities.associateBy { it.id }
-                                nextEntityId = (unitModel.entities.maxOfOrNull { it.id } ?: 100000) + 1
-                                undoStack = emptyList()
-                                redoStack = emptyList()
-                                selectedId = -1
-                                selectedOuterPieceIds = emptySet()
-                                lockedPieceGroupIds = emptySet()
-                                transformPivot = null
-                                selectedControlIdx = null
-                                selectedPointIndices = emptySet()
-                                alignPickMode = false; alignPts = emptyList()
-                                pointToPointPts = emptyList()
-                                measureStart = null; measureEnd = null
-                                measuredSegments = emptyList(); measuredAreas = emptyList()
-                                dividedMarkers = emptyList()
-                                divideTwoPtStart = null; pendingDivideTwoPtEnd = null
-                                drawPoints = emptyList(); snappedPoint = null
-                                fitCounter++
-                                seamSwapUndo.clear()
-                                seamSwapEdgeUndo.clear()
-                                initGradedAndPieceInfo(unitModel)
-                                importedBaseOnly = false
-                                statusText = if (unitModel.entities.isEmpty()) {
-                                    "PDF 未提取到矢量线条（可能是扫描件或纯文字 PDF）"
-                                } else {
-                                    "已导入 PDF：${unitModel.entities.size} 条矢量线 (${chosenUnit.label})"
-                                }
+                                statusText = "正在解析 PDF，请稍候…"
+                                Thread {
+                                    val parsedModel: DxfModel? = try {
+                                        val pdfModel = PdfVectorParser.parse(bytes, startId = 100000)
+                                        val unitRatio = chosenUnit.mmFactor / LengthUnit.CM.mmFactor
+                                        normalizeImportedTexts(scaleModel(pdfModel, unitRatio))
+                                    } catch (e: Exception) {
+                                        null
+                                    }
+                                    // 所有 Compose 状态更新必须回到主线程
+                                    Handler(Looper.getMainLooper()).post {
+                                        if (parsedModel == null) {
+                                            statusText = "PDF 解析失败（文件可能损坏或内容异常）"
+                                            return@post
+                                        }
+                                        val unitModel = parsedModel
+                                        currentBaseFileName = baseName
+                                        currentUnit = LengthUnit.CM
+                                        zipSession = null
+                                        model = unitModel
+                                        allInitialEntities = unitModel.entities.associateBy { it.id }
+                                        nextEntityId = (unitModel.entities.maxOfOrNull { it.id } ?: 100000) + 1
+                                        undoStack = emptyList()
+                                        redoStack = emptyList()
+                                        selectedId = -1
+                                        selectedOuterPieceIds = emptySet()
+                                        lockedPieceGroupIds = emptySet()
+                                        transformPivot = null
+                                        selectedControlIdx = null
+                                        selectedPointIndices = emptySet()
+                                        alignPickMode = false; alignPts = emptyList()
+                                        pointToPointPts = emptyList()
+                                        measureStart = null; measureEnd = null
+                                        measuredSegments = emptyList(); measuredAreas = emptyList()
+                                        dividedMarkers = emptyList()
+                                        divideTwoPtStart = null; pendingDivideTwoPtEnd = null
+                                        drawPoints = emptyList(); snappedPoint = null
+                                        fitCounter++
+                                        seamSwapUndo.clear()
+                                        seamSwapEdgeUndo.clear()
+                                        initGradedAndPieceInfo(unitModel)
+                                        importedBaseOnly = false
+                                        statusText = if (unitModel.entities.isEmpty()) {
+                                            "PDF 未提取到矢量线条（可能是扫描件/纯文字 PDF，或页面被栅格化）"
+                                        } else {
+                                            "已导入 PDF：${unitModel.entities.size} 条矢量线 (${chosenUnit.label})"
+                                        }
+                                    }
+                                }.start()
                                 return
                             }
 
@@ -9709,6 +10066,63 @@ class MainActivity : ComponentActivity() {
                             },
                             dismissButton = {
                                 TextButton(onClick = { showPieceFlipDialog = false }) {
+                                    Text("取消")
+                                }
+                            }
+                        )
+                    }
+
+                    if (showLineSplitDialog) {
+                        val cutLineReady = model?.entities?.any {
+                            it is DxfEntity.PolylineEntity && it.layer.startsWith("CUSTOM_LINE") &&
+                                !it.closed && it.points.size >= 2
+                        } == true
+                        val targetReady = selectedOuterPieceIds.isNotEmpty() ||
+                            (model?.entities?.firstOrNull { it.id == selectedId } is DxfEntity.PolylineEntity)
+                        AppDialog(
+                            onDismissRequest = { showLineSplitDialog = false },
+                            title = { Text("线分割裁片") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        "用你画好的折线，把当前选中的裁片沿折线切成两块新裁片。",
+                                        fontSize = 13.sp
+                                    )
+                                    Text(
+                                        when {
+                                            !cutLineReady -> "⚠ 未找到切割折线：请先用「点线工具 → 折线」画一条线"
+                                            !targetReady -> "⚠ 未选中裁片：请先用「选裁片」点选要切开的一块"
+                                            else -> "切割线与裁片均已就绪，请选择是否保留原裁片："
+                                        },
+                                        fontSize = 12.sp,
+                                        color = if (cutLineReady && targetReady) Color(0xFF86EFAC) else Color(0xFFFCA5A5)
+                                    )
+                                }
+                            },
+                            confirmButton = {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(
+                                        enabled = cutLineReady && targetReady,
+                                        onClick = {
+                                            showLineSplitDialog = false
+                                            splitSelectedPieceByLine(keepOriginal = true)
+                                        }
+                                    ) {
+                                        Text("保留原片")
+                                    }
+                                    TextButton(
+                                        enabled = cutLineReady && targetReady,
+                                        onClick = {
+                                            showLineSplitDialog = false
+                                            splitSelectedPieceByLine(keepOriginal = false)
+                                        }
+                                    ) {
+                                        Text("不保留")
+                                    }
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showLineSplitDialog = false }) {
                                     Text("取消")
                                 }
                             }
@@ -10567,7 +10981,8 @@ class MainActivity : ComponentActivity() {
                                                 dxfColorIndex = activeColorPreset.dxfColorIndex,
                                                 sourceZipEntry = defaultZipEntry,
                                                 ownerPieceId = if (pendingTextPieceId >= 0) pendingTextPieceId
-                                                    else findContainingPieceIdForPoints(listOf(anchor), current.entities)
+                                                    else findContainingPieceIdForPoints(listOf(anchor), current.entities),
+                                                userText = true
                                             )
                                             commitModelChange(current.copy(entities = current.entities + newText))
                                             selectedId = newText.id
@@ -11893,6 +12308,14 @@ class MainActivity : ComponentActivity() {
                                     activeColor = Color(0xFF06B6D4),
                                     enabled = selectedOuterPieceIds.isNotEmpty(),
                                     onClick = { mirrorCompleteSelectedPiece() }
+                                )
+
+                                FloatingToolButton(
+                                    label = "线分割",
+                                    active = false,
+                                    activeColor = Color(0xFF7C3AED),
+                                    enabled = model != null,
+                                    onClick = { showLineSplitDialog = true }
                                 )
 
                                 FloatingToolButton(
