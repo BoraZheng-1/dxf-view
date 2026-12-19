@@ -93,6 +93,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -100,6 +101,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -647,8 +649,9 @@ private fun stitchFullGradeBlockEntities(src: List<DxfEntity>): List<DxfEntity> 
         val isOuter = layer == outerLayer
         result.add(
             poly.copy(
-                // 外框(缝份)虚线、内框(净样)实线；只改线型与图层后缀，坐标不变。
-                layer = if (isOuter) updateLayerWithStyle(layer, PolylineLineStyle.DASHED)
+                // 外框(缝份)虚线、内框(净样)实线；只改线型与图层角色，坐标不变。
+                // 外框带上 PIECE_SEAM 前缀，使 isSeamEntity/隐藏缝份/缝份交换/联动 全部识别。
+                layer = if (isOuter) "PIECE_SEAM_DASH_${updateLayerWithStyle(layer, PolylineLineStyle.DASHED)}"
                         else updateLayerWithStyle(layer, PolylineLineStyle.SOLID),
                 isInternal = isOuter,
                 lineStyle = if (isOuter) PolylineLineStyle.DASHED else PolylineLineStyle.SOLID
@@ -1112,9 +1115,10 @@ private fun scaleModel(model: DxfModel, ratio: Float): DxfModel {
  */
 private fun reIdAndAppend(
     cur: DxfModel,
-    incoming: List<DxfEntity>,
+    incomingModel: DxfModel,
     nextId: Int
 ): Pair<DxfModel, Int> {
+    val incoming = incomingModel.entities
     val idMap = HashMap<Int, Int>()
     var nid = nextId
     for (e in incoming) idMap[e.id] = nid++
@@ -1128,11 +1132,28 @@ private fun reIdAndAppend(
             is DxfEntity.TextEntity -> e.copy(id = idMap[e.id]!!, ownerPieceId = newOwner)
         }
     }
+    // 重映射放码元数据：插入的全码文件仍能与原有裁片一样按码联动合并。
+    val newIdMeta = incomingModel.gradedIdMeta.mapNotNull { (oldId, ref) ->
+        idMap[oldId]?.let { it to ref }
+    }.toMap()
+    val newGroups = incomingModel.gradedGroups.map { g ->
+        GradedPieceGroup(
+            g.baseName,
+            g.sizeEntityIds.mapValues { (_, ids) -> ids.mapNotNull { idMap[it] } }
+        )
+    }
     val all = cur.entities + remapped
     val b = computeBounds(all)
     return cur.copy(
         entities = all,
-        minX = b[0], minY = b[1], maxX = b[2], maxY = b[3]
+        minX = b[0], minY = b[1], maxX = b[2], maxY = b[3],
+        gradedIdMeta = cur.gradedIdMeta + newIdMeta,
+        gradedGroups = cur.gradedGroups + newGroups,
+        // 尺码并集：两边放码尺码合并，保持顺序稳定
+        sizeOrder = (cur.sizeOrder + incomingModel.sizeOrder.filter { it !in cur.sizeOrder }),
+        detectedBaseSize = cur.detectedBaseSize ?: incomingModel.detectedBaseSize,
+        pieceQtyByName = cur.pieceQtyByName + incomingModel.pieceQtyByName,
+        pieceFabricByName = cur.pieceFabricByName + incomingModel.pieceFabricByName
     ) to nid
 }
 
@@ -1647,6 +1668,73 @@ private fun isGrainLayerName(layer: String): Boolean {
  */
 private fun isPieceOuter(ent: DxfEntity, entities: List<DxfEntity>): Boolean =
     isOuterSolidEntity(ent) && !isInnerHoleLine(ent, entities)
+
+/**
+ * PDF 导入后按 DXF 的线型逻辑重新定角色（顶点坐标一律不改，形状不变）：
+ *  - 过滤"矩形一样的框线"：图例框/测量小框（点数很少且细长，或面积相对主图极小的碎框）不导入；
+ *  - 面积最大的有效闭合轮廓 = 外框(缝份毛样) → 虚线 + 内部线标记；
+ *  - 其余有效闭合轮廓 = 内框(净样) → 实线；
+ *  - 用 ownerPieceId 把内框/外框连成一个整体，随选裁片一起联动、交换、隐藏。
+ *  注意：图层统一保留 "PDF_IMPORT"，避免破坏既有的 PDF 镂空/布纹/O(n²) 护栏。
+ */
+private fun applyPdfDxfRoles(model: DxfModel): DxfModel {
+    val src = model.entities
+    if (src.isEmpty()) return model
+    val b0 = computeBounds(src)
+    val diag = max(b0[2] - b0[0], b0[3] - b0[1]).let { if (it > 1e-4f) it else 1f }
+
+    data class Ring(val id: Int, val pts: Int, val area: Float, val w: Float, val h: Float)
+    val rings = src.mapNotNull { e ->
+        if (e !is DxfEntity.PolylineEntity || e.points.size < 3) return@mapNotNull null
+        val poly = cleanClosedPolygonVertices(e.points)
+        if (poly.size < 3) return@mapNotNull null
+        val closed = e.closed || hypot(
+            e.points.first().x - e.points.last().x,
+            e.points.first().y - e.points.last().y
+        ) <= diag * 0.002f
+        if (!closed) return@mapNotNull null
+        val a = polygonAreaAbs(poly)
+        if (a <= 0f) return@mapNotNull null
+        val xs = poly.map { it.x }; val ys = poly.map { it.y }
+        val w = (xs.maxOrNull() ?: 0f) - (xs.minOrNull() ?: 0f)
+        val h = (ys.maxOrNull() ?: 0f) - (ys.minOrNull() ?: 0f)
+        Ring(e.id, poly.size, a, w, h)
+    }
+    if (rings.isEmpty()) return model
+    val maxArea = rings.maxOf { it.area }
+
+    // 矩形框线：极小面积碎框，或 4~10 点且细长(w/h>=4)且近矩形(面积≈包围盒) → 图例/测量框，剔除
+    fun isRectFrame(r: Ring): Boolean {
+        if (r.area < maxArea * 0.001f) return true
+        if (r.pts !in 4..10) return false
+        if (r.w <= 0f || r.h <= 0f) return true
+        val ratio = max(r.w, r.h) / min(r.w, r.h)
+        return ratio >= 4f && r.area >= r.w * r.h * 0.8f
+    }
+    val dropIds = rings.filter(::isRectFrame).map { it.id }.toSet()
+    val valid = rings.filterNot(::isRectFrame)
+    if (valid.isEmpty()) return model
+    val validIds = valid.map { it.id }.toSet()
+    val outerId = valid.maxByOrNull { it.area }!!.id
+
+    val restyled = mutableListOf<DxfEntity>()
+    for (e in src) {
+        if (e.id in dropIds) continue
+        if (e is DxfEntity.PolylineEntity && e.id in validIds) {
+            if (e.id == outerId) {
+                // 外框(毛样) → 虚线 + 内部线标记，作为整片锚点
+                restyled.add(e.copy(isInternal = true, lineStyle = PolylineLineStyle.DASHED, ownerPieceId = outerId))
+            } else {
+                // 内框(净样) → 实线，归属外框，内外连成一个整体
+                restyled.add(e.copy(isInternal = false, lineStyle = PolylineLineStyle.SOLID, ownerPieceId = outerId))
+            }
+        } else {
+            restyled.add(e)
+        }
+    }
+    val b = computeBounds(restyled)
+    return model.copy(entities = restyled, minX = b[0], minY = b[1], maxX = b[2], maxY = b[3])
+}
 
 /**
  * 轻量 PDF 矢量路径提取：从 PDF 内容流读取 stroke/fill 路径并转成可编辑折线。
@@ -8281,6 +8369,16 @@ class MainActivity : ComponentActivity() {
                             it is DxfEntity.PolylineEntity && it.ownerPieceId == pieceId && isSeamEntity(it)
                         }
                         if (alt >= 0) return working.indexOfFirst { it.id == src[alt].id }
+                        // 2.5) PDF 导入件：内框(净样)的 ownerPieceId 指向外框(毛样)锚点，
+                        //      外框是虚线/内部线。缝份交换时据此找到外框，实现实虚对换、形状不变。
+                        val pieceOwner = src.firstOrNull { it.id == pieceId }?.ownerPieceId
+                        if (pieceOwner != null && pieceOwner != pieceId) {
+                            val ownerIdx = src.indexOfFirst {
+                                it.id == pieceOwner && it is DxfEntity.PolylineEntity && it.points.size >= 3 &&
+                                    (it.lineStyle == PolylineLineStyle.DASHED || it.isInternal || isSeamEntity(it))
+                            }
+                            if (ownerIdx >= 0) return working.indexOfFirst { it.id == src[ownerIdx].id }
+                        }
 
                         // 3) DXF 直接导入的裁片：内部虚线缝份往往没有 SEAM 图层标记，
                         //    但归属该裁片、闭合、虚线/内部线，且几何上是一圈贴近轮廓的相似多边形。
@@ -9410,6 +9508,115 @@ class MainActivity : ComponentActivity() {
                         statusText = "已删除选中线条"
                     }
 
+                    /**
+                     * 复制线：把当前选中的线/点线工具图元整体复制一份，向右下偏移一个可见距离。
+                     * 新实体分配新 id，几何形状完全不变，归属到同一裁片。
+                     */
+                    fun copySelectedLine() {
+                        val current = model ?: return
+                        if (selectedId < 0) {
+                            statusText = "请先选一条线再复制"
+                            return
+                        }
+                        val src = current.entities.firstOrNull { it.id == selectedId } ?: return
+                        // 裁片轮廓请用「复制裁片」，避免复制出一个孤立轮廓
+                        if (isOuterSolidEntity(src)) {
+                            statusText = "这是裁片轮廓，请用「复制裁片」复制整片"
+                            return
+                        }
+                        val span = max(current.maxX - current.minX, current.maxY - current.minY)
+                        val off = max(span * 0.04f, 0.6f)
+                        val moved = transformEntity(src, dx = off, dy = -off, pivot = Pt2D(0f, 0f), angleDeg = 0f)
+                        val newId = nextEntityId++
+                        val copy: DxfEntity = when (moved) {
+                            is DxfEntity.LineEntity -> moved.copy(id = newId)
+                            is DxfEntity.PolylineEntity -> moved.copy(id = newId)
+                            is DxfEntity.CircleEntity -> moved.copy(id = newId)
+                            is DxfEntity.ArcEntity -> moved.copy(id = newId)
+                            is DxfEntity.TextEntity -> moved.copy(id = newId, userText = true)
+                        }
+                        val b = computeBounds(current.entities + copy)
+                        commitModelChange(current.copy(
+                            entities = current.entities + copy,
+                            minX = b[0], minY = b[1], maxX = b[2], maxY = b[3]
+                        ))
+                        selectedId = newId
+                        statusText = "已复制线条（形状不变，已向右下偏移）"
+                    }
+
+                    /**
+                     * 复制裁片：把选中的裁片整组（外轮廓 + 缝份 + 内部线，全码联动）复制成新裁片，
+                     * 向右下偏移，分配全新 id 并重建组内 owner 归属与放码元数据。原裁片保留。
+                     */
+                    fun copySelectedPieces() {
+                        val current = model ?: return
+                        val seedIds: Set<Int> = when {
+                            lockedPieceGroupIds.isNotEmpty() -> lockedPieceGroupIds
+                            selectedOuterPieceIds.isNotEmpty() -> selectedOuterPieceIds
+                            selectedId >= 0 -> setOf(selectedId)
+                            else -> emptySet()
+                        }
+                        if (seedIds.isEmpty()) {
+                            statusText = "请先选裁片再复制"
+                            return
+                        }
+                        // 展开到整片、全码联动组
+                        val groupIds = LinkedHashSet<Int>()
+                        seedIds.forEach { sid ->
+                            val anchor = current.entities.firstOrNull { it.id == sid } ?: return@forEach
+                            groupIds.addAll(expandPieceIdsToLinkedGroup(current, collectPieceGroupIds(current.entities, anchor)))
+                        }
+                        if (groupIds.isEmpty()) {
+                            statusText = "未找到可复制的裁片实体"
+                            return
+                        }
+                        val groupEnts = current.entities.filter { it.id in groupIds }
+                        // 新裁片锚点：优先取组内第一个实线外轮廓
+                        val newOuterId = groupEnts.firstOrNull { isOuterSolidEntity(it) }?.id
+                            ?: groupEnts.first().id
+                        val span = max(current.maxX - current.minX, current.maxY - current.minY)
+                        val off = max(span * 0.05f, 0.8f)
+                        val idMap = HashMap<Int, Int>()
+                        groupEnts.forEach { idMap[it.id] = nextEntityId++ }
+                        val added = mutableListOf<DxfEntity>()
+                        groupEnts.forEach { ent ->
+                            val moved = transformEntity(ent, dx = off, dy = -off, pivot = Pt2D(0f, 0f), angleDeg = 0f)
+                            val nid = idMap[ent.id]!!
+                            val newOwner = ent.ownerPieceId?.let { idMap[it] ?: idMap[newOuterId] } ?: idMap[newOuterId]
+                            val withNewId = when (moved) {
+                                is DxfEntity.LineEntity -> moved.copy(id = nid)
+                                is DxfEntity.PolylineEntity -> moved.copy(id = nid)
+                                is DxfEntity.CircleEntity -> moved.copy(id = nid)
+                                is DxfEntity.ArcEntity -> moved.copy(id = nid)
+                                is DxfEntity.TextEntity -> moved.copy(id = nid, userText = true)
+                            }
+                            added.add(withOwnerPieceId(withNewId, newOwner))
+                        }
+                        // 重映射放码元数据，使复制出的全码裁片仍可联动
+                        val newIdMeta = current.gradedIdMeta.mapNotNull { (oldId, ref) ->
+                            idMap[oldId]?.let { it to ref }
+                        }.toMap()
+                        val newGroups = current.gradedGroups.map { g ->
+                            GradedPieceGroup(
+                                g.baseName,
+                                g.sizeEntityIds.mapValues { (_, ids) -> ids.mapNotNull { idMap[it] } }
+                            )
+                        }
+                        val merged = current.entities + added
+                        val b = computeBounds(merged)
+                        commitModelChange(current.copy(
+                            entities = merged,
+                            minX = b[0], minY = b[1], maxX = b[2], maxY = b[3],
+                            gradedIdMeta = current.gradedIdMeta + newIdMeta,
+                            gradedGroups = current.gradedGroups + newGroups
+                        ))
+                        allInitialEntities = merged.associateBy { it.id }
+                        selectedId = idMap[newOuterId] ?: -1
+                        selectedOuterPieceIds = setOfNotNull(idMap[newOuterId])
+                        lockedPieceGroupIds = emptySet()
+                        statusText = "已复制裁片（共 ${added.size} 个图元，形状不变，向右下偏移）"
+                    }
+
                     fun applyDimensionOrXyInDrawing(lenVal: Float?, dxVal: Float?, dyVal: Float?) {
                         val current = model ?: return
                         val updatedPts = applyDimensionOrXyToDrawingPoints(
@@ -10312,7 +10519,8 @@ class MainActivity : ComponentActivity() {
                                         // 旧版把 pt 当 chosenUnit(mm) 处理，导致尺寸放大 1/0.3528≈2.83 倍
                                         // （实测同一裁片 43.47cm 应为 15.34cm）。这里固定 pt→cm：25.4/72/10。
                                         val ptToCm = 25.4f / 72f / 10f
-                                        normalizeImportedTexts(scaleModel(pdfModel, ptToCm))
+                                        // [需求1] PDF 按 DXF 逻辑定线型：外框虚线/内框实线、矩形框线剔除、内外连成整体。
+                                        applyPdfDxfRoles(normalizeImportedTexts(scaleModel(pdfModel, ptToCm)))
                                     } catch (t: Throwable) {
                                         null
                                     }
@@ -10330,12 +10538,16 @@ class MainActivity : ComponentActivity() {
                                                 pendingIsInsert = false
                                                 return@post
                                             }
-                                            val (inserted, newNextId) = reIdAndAppend(cur, unitModel.entities, nextEntityId)
+                                            val (inserted, newNextId) = reIdAndAppend(cur, unitModel, nextEntityId)
                                             model = inserted
                                             allInitialEntities = inserted.entities.associateBy { it.id }
                                             nextEntityId = newNextId
                                             pendingIsInsert = false
+                                            pendingIsPdf = false
                                             undoStack = emptyList(); redoStack = emptyList()
+                                            selectedId = -1
+                                            selectedOuterPieceIds = emptySet()
+                                            lockedPieceGroupIds = emptySet()
                                             fitCounter++
                                             statusText = "已插入 ${unitModel.entities.size} 条 PDF 矢量线到当前文件"
                                             return@post
@@ -10407,14 +10619,22 @@ class MainActivity : ComponentActivity() {
                                     pendingIsInsert = false
                                     return
                                 }
-                                val (inserted, newNextId) = reIdAndAppend(cur, unitModel.entities, nextEntityId)
+                                // 插入也遵循导入范围选择：选了基码则先把待插入的全码文件裁到基准码一套，
+                                // 避免插入后所有尺码平铺、不合并成一个整体。
+                                val insertModel = if (!importFull) trimModelToBaseSize(unitModel) else unitModel
+                                val (inserted, newNextId) = reIdAndAppend(cur, insertModel, nextEntityId)
                                 model = inserted
                                 allInitialEntities = inserted.entities.associateBy { it.id }
                                 nextEntityId = newNextId
                                 pendingIsInsert = false
+                                pendingIsPdf = false
                                 undoStack = emptyList(); redoStack = emptyList()
+                                selectedId = -1
+                                selectedOuterPieceIds = emptySet()
+                                lockedPieceGroupIds = emptySet()
                                 fitCounter++
-                                statusText = "已插入 ${unitModel.entities.size} 个图元到当前文件"
+                                statusText = "已插入 ${insertModel.entities.size} 个图元到当前文件" +
+                                    (if (!importFull && insertModel.entities.size != unitModel.entities.size) "（仅基准码）" else "")
                                 return
                             }
                             currentBaseFileName = baseName
@@ -12731,8 +12951,10 @@ class MainActivity : ComponentActivity() {
                                     }
                                     DropdownMenu(
                                         expanded = openMenuExpanded,
-                                        onDismissRequest = { openMenuExpanded = false }
+                                        onDismissRequest = { openMenuExpanded = false },
+                                        modifier = Modifier.background(Color(0xFF1F2937))
                                     ) {
+                                        CompositionLocalProvider(LocalContentColor provides Color(0xFFE5E7EB)) {
                                         DropdownMenuItem(
                                             text = { Text("打开") },
                                             onClick = {
@@ -12755,6 +12977,7 @@ class MainActivity : ComponentActivity() {
                                             text = { Text("取消") },
                                             onClick = { openMenuExpanded = false }
                                         )
+                                        }
                                     }
                                 }
 
@@ -12826,8 +13049,10 @@ class MainActivity : ComponentActivity() {
 
                                     DropdownMenu(
                                         expanded = saveAsMenuExpanded,
-                                        onDismissRequest = { saveAsMenuExpanded = false }
+                                        onDismissRequest = { saveAsMenuExpanded = false },
+                                        modifier = Modifier.background(Color(0xFF1F2937))
                                     ) {
+                                        CompositionLocalProvider(LocalContentColor provides Color(0xFFE5E7EB)) {
                                         DropdownMenuItem(
                                             text = { Text("另存为 DXF") },
                                             onClick = {
@@ -12854,6 +13079,7 @@ class MainActivity : ComponentActivity() {
                                             text = { Text("取消") },
                                             onClick = { saveAsMenuExpanded = false }
                                         )
+                                        }
                                     }
                                 }
                             }
@@ -13307,6 +13533,14 @@ class MainActivity : ComponentActivity() {
                                 )
 
                                 FloatingToolButton(
+                                    label = "复制裁片",
+                                    active = false,
+                                    activeColor = Color(0xFF0891B2),
+                                    enabled = selectedId >= 0 || selectedOuterPieceIds.isNotEmpty() || lockedPieceGroupIds.isNotEmpty(),
+                                    onClick = { copySelectedPieces() }
+                                )
+
+                                FloatingToolButton(
                                     label = "删裁片",
                                     active = false,
                                     activeColor = Color(0xFFDC2626),
@@ -13407,6 +13641,14 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
 
+
+                                FloatingToolButton(
+                                    label = "复制线",
+                                    active = false,
+                                    activeColor = Color(0xFF0891B2),
+                                    enabled = selectedId >= 0,
+                                    onClick = { copySelectedLine() }
+                                )
 
                                 FloatingToolButton(
                                     label = "删线",
