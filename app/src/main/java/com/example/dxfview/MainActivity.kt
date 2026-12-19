@@ -7397,40 +7397,6 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    /** 对称片拾取：stage1 点选样片；stage2 点选一条线作为对称轴（取该线两端点） */
-                    fun onSymPickTap(pt: Pt2D, hitToleranceWorld: Float) {
-                        val current = model
-                        if (current == null) { resetSymPick(); return }
-                        when (symStage) {
-                            1 -> {
-                                val visibleEnts = if (gradedVisibleIds != null)
-                                    current.entities.filter { it.id in gradedVisibleIds } else current.entities
-                                val hit = findContainingPieceAtPoint(pt, visibleEnts, hitToleranceWorld)
-                                if (hit == null) {
-                                    statusText = "对称片：请点选样片内部（半片）"
-                                    return
-                                }
-                                symPieceIds = collectPieceGroupIds(current.entities, hit)
-                                symStage = 2
-                                statusText = "对称片：已选样片「${pieceInfoMap[hit.id]?.name ?: "裁片"}」，请点选一条线作为对称轴"
-                            }
-                            2 -> {
-                                // 点选一条线作为对称轴：优先点线工具(CUSTOM_LINE)画的线，其次任意线/折线段。
-                                val visibleEnts = if (gradedVisibleIds != null)
-                                    current.entities.filter { it.id in gradedVisibleIds } else current.entities
-                                val tolWorld = hitToleranceWorld * 1.5f
-                                val seg = findNearestSegmentAtPoint(pt, visibleEnts, tolWorld)
-                                if (seg == null) {
-                                    statusText = "对称片：请点选一条线（可用点线工具先画对称轴）"
-                                    return
-                                }
-                                symAxisStart = seg.first
-                                symAxisEnd = seg.second
-                                finishSymmetricPiece()
-                            }
-                        }
-                    }
-
                     fun selectPiecePivotAtTap(tapWorld: Pt2D, snapRadiusWorld: Float) {
                         val current = model ?: return
                         // 旋转模式下点选裁片即自动激活，无需先切到“选裁片”
@@ -9518,6 +9484,41 @@ class MainActivity : ComponentActivity() {
                         transformPivot = computeGroupAnchor(merged, wholeGroup)
                         statusText = "对称片完成：沿对称轴镜像出另一半，与原片组成 1 个对称裁片"
                         resetSymPick()
+                    }
+
+                    /** 对称片拾取：stage1 点选样片；stage2 点选一条线作为对称轴（取该线两端点）。
+                     *  放在 resetSymPick / finishSymmetricPiece 之后，避免本地函数前向引用编译错误。 */
+                    fun onSymPickTap(pt: Pt2D, hitToleranceWorld: Float) {
+                        val current = model
+                        if (current == null) { resetSymPick(); return }
+                        when (symStage) {
+                            1 -> {
+                                val visibleEnts = if (gradedVisibleIds != null)
+                                    current.entities.filter { it.id in gradedVisibleIds } else current.entities
+                                val hit = findContainingPieceAtPoint(pt, visibleEnts, hitToleranceWorld)
+                                if (hit == null) {
+                                    statusText = "对称片：请点选样片内部（半片）"
+                                    return
+                                }
+                                symPieceIds = collectPieceGroupIds(current.entities, hit)
+                                symStage = 2
+                                statusText = "对称片：已选样片「${pieceInfoMap[hit.id]?.name ?: "裁片"}」，请点选一条线作为对称轴"
+                            }
+                            2 -> {
+                                // 点选一条线作为对称轴：优先点线工具(CUSTOM_LINE)画的线，其次任意线/折线段。
+                                val visibleEnts = if (gradedVisibleIds != null)
+                                    current.entities.filter { it.id in gradedVisibleIds } else current.entities
+                                val tolWorld = hitToleranceWorld * 1.5f
+                                val seg = findNearestSegmentAtPoint(pt, visibleEnts, tolWorld)
+                                if (seg == null) {
+                                    statusText = "对称片：请点选一条线（可用点线工具先画对称轴）"
+                                    return
+                                }
+                                symAxisStart = seg.first
+                                symAxisEnd = seg.second
+                                finishSymmetricPiece()
+                            }
+                        }
                     }
 
                     /**
