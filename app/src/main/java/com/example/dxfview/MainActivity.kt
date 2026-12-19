@@ -990,6 +990,34 @@ private fun withOwnerPieceId(ent: DxfEntity, pieceId: Int?): DxfEntity = when (e
     is DxfEntity.TextEntity -> ent.copy(ownerPieceId = pieceId)
 }
 
+/** 把一条实体改为虚线（对称轴线约定为虚线）：同步 lineStyle/isInternal/layer。 */
+private fun entityWithDashedLine(ent: DxfEntity): DxfEntity = when (ent) {
+    is DxfEntity.LineEntity -> ent.copy(
+        layer = updateLayerWithStyle(ent.layer, PolylineLineStyle.DASHED),
+        isInternal = true, lineStyle = PolylineLineStyle.DASHED
+    )
+    is DxfEntity.PolylineEntity -> ent.copy(
+        layer = updateLayerWithStyle(ent.layer, PolylineLineStyle.DASHED),
+        isInternal = true, lineStyle = PolylineLineStyle.DASHED
+    )
+    is DxfEntity.ArcEntity -> ent.copy(
+        layer = updateLayerWithStyle(ent.layer, PolylineLineStyle.DASHED),
+        isInternal = true, lineStyle = PolylineLineStyle.DASHED
+    )
+    is DxfEntity.CircleEntity -> ent.copy(
+        layer = updateLayerWithStyle(ent.layer, PolylineLineStyle.DASHED),
+        isInternal = true, lineStyle = PolylineLineStyle.DASHED
+    )
+    else -> ent
+}
+
+/** 布纹线实体：原纸版布纹层(5/7/GRAIN/布纹)或程序生成的 GRAINLINE_ARROW。对称镜像时应跳过，避免一个裁片出现两条布纹线。 */
+private fun isGrainEntity(ent: DxfEntity): Boolean {
+    val layer = ent.layer
+    return layer == "GRAINLINE_ARROW" || layer.contains("GRAINLINE", ignoreCase = true) ||
+        isGrainLayerName(layer)
+}
+
 private fun computeBounds(entities: List<DxfEntity>, includeTexts: Boolean = true): FloatArray {
     var minX = Float.POSITIVE_INFINITY
     var minY = Float.POSITIVE_INFINITY
@@ -1478,7 +1506,8 @@ private fun computeHoleLineIds(entities: List<DxfEntity>): Set<Int> {
     }
     val GRID_N = 256
     val cell = max((gMaxX - gMinX), (gMaxY - gMinY)).coerceAtLeast(1e-3f) / GRID_N
-    fun cellOf(v: Float): Int = floor(((v - gMinX) / cell).toDouble()).toInt().coerceIn(0, GRID_N - 1)
+    // (v - gMinX) 恒非负，toInt() 即向下取整，避免引入 kotlin.math.floor 依赖。
+    fun cellOf(v: Float): Int = (((v - gMinX) / cell).toInt()).coerceIn(0, GRID_N - 1)
     val grid = Array(GRID_N * GRID_N) { ArrayList<Outer>() }
     fun keyOf(gx: Int, gy: Int) = gx * GRID_N + gy
     // 把每个外轮廓登记到其包围盒覆盖的所有格子
@@ -4772,13 +4801,17 @@ private fun distToSegment(p: Pt2D, a: Pt2D, b: Pt2D): Float {
  * 在点击点 pt 附近查找最近的一条线段，返回其两个端点（用于“点选一条线作为对称轴”）。
  * 点线工具图层（CUSTOM_LINE）加权优先，避免在裁片轮廓边上误选。
  */
+/** 命中线段结果：两端点 + 所属实体 id（供对称轴线改虚线用）。 */
+private data class SegmentHit(val a: Pt2D, val b: Pt2D, val entId: Int)
+
 private fun findNearestSegmentAtPoint(
     pt: Pt2D,
     entities: List<DxfEntity>,
     tolerance: Float
-): Pair<Pt2D, Pt2D>? {
+): SegmentHit? {
     var bestA: Pt2D? = null
     var bestB: Pt2D? = null
+    var bestId = -1
     var bestScore = tolerance
     for (ent in entities) {
         if (ent is DxfEntity.TextEntity) continue
@@ -4786,23 +4819,23 @@ private fun findNearestSegmentAtPoint(
         when (ent) {
             is DxfEntity.LineEntity -> {
                 val d = distToSegment(pt, ent.start, ent.end) * weight
-                if (d < bestScore) { bestScore = d; bestA = ent.start; bestB = ent.end }
+                if (d < bestScore) { bestScore = d; bestA = ent.start; bestB = ent.end; bestId = ent.id }
             }
             is DxfEntity.PolylineEntity -> {
                 val pts = ent.points
                 for (i in 0 until pts.size - 1) {
                     val d = distToSegment(pt, pts[i], pts[i + 1]) * weight
-                    if (d < bestScore) { bestScore = d; bestA = pts[i]; bestB = pts[i + 1] }
+                    if (d < bestScore) { bestScore = d; bestA = pts[i]; bestB = pts[i + 1]; bestId = ent.id }
                 }
                 if (ent.closed && pts.size >= 2) {
                     val d = distToSegment(pt, pts.last(), pts.first()) * weight
-                    if (d < bestScore) { bestScore = d; bestA = pts.last(); bestB = pts.first() }
+                    if (d < bestScore) { bestScore = d; bestA = pts.last(); bestB = pts.first(); bestId = ent.id }
                 }
             }
             else -> Unit
         }
     }
-    return if (bestA != null && bestB != null) bestA!! to bestB!! else null
+    return if (bestA != null && bestB != null) SegmentHit(bestA!!, bestB!!, bestId) else null
 }
 
 private fun closestPointOnSegment(p: Pt2D, a: Pt2D, b: Pt2D): Pt2D {
@@ -5393,6 +5426,9 @@ fun CadCanvasView(
     // 对称片拾取激活（选样片/点选对称轴）：onTap 拦截交给 onSymPickTap
     symPickActive: Boolean = false,
     onSymPickTap: (Pt2D, Float) -> Unit = { _, _ -> },
+    // 线分割拾取激活（选裁片→点切割线）：onTap 拦截交给 onSplitPickTap
+    splitPickActive: Boolean = false,
+    onSplitPickTap: (Pt2D, Float) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     var scale by remember { mutableFloatStateOf(1f) }
@@ -5828,7 +5864,7 @@ fun CadCanvasView(
                     }
                 }
             }
-            .pointerInput(model, scale, pan, activeTool, activePieceSubMode, activeLineSubMode, measureSubMode, divideSubMode, selectedPointIndices, showTexts, drawPoints, measureStart, measureEnd, measuredSegments, measuredAreas, showMeasuredLabels, alignPickMode, alignPts, pointToPointPts, lockedPieceGroupIds, activeDrawColor, activeLineThickness, snapEnabled, snapRadiusPx) {
+            .pointerInput(model, scale, pan, activeTool, activePieceSubMode, activeLineSubMode, measureSubMode, divideSubMode, selectedPointIndices, showTexts, drawPoints, measureStart, measureEnd, measuredSegments, measuredAreas, showMeasuredLabels, alignPickMode, alignPts, pointToPointPts, lockedPieceGroupIds, activeDrawColor, activeLineThickness, snapEnabled, snapRadiusPx, symPickActive, splitPickActive) {
                 detectTapGestures(
                     onDoubleTap = { tapPos ->
                         val currentModel = model
@@ -5878,6 +5914,12 @@ fun CadCanvasView(
                         // 对称片拾取：先点选样片，再点选一条线作为对称轴
                         if (symPickActive) {
                             onSymPickTap(rawWorldTap, 30f / max(scale, 1e-4f))
+                            return@detectTapGestures
+                        }
+
+                        // 线分割拾取：先点选裁片，再点选一条线作为切割线，随后弹窗确认是否保留原片
+                        if (splitPickActive) {
+                            onSplitPickTap(rawWorldTap, 24f / max(scale, 1e-4f))
                             return@detectTapGestures
                         }
 
@@ -6156,6 +6198,7 @@ fun CadCanvasView(
                 for (ent in currentModel.entities) {
                     if (!entVisible(ent)) continue
                     if (ent.id !in holeLineIds) continue
+                    if (ent.layer == "PDF_IMPORT") continue // PDF 无镂空语义，内部线不挖空
                     when (ent) {
                         is DxfEntity.CircleEntity -> {
                             val c = worldToScreen(ent.center)
@@ -6187,7 +6230,9 @@ fun CadCanvasView(
                 if (ent is DxfEntity.LineEntity && isGrainLayerName(ent.layer)) continue
                 val isSelected = ent.id == selectedId || (activeTool == CanvasTool.PIECE_TOOL && ent.id in activePieceIds)
                 val customColor = ent.colorArgb?.let { Color(it) }
-                val isHoleLine = ent.id in holeLineIds
+                // PDF 导入线无镂空语义：即使几何上被判为洞线，也不强制红色/实线，
+                // 内部线按普通线显示，避免“内部线生成红色裁片”（截图问题1）。
+                val isHoleLine = ent.id in holeLineIds && ent.layer != "PDF_IMPORT"
 
                 // 尺码分色：实体属于放码组时按所属尺码着色（优先级低于选中/镂空线）
                 val sizeColorOf = currentModel.gradedIdMeta[ent.id]?.let { gradeSizeColors[it.size] }
@@ -6929,14 +6974,18 @@ class MainActivity : ComponentActivity() {
 
                     var showPieceRotateDialog by remember { mutableStateOf(false) }
                     var showPieceFlipDialog by remember { mutableStateOf(false) }
-                    // 线分割：用点线工具画好的折线切开选中裁片
+                    // 线分割：两阶段点选（先点裁片，再点切割线），随后弹窗确认保留原片
                     var showLineSplitDialog by remember { mutableStateOf(false) }
+                    var splitStage by remember { mutableIntStateOf(0) } // 0=空闲 1=点选裁片 2=点选切割线
+                    var splitCutEntId by remember { mutableStateOf<Int?>(null) } // 用户点选的切割线实体 id
 
                     // 对称片交互：0=空闲 1=点选样片 2=点选一条线作为对称轴（取该线两端点）
                     var symStage by remember { mutableIntStateOf(0) }
                     var symPieceIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
                     var symAxisStart by remember { mutableStateOf<Pt2D?>(null) }
                     var symAxisEnd by remember { mutableStateOf<Pt2D?>(null) }
+                    // 对称轴实体 id：完成后把这条线改成虚线（对称轴线约定为虚线）
+                    var symAxisEntId by remember { mutableStateOf<Int?>(null) }
 
                     // 创样片子菜单（把矩形/圆/多边形收纳进来）
                     var showCreatePieceMenu by remember { mutableStateOf(false) }
@@ -9570,6 +9619,7 @@ class MainActivity : ComponentActivity() {
                         symPieceIds = emptySet()
                         symAxisStart = null
                         symAxisEnd = null
+                        symAxisEntId = null
                     }
 
                     /**
@@ -9612,21 +9662,30 @@ class MainActivity : ComponentActivity() {
                             .maxByOrNull { polygonAreaAbs(it.points) }
                         val ownerId = outer?.id ?: srcEnts.first().id
                         val mirroredIds = mutableSetOf<Int>()
-                        val added = srcEnts.map { ent ->
-                            val refl = reflectEntityAboutLine(ent, a, b)
-                            val nid = nextEntityId++
-                            mirroredIds.add(nid)
-                            val withNewId = when (refl) {
-                                is DxfEntity.LineEntity -> refl.copy(id = nid)
-                                is DxfEntity.PolylineEntity -> refl.copy(id = nid)
-                                is DxfEntity.CircleEntity -> refl.copy(id = nid)
-                                is DxfEntity.ArcEntity -> refl.copy(id = nid)
-                                is DxfEntity.TextEntity -> refl.copy(id = nid)
+                        // 布纹线不参与镜像：对称后仍是一个裁片，只需一条布纹线，
+                        // 镜像出第二条会造成同一裁片两条布纹线（截图问题2）。
+                        val added = buildList {
+                            for (ent in srcEnts) {
+                                if (isGrainEntity(ent)) continue
+                                val refl = reflectEntityAboutLine(ent, a, b)
+                                val nid = nextEntityId++
+                                mirroredIds.add(nid)
+                                val withNewId = when (refl) {
+                                    is DxfEntity.LineEntity -> refl.copy(id = nid)
+                                    is DxfEntity.PolylineEntity -> refl.copy(id = nid)
+                                    is DxfEntity.CircleEntity -> refl.copy(id = nid)
+                                    is DxfEntity.ArcEntity -> refl.copy(id = nid)
+                                    is DxfEntity.TextEntity -> refl.copy(id = nid)
+                                }
+                                // 与原片共用 ownerPieceId → 逻辑上是同一个对称裁片
+                                add(withOwnerPieceId(withNewId, ownerId))
                             }
-                            // 与原片共用 ownerPieceId → 逻辑上是同一个对称裁片
-                            withOwnerPieceId(withNewId, ownerId)
                         }
-                        val merged = current.entities + added
+                        // 对称轴线改为虚线：把用户点选作轴的那条实体统一设为虚线（截图问题2）。
+                        val axisId = symAxisEntId
+                        val merged = (current.entities + added).map { e ->
+                            if (axisId != null && e.id == axisId) entityWithDashedLine(e) else e
+                        }
                         val bb = computeBounds(merged)
                         commitModelChange(current.copy(entities = merged, minX = bb[0], minY = bb[1], maxX = bb[2], maxY = bb[3]))
                         allInitialEntities = merged.associateBy { it.id }
@@ -9671,9 +9730,51 @@ class MainActivity : ComponentActivity() {
                                     statusText = "对称片：请点选一条线（可用点线工具先画对称轴）"
                                     return
                                 }
-                                symAxisStart = seg.first
-                                symAxisEnd = seg.second
+                                symAxisStart = seg.a
+                                symAxisEnd = seg.b
+                                symAxisEntId = if (seg.entId >= 0) seg.entId else null
                                 finishSymmetricPiece()
+                            }
+                        }
+                    }
+
+                    fun resetSplitPick() {
+                        splitStage = 0
+                        splitCutEntId = null
+                    }
+
+                    /**
+                     * 线分割拾取：stage1 点选要切开的裁片（自动选中），stage2 点选一条线作为切割线，
+                     * 点线后弹出“是否保留原片”的确认框。放在 onSymPickTap 之后避免前向引用。
+                     */
+                    fun onSplitPickTap(pt: Pt2D, hitToleranceWorld: Float) {
+                        val current = model
+                        if (current == null) { resetSplitPick(); return }
+                        val visibleEnts = if (gradedVisibleIds != null)
+                            current.entities.filter { it.id in gradedVisibleIds } else current.entities
+                        when (splitStage) {
+                            1 -> {
+                                val hit = findContainingPieceAtPoint(pt, visibleEnts, hitToleranceWorld * 1.2f)
+                                if (hit == null) {
+                                    statusText = "线分割：请点选要切开的裁片内部"
+                                    return
+                                }
+                                // 点选即自动选中该裁片（组）
+                                val grp = collectPieceGroupIds(current.entities, hit)
+                                selectedOuterPieceIds = setOf(hit.id)
+                                lockedPieceGroupIds = grp
+                                selectedId = hit.id
+                                splitStage = 2
+                                statusText = "线分割：已选中裁片，请点选一条线作为切割线"
+                            }
+                            2 -> {
+                                val seg = findNearestSegmentAtPoint(pt, visibleEnts, hitToleranceWorld * 1.5f)
+                                if (seg == null || seg.entId < 0) {
+                                    statusText = "线分割：请点选一条线（可用点线工具先画切割线）"
+                                    return
+                                }
+                                splitCutEntId = seg.entId
+                                showLineSplitDialog = true
                             }
                         }
                     }
@@ -9685,10 +9786,9 @@ class MainActivity : ComponentActivity() {
                      * - keepOriginal=false 时删除原裁片整组，=true 时保留原片；
                      * - 切割线本身在分割后删除（已完成使命）。
                      */
-                    fun splitSelectedPieceByLine(keepOriginal: Boolean) {
+                    fun splitSelectedPieceByLine(keepOriginal: Boolean, preferCutId: Int? = null) {
                         val current = model ?: return
-                        // 1) 切割线：任意一条开放线（点线工具画的优先，其次是裁片内部线/开放折线/直线），
-                        //    取最近生成的一条。不再局限于 CUSTOM_LINE 图层画的折线。
+                        // 1) 切割线：优先用用户点选的那条线（preferCutId），否则回退到最新开放线。
                         val openLineIds: List<Pair<Int, List<Pt2D>>> = buildList {
                             current.entities.forEach { e ->
                                 when (e) {
@@ -9700,12 +9800,13 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
-                        // 优先点线工具层(CUSTOM_LINE)的最新一条，其次取任意开放线中 id 最新的一条
-                        val cutPick: Pair<Int, List<Pt2D>>? =
-                            current.entities.filterIsInstance<DxfEntity.PolylineEntity>()
+                        val cutPick: Pair<Int, List<Pt2D>>? = when {
+                            preferCutId != null -> openLineIds.firstOrNull { it.first == preferCutId }
+                            else -> current.entities.filterIsInstance<DxfEntity.PolylineEntity>()
                                 .filter { it.layer.startsWith("CUSTOM_LINE") && !it.closed && it.points.size >= 2 }
                                 .maxByOrNull { it.id }?.let { ce -> ce.id to ce.points }
                                 ?: openLineIds.maxByOrNull { it.first }
+                        }
                         if (cutPick == null) {
                             statusText = "线分割：请先画一条开放切割线，或用点线工具画一条穿过裁片的线"
                             return
@@ -10535,12 +10636,12 @@ class MainActivity : ComponentActivity() {
                         val targetReady = selectedOuterPieceIds.isNotEmpty() ||
                             (model?.entities?.firstOrNull { it.id == selectedId } is DxfEntity.PolylineEntity)
                         AppDialog(
-                            onDismissRequest = { showLineSplitDialog = false },
+                            onDismissRequest = { showLineSplitDialog = false; resetSplitPick() },
                             title = { Text("线分割裁片") },
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(
-                                        "把当前选中的裁片沿一条线切成两块新裁片。可先用「选裁片」点一下要切的裁片；切割线可用点线工具画的线，也可直接选裁片内部已有的线。",
+                                        "已点选裁片与切割线：把该裁片沿刚点选的线切成两块新裁片。请选择是否保留原裁片。",
                                         fontSize = 13.sp
                                     )
                                     Text(
@@ -10560,7 +10661,8 @@ class MainActivity : ComponentActivity() {
                                         enabled = cutLineReady && targetReady,
                                         onClick = {
                                             showLineSplitDialog = false
-                                            splitSelectedPieceByLine(keepOriginal = true)
+                                            splitSelectedPieceByLine(keepOriginal = true, preferCutId = splitCutEntId)
+                                            resetSplitPick()
                                         }
                                     ) {
                                         Text("保留原片")
@@ -10569,7 +10671,8 @@ class MainActivity : ComponentActivity() {
                                         enabled = cutLineReady && targetReady,
                                         onClick = {
                                             showLineSplitDialog = false
-                                            splitSelectedPieceByLine(keepOriginal = false)
+                                            splitSelectedPieceByLine(keepOriginal = false, preferCutId = splitCutEntId)
+                                            resetSplitPick()
                                         }
                                     ) {
                                         Text("不保留")
@@ -10577,7 +10680,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             dismissButton = {
-                                TextButton(onClick = { showLineSplitDialog = false }) {
+                                TextButton(onClick = { showLineSplitDialog = false; resetSplitPick() }) {
                                     Text("取消")
                                 }
                             }
@@ -12257,7 +12360,9 @@ class MainActivity : ComponentActivity() {
                             gradeModeActive = gradePointMode || gradeLineMode,
                             onGradeTap = { pt -> handleGradeTap(pt) },
                             symPickActive = symStage > 0,
-                            onSymPickTap = { pt, tol -> onSymPickTap(pt, tol) }
+                            onSymPickTap = { pt, tol -> onSymPickTap(pt, tol) },
+                            splitPickActive = splitStage > 0,
+                            onSplitPickTap = { pt, tol -> onSplitPickTap(pt, tol) }
                         )
 
                         // 顶部工具栏：打开 / 单位 / 居中 / 另存
@@ -12830,15 +12935,11 @@ class MainActivity : ComponentActivity() {
                                     activeColor = Color(0xFF7C3AED),
                                     enabled = model != null,
                                     onClick = {
-                                        // 未选中裁片时先切到"选裁片"，点一下裁片即自动选中；已选中则弹窗确认。
-                                        val hasTarget = selectedOuterPieceIds.isNotEmpty() ||
-                                            (model?.entities?.firstOrNull { it.id == selectedId } is DxfEntity.PolylineEntity)
-                                        if (!hasTarget) {
-                                            activePieceSubMode = PieceToolSubMode.SELECT_PIECE
-                                            statusText = "线分割：请点选要切开的裁片（点一下即自动选中），再点「线分割」"
-                                        } else {
-                                            showLineSplitDialog = true
-                                        }
+                                        // 两阶段点选：先点选要切开的裁片（自动选中），再点一条切割线，随后弹窗确认。
+                                        splitStage = 1
+                                        splitCutEntId = null
+                                        activePieceSubMode = PieceToolSubMode.SELECT_PIECE
+                                        statusText = "线分割 [1/2]：请点选要切开的裁片（点一下即自动选中）"
                                     }
                                 )
 
