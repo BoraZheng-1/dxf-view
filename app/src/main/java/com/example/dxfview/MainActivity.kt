@@ -4136,9 +4136,15 @@ private object DxfParser {
         out: OutputStream,
         includePieceFill: Boolean = false,
         fillAlpha: Float = 0.40f,
-        pieceFillColorMap: Map<Int, Color> = emptyMap()
+        pieceFillColorMap: Map<Int, Color> = emptyMap(),
+        visibleIds: Set<Int>? = null
     ) {
-        val b = computeBounds(model.entities, includeTexts = false)
+        // 与屏幕所见一致：只导出当前可见实体集（全码仅基码一套）。
+        // 全码文件若把 10 个尺码全部绘制，包围盒会横跨上万单位，生成超大页面导致 PDF 损坏/无法打开。
+        val drawEntities = if (visibleIds != null) {
+            model.entities.filter { it.id in visibleIds }
+        } else model.entities
+        val b = computeBounds(drawEntities, includeTexts = false)
         val minX = b[0]
         val minY = b[1]
         val maxX = b[2]
@@ -4146,9 +4152,21 @@ private object DxfParser {
 
         val mmPerUnit = unit.mmFactor
         val marginMm = 15f
-        val widthMm = max((maxX - minX) * mmPerUnit + marginMm * 2f, 50f)
-        val heightMm = max((maxY - minY) * mmPerUnit + marginMm * 2f, 50f)
+        var widthMm = max((maxX - minX) * mmPerUnit + marginMm * 2f, 50f)
+        var heightMm = max((maxY - minY) * mmPerUnit + marginMm * 2f, 50f)
         val mmToPt = 72.0 / 25.4
+
+        // 页面尺寸安全上限：PDF 单页超过约 14400pt 时多数阅读器无法打开，
+        // 且 Android PdfDocument 渲染超大页面易 OOM。超出则等比缩小页面与图形（保持比例）。
+        val maxPagePt = 12000
+        val rawW = widthMm * mmToPt
+        val rawH = heightMm * mmToPt
+        val shrink = max(1.0, max(rawW / maxPagePt, rawH / maxPagePt))
+        if (shrink > 1.0) {
+            widthMm /= shrink.toFloat()
+            heightMm /= shrink.toFloat()
+        }
+        val contentScale = (1.0 / shrink).toFloat()
 
         val pageWidthPt = max((widthMm * mmToPt).toInt(), 72)
         val pageHeightPt = max((heightMm * mmToPt).toInt(), 72)
@@ -4180,12 +4198,14 @@ private object DxfParser {
             pathEffect = DashPathEffect(floatArrayOf(5f, 3f), 0f)
         }
 
-        val originXMm = marginMm - minX * mmPerUnit
-        val originYMm = marginMm + maxY * mmPerUnit
+        // contentScale 在页面超限时 <1，等比缩小图形使其完整落在安全页面内
+        val originXMm = (marginMm - minX * mmPerUnit) * contentScale
+        val originYMm = (marginMm + maxY * mmPerUnit) * contentScale
+        val effMmPerUnit = mmPerUnit * contentScale
 
         fun toPt(pt: Pt2D): Pair<Float, Float> {
-            val xPt = ((originXMm + pt.x * mmPerUnit) * mmToPt).toFloat()
-            val yPt = ((originYMm - pt.y * mmPerUnit) * mmToPt).toFloat()
+            val xPt = ((originXMm + pt.x * effMmPerUnit) * mmToPt).toFloat()
+            val yPt = ((originYMm - pt.y * effMmPerUnit) * mmToPt).toFloat()
             return xPt to yPt
         }
 
@@ -4193,7 +4213,7 @@ private object DxfParser {
             val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL
             }
-            for (ent in model.entities) {
+            for (ent in drawEntities) {
                 val mapped = pieceFillColorMap[ent.id]
                 if (ent is DxfEntity.PolylineEntity && ent.points.size >= 3 && isOuterSolidEntity(ent)) {
                     val baseColor = (mapped ?: PIECE_FILL_PALETTE_BASE[0]).copy(alpha = fillAlpha)
@@ -4227,7 +4247,7 @@ private object DxfParser {
             return if (ent.isInternal) dashPaint else basePaint
         }
 
-        for (ent in model.entities) {
+        for (ent in drawEntities) {
             val p = paintFor(ent)
             if (ent is DxfEntity.PolylineEntity && ent.showShadow && ent.shadowPoints.size >= 2) {
                 val sPath = android.graphics.Path()
@@ -4262,12 +4282,12 @@ private object DxfParser {
                 }
                 is DxfEntity.CircleEntity -> {
                     val (cx, cy) = toPt(ent.center)
-                    val rPt = (ent.radius * mmPerUnit * mmToPt).toFloat()
+                    val rPt = (ent.radius * effMmPerUnit * mmToPt).toFloat()
                     canvas.drawCircle(cx, cy, rPt, p)
                 }
                 is DxfEntity.ArcEntity -> {
                     val (cx, cy) = toPt(ent.center)
-                    val rPt = (ent.radius * mmPerUnit * mmToPt).toFloat()
+                    val rPt = (ent.radius * effMmPerUnit * mmToPt).toFloat()
                     val sweep = (ent.endAngleDeg - ent.startAngleDeg).let { diff ->
                         val norm = diff % 360f
                         if (norm <= 0f) norm + 360f else norm
@@ -9291,7 +9311,8 @@ class MainActivity : ComponentActivity() {
                                         out = os,
                                         includePieceFill = showPieceColorFill,
                                         fillAlpha = pieceFillAlpha,
-                                        pieceFillColorMap = pieceFillColorMap
+                                        pieceFillColorMap = pieceFillColorMap,
+                                        visibleIds = gradedVisibleIds
                                     )
                                 }
                                 statusText = "已另存 1:1 比例 PDF (${currentUnit.label})"
