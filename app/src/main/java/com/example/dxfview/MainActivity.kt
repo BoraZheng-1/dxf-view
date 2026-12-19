@@ -1424,6 +1424,130 @@ private fun isInnerHoleLine(ent: DxfEntity, entities: List<DxfEntity>): Boolean 
     }
 }
 
+/**
+ * [性能] 一次性批量算出所有"洞线/内部闭合实线"的 id 集合，语义与逐条调用
+ * [isInnerHoleLine] 完全一致，但用网格空间索引把 O(n²) 降为近似 O(n)。
+ *
+ * 背景：PDF 导入会提取出数千条闭合折线（实测样本 4116 条）。原渲染路径
+ * `entities.filter { isInnerHoleLine(it, entities) }` 对每条都遍历全部实体，
+ * 每条候选又重复 computeBounds/cleanClosedPolygonVertices/polygonAreaAbs，
+ * 相当于上千万次带内存分配的重计算跑在组合重组/打开回调的主线程，界面卡死数分钟。
+ *
+ * 做法：先把所有"合法外轮廓候选"预计算包围盒/清洗顶点/面积各一次，按包围盒
+ * 落入的网格桶建索引；判定某实体时只查它自身包围盒覆盖的桶，命中集合远小于 n。
+ */
+private fun computeHoleLineIds(entities: List<DxfEntity>): Set<Int> {
+    if (entities.size < 2) return emptySet()
+
+    // 候选外轮廓：必须是实线、非缝份、非内部标记、闭合且点数>=3（与 isInnerHoleLine 内外层判定一致）
+    data class Outer(
+        val id: Int,
+        val pts: List<Pt2D>,
+        val b: FloatArray,
+        val area: Float
+    )
+    val outers = ArrayList<Outer>(entities.size)
+    for (e in entities) {
+        if (e !is DxfEntity.PolylineEntity || e.points.size < 3 || !isOuterSolidEntity(e)) continue
+        val clean = cleanClosedPolygonVertices(e.points)
+        if (clean.size < 3) continue
+        // computeBounds(listOf(e)) 的等价快速实现（只含该折线自身的点与控制点）
+        var minX = Float.POSITIVE_INFINITY; var minY = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY
+        fun inc(p: Pt2D) {
+            if (p.x.isFinite() && p.y.isFinite()) {
+                if (p.x < minX) minX = p.x; if (p.y < minY) minY = p.y
+                if (p.x > maxX) maxX = p.x; if (p.y > maxY) maxY = p.y
+            }
+        }
+        for (p in e.points) inc(p)
+        for (p in e.controlPoints) inc(p)
+        e.centerPoint?.let(::inc)
+        if (!minX.isFinite()) continue
+        outers.add(Outer(e.id, e.points, floatArrayOf(minX, minY, maxX, maxY), polygonAreaAbs(clean)))
+    }
+    if (outers.isEmpty()) return emptySet()
+
+    // 网格索引：单元格边长 = 全体包围盒全局跨度 / GRID_N，使网格总数恒定（≈GRID_N²），
+    // 单条轮廓最多占 GRID_N² 格，杜绝"某条超大轮廓按平均 cell 塌进上万格"的桶爆炸。
+    var gMinX = Float.POSITIVE_INFINITY; var gMinY = Float.POSITIVE_INFINITY
+    var gMaxX = Float.NEGATIVE_INFINITY; var gMaxY = Float.NEGATIVE_INFINITY
+    for (o in outers) {
+        if (o.b[0] < gMinX) gMinX = o.b[0]; if (o.b[1] < gMinY) gMinY = o.b[1]
+        if (o.b[2] > gMaxX) gMaxX = o.b[2]; if (o.b[3] > gMaxY) gMaxY = o.b[3]
+    }
+    val GRID_N = 256
+    val cell = max((gMaxX - gMinX), (gMaxY - gMinY)).coerceAtLeast(1e-3f) / GRID_N
+    fun cellOf(v: Float): Int = floor(((v - gMinX) / cell).toDouble()).toInt().coerceIn(0, GRID_N - 1)
+    val grid = Array(GRID_N * GRID_N) { ArrayList<Outer>() }
+    fun keyOf(gx: Int, gy: Int) = gx * GRID_N + gy
+    // 把每个外轮廓登记到其包围盒覆盖的所有格子
+    for (o in outers) {
+        val gx0 = cellOf(o.b[0]); val gx1 = cellOf(o.b[2])
+        val gy0 = cellOf(o.b[1]); val gy1 = cellOf(o.b[3])
+        for (gx in gx0..gx1) for (gy in gy0..gy1) {
+            grid[keyOf(gx, gy)].add(o)
+        }
+    }
+
+    val holeIds = HashSet<Int>()
+    for (ent in entities) {
+        // 与 isInnerHoleLine 前置条件一致
+        if (ent.lineStyle != PolylineLineStyle.SOLID) continue
+        val samples: List<Pt2D>
+        val entPts: List<Pt2D>
+        when (ent) {
+            is DxfEntity.PolylineEntity -> {
+                if (!ent.closed || ent.points.size < 3) continue
+                val hp = cleanClosedPolygonVertices(ent.points)
+                if (hp.size < 3) continue
+                samples = entitySamplePoints(ent)
+                entPts = hp
+            }
+            is DxfEntity.CircleEntity -> {
+                val r = abs(ent.radius)
+                if (r <= 1e-5f) continue
+                samples = (0 until 24).map { i ->
+                    val a = (i * 2.0 * PI / 24.0).toFloat()
+                    Pt2D((ent.center.x + r * cos(a)).toFloat(), (ent.center.y + r * sin(a)).toFloat())
+                }
+                entPts = samples
+            }
+            else -> continue
+        }
+        if (samples.isEmpty()) continue
+        var sbMinX = Float.POSITIVE_INFINITY; var sbMinY = Float.POSITIVE_INFINITY
+        var sbMaxX = Float.NEGATIVE_INFINITY; var sbMaxY = Float.NEGATIVE_INFINITY
+        for (p in samples) {
+            if (p.x < sbMinX) sbMinX = p.x; if (p.y < sbMinY) sbMinY = p.y
+            if (p.x > sbMaxX) sbMaxX = p.x; if (p.y > sbMaxY) sbMaxY = p.y
+        }
+        val entArea = if (entPts.size >= 3) polygonAreaAbs(entPts) else 0f
+
+        // 只查自身包围盒覆盖的格子里的候选，避免全表扫描
+        val gx0 = cellOf(sbMinX); val gx1 = cellOf(sbMaxX)
+        val gy0 = cellOf(sbMinY); val gy1 = cellOf(sbMaxY)
+        var isHole = false
+        outerLoop@ for (gx in gx0..gx1) for (gy in gy0..gy1) {
+            val bucket = grid[keyOf(gx, gy)]
+            for (o in bucket) {
+                if (o.id == ent.id) continue
+                val b = o.b
+                if (sbMinX < b[0] - 1e-3f || sbMinY < b[1] - 1e-3f ||
+                    sbMaxX > b[2] + 1e-3f || sbMaxY > b[3] + 1e-3f
+                ) continue
+                if (o.area > 1e-3f && entArea > o.area * 0.55f) continue
+                if (samples.count { p -> isPointInsidePolygon(p, o.pts) } * 2 >= samples.size) {
+                    isHole = true
+                    break@outerLoop
+                }
+            }
+        }
+        if (isHole) holeIds.add(ent.id)
+    }
+    return holeIds
+}
+
 /** 原纸版布纹线图层：5/7 或名称含 GRAIN/布纹/WEFT/WARP。布纹识别与"不作为实线绘制"共用同一判定。 */
 private fun isGrainLayerName(layer: String): Boolean {
     val up = layer.uppercase(Locale.ROOT)
@@ -5369,7 +5493,7 @@ fun CadCanvasView(
     // pieceOuterIds=真正独立裁片外轮廓（排除被更大裁片包住的内部线）。
     val holeLineIds: Set<Int> = remember(model) {
         val m = model ?: return@remember emptySet()
-        m.entities.filter { isInnerHoleLine(it, m.entities) }.map { it.id }.toSet()
+        computeHoleLineIds(m.entities)
     }
     val pieceOuterIds: Set<Int> = remember(model, holeLineIds) {
         val m = model ?: return@remember emptySet()
@@ -9831,7 +9955,11 @@ class MainActivity : ComponentActivity() {
                                         fitCounter++
                                         seamSwapUndo.clear()
                                         seamSwapEdgeUndo.clear()
-                                        initGradedAndPieceInfo(unitModel)
+                                        // PDF 只解析矢量路径、不含文字元数据/放码组，原 initGradedAndPieceInfo
+                                        // 对它只会产出空的 pieceInfoMap，却要对每条折线跑 O(n²) 的 isPieceOuter
+                                        // （实测样本 4116 条 → 上千万次重计算卡死主线程）。这里直接重置状态即可。
+                                        gradedBaseSize = null
+                                        pieceInfoMap = emptyMap()
                                         importedBaseOnly = false
                                         statusText = if (unitModel.entities.isEmpty()) {
                                             "PDF 未提取到矢量线条（可能是扫描件/纯文字 PDF，或页面被栅格化）"
