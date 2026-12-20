@@ -5414,10 +5414,11 @@ private object DxfParser {
             color = android.graphics.Color.DKGRAY
             style = Paint.Style.STROKE
             strokeWidth = 0.65f
-            // [导出虚线] 缝份外框 + 内部线按服装纸样约定画成虚线，净样内框保持实线。
-            // 长划/小间隔，Skia 即使把 dash 展平成段，段也足够长；导入端
-            // applyPdfDxfRoles 已按颜色角色(PDF_NET/PDF_SEAM)分组拼接，可正确拼回。
-            pathEffect = DashPathEffect(floatArrayOf(8f, 4f), 0f)
+            // [导出改实线] 缝份外框/内部线一律画成连续实线，不再用 DashPathEffect。
+            // 原因：Skia 导出 PDF 时会把虚线展平成大量填充小矩形，导入端拼回时极易
+            // 产生"断线 + 满屏端点圆点"。改为实线后文件里只有连续 stroke 路径；
+            // 导入端 applyPdfDxfRoles 依据颜色角色把深灰(DKGRAY)重建为外框虚线/内部
+            // 线虚线、黑色重建为净样实线——即"导出实线、导入恢复实虚线"。
         }
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = android.graphics.Color.BLACK
@@ -5427,7 +5428,7 @@ private object DxfParser {
             color = android.graphics.Color.parseColor("#C084FC")
             style = Paint.Style.STROKE
             strokeWidth = 1.1f
-            pathEffect = DashPathEffect(floatArrayOf(6f, 4f), 0f)
+            // [导出改实线] 影子线同样画成连续实线，避免 Skia 展平成碎矩形。
         }
 
         // contentScale 在页面超限时 <1，等比缩小图形使其完整落在安全页面内
@@ -5474,11 +5475,8 @@ private object DxfParser {
                     strokeWidth = ((customW ?: 2.2f) * 0.45f).coerceAtLeast(0.75f)
                     strokeCap = Paint.Cap.ROUND
                     strokeJoin = Paint.Join.ROUND
-                    // [导出虚线] 自定义颜色的线若本就是虚线(如绿色对称轴/内部线)，导出也保持虚线，
-                    // 净样实线(isInternal=false + SOLID)不受影响，仍为实线。
-                    if (ent.lineStyle == PolylineLineStyle.DASHED || ent.isInternal) {
-                        pathEffect = DashPathEffect(floatArrayOf(8f, 4f), 0f)
-                    }
+                    // [导出改实线] 自定义颜色的线也统一画成连续实线，不设 DashPathEffect，
+                    // 避免 Skia 展平虚线为碎矩形；导入端按颜色/角色恢复虚线样式。
                 }
             }
             return if (ent.isInternal) dashPaint else basePaint
@@ -5833,7 +5831,8 @@ private fun resolveMeasuredSegmentPath(seg: MeasuredSegmentRef, entities: List<D
 private fun findNearestSegment(
     worldPt: Pt2D,
     entities: List<DxfEntity>,
-    maxDist: Float
+    maxDist: Float,
+    wholeCurve: Boolean = false
 ): MeasuredSegmentRef? {
     var bestRef: MeasuredSegmentRef? = null
     var bestDist = maxDist
@@ -5855,7 +5854,8 @@ private fun findNearestSegment(
             }
             is DxfEntity.PolylineEntity -> {
                 if (ent.points.size >= 2) {
-                    // 需求3：线长按「段」测量——点击靠近哪一段就测那一段，而不是整条周长。
+                    // 先用逐段最近距离做命中判定；测量线长(wholeCurve=true)时按端点到端点整条线返回，
+                    // 其余按段（等分/选边等场景）保持原行为。
                     var segIdx = -1
                     var minSegDist = Float.POSITIVE_INFINITY
                     for (i in 0 until ent.points.size - 1) {
@@ -5868,16 +5868,28 @@ private fun findNearestSegment(
                     }
                     if (segIdx >= 0 && minSegDist < bestDist) {
                         bestDist = minSegDist
-                        val p1 = ent.points[segIdx]
-                        val p2 = ent.points[(segIdx + 1) % ent.points.size]
-                        bestRef = MeasuredSegmentRef(
-                            entityId = ent.id,
-                            segIndex = segIdx,
-                            pathPoints = listOf(p1, p2),
-                            length = hypot(p2.x - p1.x, p2.y - p1.y),
-                            labelPrefix = "线长 ",
-                            isWholeCurve = false
-                        )
+                        if (wholeCurve) {
+                            // [测量整条] 端点到端点为一条完整的线：返回整条折线，长度=全长
+                            bestRef = MeasuredSegmentRef(
+                                entityId = ent.id,
+                                segIndex = -1,
+                                pathPoints = buildWholePolylinePath(ent.points, ent.closed),
+                                length = polylineLength(ent.points, ent.closed),
+                                labelPrefix = "线长 ",
+                                isWholeCurve = true
+                            )
+                        } else {
+                            val p1 = ent.points[segIdx]
+                            val p2 = ent.points[(segIdx + 1) % ent.points.size]
+                            bestRef = MeasuredSegmentRef(
+                                entityId = ent.id,
+                                segIndex = segIdx,
+                                pathPoints = listOf(p1, p2),
+                                length = hypot(p2.x - p1.x, p2.y - p1.y),
+                                labelPrefix = "线长 ",
+                                isWholeCurve = false
+                            )
+                        }
                     }
                 }
             }
@@ -6157,7 +6169,8 @@ fun CadCanvasView(
     onSelectPiecePivotByTap: (Pt2D, Float) -> Unit,
     onSeamAllowanceTap: (Pt2D, Float) -> Unit,
     onDoubleTapDialogPrompt: (Pt2D) -> Unit,
-    onSelectEntity: (Int) -> Unit,
+    onSelectEntity: (Int, Int) -> Unit,
+    selectedSegIndex: Int,
     showTexts: Boolean,
     showPieceColorFill: Boolean,
     pieceFillAlpha: Float,
@@ -6768,6 +6781,8 @@ fun CadCanvasView(
                                     onMeasurePoint(snapped, hitSnap)
                                 }
                                 MeasureSubMode.LINE -> {
+                                    // [按段测量] 相邻两个端点之间就是一条整线：点中哪段测哪段（端点到端点）。
+                                    // 上一版误改成整圈(wholeCurve=true)，按用户定义回退为按段。
                                     val segHit = findNearestSegment(rawWorldTap, currentModel.entities, hitToleranceWorld)
                                     if (segHit != null) {
                                         onMeasureSegmentClick(segHit)
@@ -6877,10 +6892,12 @@ fun CadCanvasView(
                         }
 
                         var bestId = -1
+                        var bestSegIdx = -1
                         var bestDist = hitToleranceWorld
 
                         for (ent in currentModel.entities) {
                             if (ent is DxfEntity.TextEntity && !showTexts) continue
+                            var entSegIdx = -1
                             val d = when (ent) {
                                 is DxfEntity.LineEntity -> distToSegment(rawWorldTap, ent.start, ent.end)
                                 is DxfEntity.PolylineEntity -> {
@@ -6889,16 +6906,12 @@ fun CadCanvasView(
                                     } else {
                                         var minSegDist = Float.POSITIVE_INFINITY
                                         for (i in 0 until ent.points.size - 1) {
-                                            minSegDist = min(
-                                                minSegDist,
-                                                distToSegment(rawWorldTap, ent.points[i], ent.points[i + 1])
-                                            )
+                                            val sd = distToSegment(rawWorldTap, ent.points[i], ent.points[i + 1])
+                                            if (sd < minSegDist) { minSegDist = sd; entSegIdx = i }
                                         }
                                         if (ent.closed) {
-                                            minSegDist = min(
-                                                minSegDist,
-                                                distToSegment(rawWorldTap, ent.points.last(), ent.points.first())
-                                            )
+                                            val sd = distToSegment(rawWorldTap, ent.points.last(), ent.points.first())
+                                            if (sd < minSegDist) { minSegDist = sd; entSegIdx = ent.points.size - 1 }
                                         }
                                         minSegDist
                                     }
@@ -6917,10 +6930,12 @@ fun CadCanvasView(
                             if (d < bestDist) {
                                 bestDist = d
                                 bestId = ent.id
+                                // [按段选线] 记录命中折线的段索引；非折线实体为 -1（整条）
+                                bestSegIdx = if (ent is DxfEntity.PolylineEntity) entSegIdx else -1
                             }
                         }
 
-                        onSelectEntity(bestId)
+                        onSelectEntity(bestId, bestSegIdx)
                     }
                 )
             }
@@ -7168,7 +7183,20 @@ fun CadCanvasView(
                             activeLineSubMode == LineToolSubMode.REMOVE_BY_TAP)
                     ) {
                         val handles = if (ent.controlPoints.isNotEmpty()) ent.controlPoints else ent.points
-                        handles.forEachIndexed { idx, hp ->
+                        // [按段选线] SELECT_LINE 且命中某段时，只高亮该段两端点（相邻两端点=一条整线），
+                        // 不再把整圈所有控制点都点亮。其它子模式(移点/加点/删点)仍需全部控制点。
+                        // 闭合折线的最后一段(末点→首点)索引 = size-1，也纳入。
+                        val lastSegOk = ent.closed && selectedSegIndex == ent.points.size - 1
+                        val onlySeg = activeLineSubMode == LineToolSubMode.SELECT_LINE &&
+                            (selectedSegIndex in 0 until ent.points.size - 1 || lastSegOk)
+                        if (onlySeg) {
+                            val s1 = worldToScreen(ent.points[selectedSegIndex])
+                            val s2 = worldToScreen(ent.points[(selectedSegIndex + 1) % ent.points.size])
+                            for (sp in listOf(s1, s2)) {
+                                drawCircle(color = Color(0xFFFACC15), radius = 13f, center = sp)
+                                drawCircle(color = Color(0xFFE5E7EB), radius = 5f, center = sp)
+                            }
+                        } else handles.forEachIndexed { idx, hp ->
                             val sp = worldToScreen(hp)
                             val isMultiChosen = activeLineSubMode == LineToolSubMode.MOVE_POINTS && idx in selectedPointIndices
                             val isAct = idx == activeControlIdx || idx == selectedControlIdxForArc || isMultiChosen
@@ -7753,6 +7781,9 @@ class MainActivity : ComponentActivity() {
                     var currentBaseFileName by remember { mutableStateOf("pattern") }
 
                     var selectedId by remember { mutableIntStateOf(-1) }
+                    // [按段选线] 点线工具选线时记录点中的折线段索引：-1=整条/非折线，>=0=points 的第几段。
+                    // 用户定义：相邻两个端点之间就是一条整线，选/复制/测都以这段为单位。
+                    var selectedSegIndex by remember { mutableIntStateOf(-1) }
                     var selectedOuterPieceIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
                     var lockedPieceGroupIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
                     var activePieceSubMode by remember { mutableStateOf(PieceToolSubMode.SELECT_PIECE) }
@@ -10001,17 +10032,39 @@ class MainActivity : ComponentActivity() {
                             return
                         }
                         val src = current.entities.firstOrNull { it.id == selectedId } ?: return
-                        // 裁片轮廓请用「复制裁片」，避免复制出一个孤立轮廓
-                        if (isOuterSolidEntity(src)) {
-                            statusText = "这是裁片轮廓，请用「复制裁片」复制整片"
-                            return
-                        }
+                        // [按段复制] 用户定义：两个端点间就是一条整线。点线工具选中折线的某一段时，
+                        // 只把那一段（相邻两端点）作为一条新线段复制，而不是整条折线/整个周长。
+                        // 非点线工具、非折线、或没有有效段索引时，复制整条实体（保持原行为）。
+                        val segValid = src is DxfEntity.PolylineEntity &&
+                            (selectedSegIndex in 0 until src.points.size - 1 ||
+                                (src.closed && selectedSegIndex == src.points.size - 1))
+                        val base: DxfEntity = if (
+                            activeTool == CanvasTool.POINT_LINE_TOOL &&
+                            activeLineSubMode == LineToolSubMode.SELECT_LINE &&
+                            segValid && src is DxfEntity.PolylineEntity
+                        ) {
+                            val p1 = src.points[selectedSegIndex]
+                            val p2 = src.points[(selectedSegIndex + 1) % src.points.size]
+                            DxfEntity.LineEntity(
+                                id = nextEntityId++,
+                                layer = src.layer,
+                                start = p1,
+                                end = p2,
+                                isInternal = src.isInternal,
+                                colorArgb = src.colorArgb,
+                                dxfColorIndex = src.dxfColorIndex,
+                                sourceZipEntry = src.sourceZipEntry,
+                                lineStyle = src.lineStyle,
+                                strokeWidthPx = src.strokeWidthPx,
+                                ownerPieceId = src.ownerPieceId
+                            )
+                        } else src
                         val n = count.coerceIn(1, 999)
                         val added = mutableListOf<DxfEntity>()
                         var lastId = -1
                         for (k in 1..n) {
                             val moved = transformEntity(
-                                src, dx = dx * k, dy = dy * k, pivot = Pt2D(0f, 0f), angleDeg = 0f
+                                base, dx = dx * k, dy = dy * k, pivot = Pt2D(0f, 0f), angleDeg = 0f
                             )
                             val newId = nextEntityId++
                             lastId = newId
@@ -10030,7 +10083,8 @@ class MainActivity : ComponentActivity() {
                             minX = b[0], minY = b[1], maxX = b[2], maxY = b[3]
                         ))
                         selectedId = lastId
-                        statusText = "已复制线条 $n 份（形状不变，偏移 ΔX=$dx, ΔY=$dy）"
+                        selectedSegIndex = -1
+                        statusText = "已复制线段 $n 份（相邻两端点间一条整线，偏移 ΔX=$dx, ΔY=$dy）"
                     }
 
                     /**
@@ -12900,6 +12954,7 @@ class MainActivity : ComponentActivity() {
                             onSelectPieceByTap = { pt -> selectPieceAtTap(pt) },
                             onSelectPiecePivotByTap = { pt, snapR -> selectPiecePivotAtTap(pt, snapR) },
                             onSeamAllowanceTap = { pt, hitTol -> handleSeamAllowanceTap(pt, hitTol) },
+                            selectedSegIndex = selectedSegIndex,
                             onDoubleTapDialogPrompt = { rawTap ->
                                 val current = model ?: return@CadCanvasView
                                 when (activeTool) {
@@ -13067,7 +13122,10 @@ class MainActivity : ComponentActivity() {
                                     else -> Unit
                                 }
                             },
-                            onSelectEntity = { id ->
+                            onSelectEntity = { id, segIdx ->
+                                // [按段选线] 记录点中的段索引；非点线工具的选线按整条处理
+                                selectedSegIndex = if (activeTool == CanvasTool.POINT_LINE_TOOL &&
+                                    activeLineSubMode == LineToolSubMode.SELECT_LINE) segIdx else -1
                                 if (id >= 0) {
                                     val ent = model?.entities?.firstOrNull { it.id == id }
                                     if (activeTool == CanvasTool.POINT_LINE_TOOL && activeLineSubMode == LineToolSubMode.MOVE_LINE) {
