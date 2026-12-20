@@ -556,9 +556,20 @@ private fun detectPieceFabricFromBlocks(blocks: Map<String, List<DxfEntity>>): M
 private fun stitchFullGradeBlockEntities(src: List<DxfEntity>): List<DxfEntity> {
     val tol = 1.0f // 端点拼接容差（DXF 单位，通常为 mm；密集点近似曲线的接缝处坐标基本一致）
 
-    // 按图层收集开放多段线（含 >=2 点、未闭合）
+    // [内部线保留] stitch 只针对"轮廓角色层"(净样/缝份)拼接成闭合裁片；
+    // 内部线层(如层8的省道/结构线/口袋线)必须原样保留，绝不能被拼成圈后整层删除。
+    // 实测全码文件：层1净样7段→1链、层14缝份11段→1链，而层8内部线26段→15链，
+    // 旧实现无条件拼接导致层8被误判成闭合圈后 consumedIds 删除整层 → 内部线大量丢失。
+    fun isContourLayer(lay: String): Boolean {
+        val u = lay.uppercase(Locale.ROOT)
+        return lay == "0" || lay == "1" || lay == "14" ||
+            u.contains("OUTLINE") || u.contains("CUT") || u.contains("SEAM") ||
+            u.contains("FOLD") || lay.contains("净样") || lay.contains("缝份") ||
+            lay.contains("轮廓") || lay.contains("裁片")
+    }
     val byLayer = src.filterIsInstance<DxfEntity.PolylineEntity>()
         .filter { !it.closed && it.points.size >= 2 }
+        .filter { isContourLayer(it.layer) }
         .groupBy { it.layer }
 
     val stitchedByLayer = linkedMapOf<String, DxfEntity.PolylineEntity>()
@@ -651,19 +662,12 @@ private fun stitchFullGradeBlockEntities(src: List<DxfEntity>): List<DxfEntity> 
     if (stitchedByLayer.isEmpty()) return src
 
     // 缝份毛样(外框)→虚线，净样裁片线(内框)→实线，形状(顶点坐标)完全不变。
-    // [角色判定修复] 原按"面积最大=外框缝份"判定，但实测用户文件层1净样面积(22830)
-    //   反而大于层14缝份面积(15083)，导致净样被误判成虚线缝份、缝份被当成实线净样，
-    //   缝份交换因此找不到正确的缝份圈（点导入裁片交换无反应）。
-    //   DXF 图层约定：层14 / 名称含 SEAM、缝份、FOLD 的为缝份；层1 为净样。
-    //   优先按图层约定识别缝份层；仅当无任何约定图层时才退回面积启发式。
-    fun isSeamLayerName(lay: String): Boolean {
-        val u = lay.uppercase(Locale.ROOT)
-        return lay == "14" || lay == "1-14" || u.contains("SEAM") ||
-            lay.contains("缝份") || u.contains("FOLD") || u.startsWith("PIECE_SEAM") ||
-            u.contains("ALLOW")
-    }
-    val outerLayer = (stitchedByLayer.keys.firstOrNull(::isSeamLayerName)
-        ?: stitchedByLayer.maxByOrNull { polygonAreaAbs(it.value.points) }?.key)
+    // [外框判定修正] 服装纸样里缝份毛样(外框)几何上必然包住净样、面积更大。
+    //   实测用户两份 DXF(973329010283 / 973329010284)：层1 几何在外且面积均大于层14，
+    //   之前硬编码"层14=外框"会把内层(层14)画成虚线、外层(层1)画成实线，正好画反
+    //   （用户反馈"实线虚线反了、外框线成实线"）。统一改为按几何面积最大者判定外框，
+    //   与层号/层名无关，两份文件都能正确：外层虚线缝份、内层实线净样。
+    val outerLayer = stitchedByLayer.maxByOrNull { polygonAreaAbs(it.value.points) }?.key
     val result = mutableListOf<DxfEntity>()
     for (e in src) {
         if (e is DxfEntity.PolylineEntity && e.id in consumedIds) {
@@ -1825,174 +1829,147 @@ private fun applyPdfDxfRoles(model: DxfModel): DxfModel {
     val src = model.entities
     if (src.isEmpty()) return model
     val b0 = computeBounds(src)
-    val pageW = b0[2] - b0[0]
-    val pageH = b0[3] - b0[1]
-    val pageDiag = max(pageW, pageH).let { if (it > 1e-4f) it else 1f }
+    val pageDiag = max(b0[2] - b0[0], b0[3] - b0[1]).let { if (it > 1e-4f) it else 1f }
+    val tol = max(pageDiag * 0.0015f, 0.05f)
 
     data class Ring(
-        val id: Int,
-        val poly: List<Pt2D>,
-        val area: Float,
+        val id: Int, val pts: List<Pt2D>, val area: Float,
         val minX: Float, val minY: Float, val maxX: Float, val maxY: Float,
         val rep: Pt2D
     )
-    val rings = src.mapNotNull { e ->
-        if (e !is DxfEntity.PolylineEntity || e.points.size < 3) return@mapNotNull null
-        val poly = cleanClosedPolygonVertices(e.points)
-        if (poly.size < 3) return@mapNotNull null
-        val closed = e.closed || hypot(
-            e.points.first().x - e.points.last().x,
-            e.points.first().y - e.points.last().y
-        ) <= pageDiag * 0.002f
-        if (!closed) return@mapNotNull null
-        val a = polygonAreaAbs(poly)
-        if (a <= 0f) return@mapNotNull null
-        val xs = poly.map { it.x }; val ys = poly.map { it.y }
-        val mnx = xs.minOrNull() ?: 0f; val mxx = xs.maxOrNull() ?: 0f
-        val mny = ys.minOrNull() ?: 0f; val mxy = ys.maxOrNull() ?: 0f
-        Ring(e.id, poly, a, mnx, mny, mxx, mxy, polygonCentroid(poly))
+    fun mkRing(id: Int, raw: List<Pt2D>): Ring? {
+        val c = cleanClosedPolygonVertices(raw)
+        if (c.size < 3) return null
+        val a = polygonAreaAbs(c)
+        if (a <= 0f) return null
+        val xs = c.map { it.x }; val ys = c.map { it.y }
+        return Ring(
+            id, c, a,
+            xs.minOrNull() ?: 0f, ys.minOrNull() ?: 0f,
+            xs.maxOrNull() ?: 0f, ys.maxOrNull() ?: 0f,
+            polygonCentroid(c)
+        )
     }
-    if (rings.isEmpty()) return model
-    val maxArea = rings.maxOf { it.area }
+    fun near(a: Pt2D, b: Pt2D) = abs(a.x - b.x) <= tol && abs(a.y - b.y) <= tol
 
-    // 1) 页面背景矩形：包围盒几乎铺满整页（>92% 宽且 >92% 高）→ 图框，剔除。
-    //    图例/测量小框：4~8 点、近正方形、面积占主图 5%~45%、面积≈包围盒 → 剔除。
-    fun isFrame(r: Ring): Boolean {
-        val w = r.maxX - r.minX
-        val h = r.maxY - r.minY
-        if (w >= pageW * 0.92f && h >= pageH * 0.92f) return true
-        if (r.poly.size in 4..8 && w > 0f && h > 0f) {
-            if (r.area < maxArea * 0.05f || r.area > maxArea * 0.45f) return false
-            val ratio = max(w, h) / min(w, h)
-            if (ratio <= 2.5f && r.area >= w * h * 0.85f) return true
+    // 将一个角色的所有折线拼接成闭合圈 + 剩余开放线（内部线）。
+    // 本 App 导出 PDF 时，净样/缝份外框可能是一整条带 h 的闭合路径，也可能被拆成多段 m...S，
+    // 这里统一处理：本身闭合的直接成圈，开放的按首尾相接拼链，拼不成圈的保留为内部线。
+    fun stitchRole(list: List<DxfEntity.PolylineEntity>): Pair<List<Ring>, List<DxfEntity.PolylineEntity>> {
+        val rings = mutableListOf<Ring>()
+        val open = mutableListOf<DxfEntity.PolylineEntity>()
+        for (e in list) {
+            val c = cleanClosedPolygonVertices(e.points)
+            if (e.closed || (c.size >= 3 && near(c.first(), c.last()))) {
+                mkRing(e.id, e.points)?.let { rings.add(it) }
+            } else if (e.points.size >= 2) {
+                open.add(e)
+            }
         }
-        return false
-    }
-    val dropIds = rings.filter(::isFrame).map { it.id }.toSet()
-
-    // 2) 主体轮廓（面积 ≥ 主图 2%）：互不包含者为独立裁片；被包含者为内层。
-    val body = rings.filterNot { it.id in dropIds }.filter { it.area >= maxArea * 0.02f }
-    if (body.isEmpty()) return model
-
-    // 判断 r 的代表点是否落在 p 内（含包围盒快速排除）。
-    fun inside(r: Ring, p: Ring): Boolean =
-        r.rep.x >= p.minX && r.rep.x <= p.maxX && r.rep.y >= p.minY && r.rep.y <= p.maxY &&
-            isPointInsidePolygon(r.rep, p.poly)
-
-    // 每个 body 的父：包含它且面积最小者；无父者=独立裁片净样锚点。
-    val parentOf = HashMap<Int, Int>()
-    for (r in body) {
-        val p = body.filter { it.id != r.id && it.area > r.area * 1.05f && inside(r, it) }
-            .minByOrNull { it.area }
-        if (p != null) parentOf[r.id] = p.id
-    }
-    val anchors = body.filter { !parentOf.containsKey(it.id) }
-    if (anchors.isEmpty()) return model
-
-    // 每个主体轮廓的最终锚点：沿 parent 链上溯到顶层裁片。
-    fun rootAnchor(id: Int): Int {
-        var cur = id
-        val seen = HashSet<Int>()
-        while (parentOf.containsKey(cur) && seen.add(cur)) cur = parentOf[cur]!!
-        return cur
-    }
-    // 锚点 id → 该片的代表多边形（用于内部线归属判定）。
-    val anchorPoly = HashMap<Int, List<Pt2D>>()
-    anchors.forEach { anchorPoly[it.id] = it.poly }
-    // 锚点包围盒，供内部线快速归属。
-    data class ABBox(val id: Int, val minX: Float, val minY: Float, val maxX: Float, val maxY: Float)
-    val anchorBoxes = anchors.map { ABBox(it.id, it.minX, it.minY, it.maxX, it.maxY) }
-
-    // 内部线/碎段归属：代表点落在哪个裁片内，ownerPieceId 就指向哪片；不在任何片内则保留原样。
-    fun anchorForPoint(pt: Pt2D): Int? {
-        val hit = anchorBoxes.filter { pt.x in it.minX..it.maxX && pt.y in it.minY..it.maxY }
-        for (b in hit) {
-            if (isPointInsidePolygon(pt, anchorPoly[b.id]!!)) return b.id
+        val remain = open.toMutableList()
+        val leftovers = mutableListOf<DxfEntity.PolylineEntity>()
+        while (remain.isNotEmpty()) {
+            val first = remain.removeAt(0)
+            val pts = first.points.toMutableList()
+            var grew = true
+            while (grew) {
+                grew = false
+                val tail = pts.last(); val head = pts.first()
+                val jt = remain.indexOfFirst { near(it.points.first(), tail) }
+                if (jt >= 0) {
+                    val s = remain.removeAt(jt); s.points.drop(1).forEach { pts.add(it) }; grew = true; continue
+                }
+                val jtr = remain.indexOfFirst { near(it.points.last(), tail) }
+                if (jtr >= 0) {
+                    val s = remain.removeAt(jtr); s.points.dropLast(1).asReversed().forEach { pts.add(it) }; grew = true; continue
+                }
+                val jh = remain.indexOfFirst { near(it.points.last(), head) }
+                if (jh >= 0) {
+                    val s = remain.removeAt(jh); s.points.dropLast(1).asReversed().forEach { pts.add(0, it) }; grew = true; continue
+                }
+            }
+            val cc = cleanClosedPolygonVertices(pts)
+            if (cc.size >= 3 && near(cc.first(), cc.last())) {
+                mkRing(first.id, pts)?.let { rings.add(it) }
+            } else {
+                leftovers.add(first.copy(points = pts))
+            }
         }
-        return null
+        return rings to leftovers
     }
 
-    val bodyIds = body.map { it.id }.toSet()
-    val ringById = body.associateBy { it.id }
+    val polys = src.filterIsInstance<DxfEntity.PolylineEntity>()
+    // [PDF颜色角色] 颜色在解析阶段已编码进 layer：PDF_NET=黑净样、PDF_SEAM=深灰缝份/内部线。
+    // 若文件不含这些标记（第三方 PDF），退回旧行为：全部按净样实线处理，不误删任何线。
+    val netRaw = polys.filter { it.layer == "PDF_NET" }
+    val seamRaw = polys.filter { it.layer == "PDF_SEAM" }
+    val otherRaw = polys.filter { it.layer != "PDF_NET" && it.layer != "PDF_SEAM" }
+    if (netRaw.isEmpty()) return model
 
-    // [PDF双圈角色修复] 实测导出 PDF 每裁片是"灰大外框(缝份毛样)+黑小内框(净样)"两圈闭合实线。
-    // 原实现把所有 body 圈都设成 SOLID 实线，导致外框没有虚线、裁片不成一个整体。
-    // 现按嵌套关系区分：
-    //   - 顶层 anchor(最大外圈)=缝份外框 → 橙色虚线 + PIECE_SEAM_DASH，owner 指向净样；
-    //   - 其最大子圈=净样 → 实线裁片身份，owner 指向自身；
-    //   - 其余内部圈/碎段 → 虚线内部线，owner 指向所在净样。
-    // 这样净样实线与缝份/内部虚线通过 ownerPieceId 连成"一个整体"，且缝份可被交换选中。
-    val childrenOf = HashMap<Int, MutableList<Ring>>()
-    for (r in body) {
-        parentOf[r.id]?.let { pid -> childrenOf.getOrPut(pid) { mutableListOf() }.add(r) }
+    val (netRings, netOpen) = stitchRole(netRaw)
+    val (seamRings, seamOpen) = stitchRole(seamRaw)
+    if (netRings.isEmpty()) return model
+
+    // 模板实体（保留 colorArgb 等字段）
+    fun templateOf(id: Int): DxfEntity.PolylineEntity? =
+        src.firstOrNull { it.id == id } as? DxfEntity.PolylineEntity
+
+    fun inside(pt: Pt2D, r: Ring): Boolean =
+        pt.x >= r.minX && pt.x <= r.maxX && pt.y >= r.minY && pt.y <= r.maxY &&
+            isPointInsidePolygon(pt, r.pts)
+
+    // 净样圈 → 独立裁片锚点（实线），owner 指向自身。
+    // 缝份圈 → 归属到它所包含的最大净样；橙色虚线 + PIECE_SEAM_DASH，使 isSeamEntity/交换/联动生效。
+    val result = mutableListOf<DxfEntity>()
+    // 文字与其它实体先原样保留（裁片名由此保留，extractPdfPieceInfo 才能带入）。
+    src.forEach { e ->
+        if (e !is DxfEntity.PolylineEntity) result.add(e)
     }
-    val netIdOf = HashMap<Int, Int>()      // anchorId -> 净样圈id
-    val seamIds = HashSet<Int>()           // 缝份外框圈id
-    val netIds = HashSet<Int>()            // 净样圈id
-    for (a in anchors) {
-        val net = childrenOf[a.id].orEmpty().maxByOrNull { it.area }
-        if (net != null) {
-            netIdOf[a.id] = net.id
-            netIds.add(net.id)
-            seamIds.add(a.id)
+    for (net in netRings) {
+        val t = templateOf(net.id) ?: continue
+        result.add(
+            t.copy(
+                layer = "PDF_NET_SOLID", points = net.pts, closed = true,
+                isInternal = false, lineStyle = PolylineLineStyle.SOLID, ownerPieceId = net.id
+            )
+        )
+    }
+    for (sr in seamRings) {
+        val t = templateOf(sr.id) ?: continue
+        // 被该缝份圈包含的最大净样作为它的主人；没有则取面积最接近且在其内的净样。
+        val host = netRings.filter { inside(it.rep, sr) }.maxByOrNull { it.area }
+        val isOuterSeam = host != null && sr.area >= host.area * 0.75f
+        if (isOuterSeam) {
+            result.add(
+                t.copy(
+                    layer = "PIECE_SEAM_DASH_PDF", points = sr.pts, closed = true,
+                    isInternal = true, lineStyle = PolylineLineStyle.DASHED, ownerPieceId = host!!.id
+                )
+            )
         } else {
-            netIdOf[a.id] = a.id
-            netIds.add(a.id)
-        }
-    }
-    // 净样圈代表多边形/包围盒，供内部线归属判定（只归属到净样，而非外框缝份）。
-    val netRings = netIds.mapNotNull { ringById[it] }
-    fun ownerNetForPoint(pt: Pt2D): Int? {
-        for (r in netRings) {
-            if (pt.x in r.minX..r.maxX && pt.y in r.minY..r.maxY &&
-                isPointInsidePolygon(pt, r.poly)) return r.id
-        }
-        return null
-    }
-
-    val restyled = mutableListOf<DxfEntity>()
-    for (e in src) {
-        if (e.id in dropIds) continue
-        when {
-            // 缝份外框（最外圈）：虚线 + PIECE_SEAM_DASH + 归属净样 → 显示橙色缝份线
-            e is DxfEntity.PolylineEntity && e.id in seamIds -> {
-                val netId = netIdOf[e.id] ?: e.id
-                restyled.add(
-                    e.copy(
-                        layer = "PIECE_SEAM_DASH_${e.layer}",
-                        isInternal = true,
-                        lineStyle = PolylineLineStyle.DASHED,
-                        ownerPieceId = netId
-                    )
+            // 内部闭合结构线：虚线、归属所在净样，不当外框缝份。
+            val owner = netRings.filter { inside(sr.rep, it) }.maxByOrNull { it.area }?.id ?: host?.id
+            result.add(
+                t.copy(
+                    layer = "PDF_INNER_DASH", points = sr.pts, closed = true,
+                    isInternal = true, lineStyle = PolylineLineStyle.DASHED, ownerPieceId = owner
                 )
-            }
-            // 净样（内框）：实线裁片身份，owner 指向自身
-            e is DxfEntity.PolylineEntity && e.id in netIds -> {
-                restyled.add(e.copy(isInternal = false, lineStyle = PolylineLineStyle.SOLID, ownerPieceId = e.id))
-            }
-            // 其它 body 圈（更深嵌套的内部结构线）与闭合碎段：虚线内部线，归属所在净样，
-            // 统一橙色显示，避免被 isInnerHoleLine 误判成红色镂空线。
-            e is DxfEntity.PolylineEntity && e.points.size >= 3 -> {
-                val owner = ownerNetForPoint(polygonCentroid(cleanClosedPolygonVertices(e.points)))
-                restyled.add(
-                    e.copy(
-                        layer = "PIECE_SEAM_DASH_${e.layer}",
-                        isInternal = true,
-                        lineStyle = PolylineLineStyle.DASHED,
-                        ownerPieceId = owner
-                    )
-                )
-            }
-            // 开放内部线：归属所在净样，保留原线型。
-            e is DxfEntity.LineEntity -> {
-                val owner = ownerNetForPoint(e.start)
-                restyled.add(e.copy(ownerPieceId = owner))
-            }
-            else -> restyled.add(e)
+            )
         }
     }
-    val b = computeBounds(restyled)
-    return model.copy(entities = restyled, minX = b[0], minY = b[1], maxX = b[2], maxY = b[3])
+    // 剩余开放线（内部线/结构线）：虚线、按起点归属所在净样，绝不删除。
+    for (line in netOpen + seamOpen + otherRaw) {
+        val anchor = line.points.firstOrNull() ?: continue
+        val owner = netRings.filter { inside(anchor, it) }.maxByOrNull { it.area }?.id
+        result.add(
+            line.copy(
+                layer = "PDF_INNER_DASH", isInternal = true,
+                lineStyle = PolylineLineStyle.DASHED, ownerPieceId = owner
+            )
+        )
+    }
+    val b = computeBounds(result)
+    return model.copy(entities = result, minX = b[0], minY = b[1], maxX = b[2], maxY = b[3])
 }
 
 /**
@@ -2238,6 +2215,17 @@ private object PdfVectorParser {
         val path = mutableListOf<List<Pt2D>>()
         var cur = mutableListOf<Pt2D>()
 
+        // ---- [PDF颜色角色] 跟踪描边/填充颜色，区分缝份(深灰)与净样(黑) ----
+        // 本 App 导出 PDF：净样轮廓=黑色(0 0 0 RG)，缝份外框/内部线=深灰(.2667 RG)。
+        // 旧实现忽略 RG/rg，所有实体 layer=PDF_IMPORT，导致导入后无法区分净样/缝份、
+        // 全部判实线、无橙色虚线缝份、裁片名也归不到净样。这里把颜色编码进 layer。
+        var strokeGray = 1f   // 0=纯黑, 1=纯白；深灰≈0.2667
+        var strokeR = -1f; var strokeG = -1f; var strokeB = -1f
+        var strokeIsColor = false
+        var fillGray = 1f
+        var fillR = -1f; var fillG = -1f; var fillB = -1f
+        var fillIsColor = false
+
         // ---- PDF 文本状态 ----
         var textMat = Mat()          // 当前文本矩阵
         var lineMat = Mat()          // 文本行矩阵
@@ -2306,15 +2294,27 @@ private object PdfVectorParser {
             textBuf.append(decoded)
         }
 
-        fun submit(sub: List<Pt2D>, close: Boolean) {
+        fun submit(sub: List<Pt2D>, close: Boolean, isStroke: Boolean = true) {
             val pts = if (close && sub.size >= 2 &&
                 (sub.first().x != sub.last().x || sub.first().y != sub.last().y)
             ) sub + listOf(sub.first()) else sub
             if (pts.size >= 2) {
+                // [PDF颜色角色] 用当前描边/填充亮度判定角色：
+                //   黑(<=0.12) → PDF_NET 净样实线；深灰(<=0.5) → PDF_SEAM 缝份/内部线。
+                val v = if (isStroke) {
+                    if (strokeIsColor) (strokeR + strokeG + strokeB) / 3f else strokeGray
+                } else {
+                    if (fillIsColor) (fillR + fillG + fillB) / 3f else fillGray
+                }
+                val roleLayer = when {
+                    v <= 0.12f -> "PDF_NET"
+                    v <= 0.50f -> "PDF_SEAM"
+                    else -> "PDF_IMPORT"
+                }
                 val eid = 100000 + out.size
                 out.add(
                     DxfEntity.PolylineEntity(
-                        id = eid, layer = "PDF_IMPORT", points = pts,
+                        id = eid, layer = roleLayer, points = pts,
                         closed = close, isInternal = false, lineStyle = PolylineLineStyle.SOLID
                     )
                 )
@@ -2443,15 +2443,34 @@ private object PdfVectorParser {
                 "S", "s" -> {
                     closeCur()
                     val forceClose = t == "s"
-                    for (sub in path) submit(sub, forceClose || isClosedByRepeat(sub))
+                    for (sub in path) submit(sub, forceClose || isClosedByRepeat(sub), isStroke = true)
                     path.clear(); cur.clear()
                 }
                 "f", "F", "f*", "B", "B*", "b", "b*" -> {
                     closeCur()
-                    for (sub in path) submit(sub, isClosedByRepeat(sub))
+                    for (sub in path) submit(sub, isClosedByRepeat(sub), isStroke = false)
                     path.clear(); cur.clear()
                 }
                 "n" -> { path.clear(); cur.clear() }
+                // [PDF颜色角色] 解析颜色操作符；Skia 用 "r g b RG"(描边)/"r g b rg"(填充)，
+                // 也兼容灰度 "g G" 与 CMYK "k K"。颜色在 submit 时编码进 layer 前缀。
+                "RG" -> {
+                    if (operands.size >= 3) {
+                        strokeB = operands.removeLast(); strokeG = operands.removeLast(); strokeR = operands.removeLast()
+                        strokeIsColor = true
+                    }
+                    operands.clear()
+                }
+                "rg" -> {
+                    if (operands.size >= 3) {
+                        fillB = operands.removeLast(); fillG = operands.removeLast(); fillR = operands.removeLast()
+                        fillIsColor = true
+                    }
+                    operands.clear()
+                }
+                "G" -> { if (operands.isNotEmpty()) { strokeGray = operands.removeLast(); strokeIsColor = false }; operands.clear() }
+                "g" -> { if (operands.isNotEmpty()) { fillGray = operands.removeLast(); fillIsColor = false }; operands.clear() }
+                "K", "k" -> { operands.clear() } // CMYK 近似：保持默认，不影响本 App 导出的 RGB PDF
                 else -> operands.clear()
             }
         }
@@ -5312,11 +5331,10 @@ private object DxfParser {
             color = android.graphics.Color.DKGRAY
             style = Paint.Style.STROKE
             strokeWidth = 0.65f
-            // [PDF回读修复] 绝不在导出 PDF 时用 DashPathEffect：
-            // Skia 会把每条虚线画成成百上千个独立 dash 小段(m...l...h S)，
-            // 重新导入时被解析成上千条极小碎多边形，applyPdfDxfRoles 无法拼回完整裁片，
-            // 表现为"PDF打开后裁片全没了"。改为连续线绘制，回读即完整闭合轮廓，
-            // 实/虚角色由导入端按内外框逻辑重新指定（外框虚线、内框实线）。
+            // [导出虚线] 缝份外框 + 内部线按服装纸样约定画成虚线，净样内框保持实线。
+            // 长划/小间隔，Skia 即使把 dash 展平成段，段也足够长；导入端
+            // applyPdfDxfRoles 已按颜色角色(PDF_NET/PDF_SEAM)分组拼接，可正确拼回。
+            pathEffect = DashPathEffect(floatArrayOf(8f, 4f), 0f)
         }
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = android.graphics.Color.BLACK
@@ -5326,7 +5344,7 @@ private object DxfParser {
             color = android.graphics.Color.parseColor("#C084FC")
             style = Paint.Style.STROKE
             strokeWidth = 1.1f
-            // 同样不用 DashPathEffect，避免导出 PDF 回读时出现碎段。
+            pathEffect = DashPathEffect(floatArrayOf(6f, 4f), 0f)
         }
 
         // contentScale 在页面超限时 <1，等比缩小图形使其完整落在安全页面内
@@ -5373,6 +5391,11 @@ private object DxfParser {
                     strokeWidth = ((customW ?: 2.2f) * 0.45f).coerceAtLeast(0.75f)
                     strokeCap = Paint.Cap.ROUND
                     strokeJoin = Paint.Join.ROUND
+                    // [导出虚线] 自定义颜色的线若本就是虚线(如绿色对称轴/内部线)，导出也保持虚线，
+                    // 净样实线(isInternal=false + SOLID)不受影响，仍为实线。
+                    if (ent.lineStyle == PolylineLineStyle.DASHED || ent.isInternal) {
+                        pathEffect = DashPathEffect(floatArrayOf(8f, 4f), 0f)
+                    }
                 }
             }
             return if (ent.isInternal) dashPaint else basePaint
@@ -6937,7 +6960,9 @@ fun CadCanvasView(
                 // 选中裁片时也保持橙色（不被选中黄色覆盖），满足"选中后也是橙色"的要求。
                 // 优先级：镂空红 > 缝份橙 > 选中黄 > 尺码色 > 自定义色 > 默认蓝。
                 val isSeamVisual = isSeamEntity(ent) || ent.layer.startsWith("PIECE_SEAM")
+                val isSymAxis = ent.layer == "SYM_AXIS_DASH" || ent.layer.startsWith("SYM_AXIS")
                 val strokeColor = when {
+                    isSymAxis -> Color(0xFF22C55E) // [对称轴线] 固定绿色虚线，不受选中/尺码/缝份覆盖
                     isHoleLine -> Color(0xFFEF4444) // 镂空线固定红色，不可改色
                     isSeamVisual -> Color(0xFFFF8A3D) // 缝份线统一橙色（选中时也保持）
                     isSelected -> Color(0xFFFACC15)
@@ -6957,6 +6982,8 @@ fun CadCanvasView(
                 }
                 val fallbackDash: PathEffect? = if (isHoleLine) {
                     null // 镂空洞线强制实线，不能有虚线效果
+                } else if (isSymAxis) {
+                    dashedEffect // [对称轴线] 强制虚线（即使有自定义绿色）
                 } else if (styleFlipped) {
                     if (effectiveStyle == PolylineLineStyle.DASHED) dashedEffect else null
                 } else if (ent.isInternal && (customColor == null || isSelected)) dashedEffect else null
@@ -7745,6 +7772,13 @@ class MainActivity : ComponentActivity() {
                     var pendingPolylineStartA by remember { mutableStateOf<Pt2D?>(null) }
                     var pendingPolylineStartB by remember { mutableStateOf<Pt2D?>(null) }
                     var pendingPolylineDist by remember { mutableStateOf<Float?>(null) }
+
+                    // [复制弹窗] 点「复制线/复制裁片」后弹窗输入偏移与份数；mode=LINE/PIECE
+                    var showCopyDialog by remember { mutableStateOf(false) }
+                    var copyDialogMode by remember { mutableStateOf("PIECE") }
+                    var copyDxInput by remember { mutableStateOf("") }
+                    var copyDyInput by remember { mutableStateOf("") }
+                    var copyCountInput by remember { mutableStateOf("1") }
 
                     var showAddPointDimDialog by remember { mutableStateOf(false) }
                     var addPointDistInput by remember { mutableStateOf("") }
@@ -9874,10 +9908,10 @@ class MainActivity : ComponentActivity() {
                     }
 
                     /**
-                     * 复制线：把当前选中的线/点线工具图元整体复制一份，向右下偏移一个可见距离。
+                     * 复制线：把当前选中的线/点线工具图元整体复制 count 份，按 dx/dy 偏移。
                      * 新实体分配新 id，几何形状完全不变，归属到同一裁片。
                      */
-                    fun copySelectedLine() {
+                    fun copySelectedLine(dx: Float, dy: Float, count: Int) {
                         val current = model ?: return
                         if (selectedId < 0) {
                             statusText = "请先选一条线再复制"
@@ -9889,31 +9923,38 @@ class MainActivity : ComponentActivity() {
                             statusText = "这是裁片轮廓，请用「复制裁片」复制整片"
                             return
                         }
-                        val span = max(current.maxX - current.minX, current.maxY - current.minY)
-                        val off = max(span * 0.04f, 0.6f)
-                        val moved = transformEntity(src, dx = off, dy = -off, pivot = Pt2D(0f, 0f), angleDeg = 0f)
-                        val newId = nextEntityId++
-                        val copy: DxfEntity = when (moved) {
-                            is DxfEntity.LineEntity -> moved.copy(id = newId)
-                            is DxfEntity.PolylineEntity -> moved.copy(id = newId)
-                            is DxfEntity.CircleEntity -> moved.copy(id = newId)
-                            is DxfEntity.ArcEntity -> moved.copy(id = newId)
-                            is DxfEntity.TextEntity -> moved.copy(id = newId, userText = true)
+                        val n = count.coerceIn(1, 999)
+                        val added = mutableListOf<DxfEntity>()
+                        var lastId = -1
+                        for (k in 1..n) {
+                            val moved = transformEntity(
+                                src, dx = dx * k, dy = dy * k, pivot = Pt2D(0f, 0f), angleDeg = 0f
+                            )
+                            val newId = nextEntityId++
+                            lastId = newId
+                            val copy: DxfEntity = when (moved) {
+                                is DxfEntity.LineEntity -> moved.copy(id = newId)
+                                is DxfEntity.PolylineEntity -> moved.copy(id = newId)
+                                is DxfEntity.CircleEntity -> moved.copy(id = newId)
+                                is DxfEntity.ArcEntity -> moved.copy(id = newId)
+                                is DxfEntity.TextEntity -> moved.copy(id = newId, userText = true)
+                            }
+                            added.add(copy)
                         }
-                        val b = computeBounds(current.entities + copy)
+                        val b = computeBounds(current.entities + added)
                         commitModelChange(current.copy(
-                            entities = current.entities + copy,
+                            entities = current.entities + added,
                             minX = b[0], minY = b[1], maxX = b[2], maxY = b[3]
                         ))
-                        selectedId = newId
-                        statusText = "已复制线条（形状不变，已向右下偏移）"
+                        selectedId = lastId
+                        statusText = "已复制线条 $n 份（形状不变，偏移 ΔX=$dx, ΔY=$dy）"
                     }
 
                     /**
-                     * 复制裁片：把选中的裁片整组（外轮廓 + 缝份 + 内部线，全码联动）复制成新裁片，
-                     * 向右下偏移，分配全新 id 并重建组内 owner 归属与放码元数据。原裁片保留。
+                     * 复制裁片：把选中的裁片整组（外轮廓 + 缝份 + 内部线，全码联动）复制 count 份，
+                     * 按 dx/dy 逐份递增偏移，分配全新 id 并重建组内 owner 归属与放码元数据。原裁片保留。
                      */
-                    fun copySelectedPieces() {
+                    fun copySelectedPieces(dx: Float, dy: Float, count: Int) {
                         val current = model ?: return
                         val seedIds: Set<Int> = when {
                             lockedPieceGroupIds.isNotEmpty() -> lockedPieceGroupIds
@@ -9939,33 +9980,42 @@ class MainActivity : ComponentActivity() {
                         // 新裁片锚点：优先取组内第一个实线外轮廓
                         val newOuterId = groupEnts.firstOrNull { isOuterSolidEntity(it) }?.id
                             ?: groupEnts.first().id
-                        val span = max(current.maxX - current.minX, current.maxY - current.minY)
-                        val off = max(span * 0.05f, 0.8f)
-                        val idMap = HashMap<Int, Int>()
-                        groupEnts.forEach { idMap[it.id] = nextEntityId++ }
+                        val n = count.coerceIn(1, 999)
                         val added = mutableListOf<DxfEntity>()
-                        groupEnts.forEach { ent ->
-                            val moved = transformEntity(ent, dx = off, dy = -off, pivot = Pt2D(0f, 0f), angleDeg = 0f)
-                            val nid = idMap[ent.id]!!
-                            val newOwner = ent.ownerPieceId?.let { idMap[it] ?: idMap[newOuterId] } ?: idMap[newOuterId]
-                            val withNewId = when (moved) {
-                                is DxfEntity.LineEntity -> moved.copy(id = nid)
-                                is DxfEntity.PolylineEntity -> moved.copy(id = nid)
-                                is DxfEntity.CircleEntity -> moved.copy(id = nid)
-                                is DxfEntity.ArcEntity -> moved.copy(id = nid)
-                                is DxfEntity.TextEntity -> moved.copy(id = nid, userText = true)
+                        val newIdMeta = HashMap<Int, GradedPieceRef>()
+                        val newGroups = mutableListOf<GradedPieceGroup>()
+                        var lastOuterNewId = -1
+                        for (k in 1..n) {
+                            val idMap = HashMap<Int, Int>()
+                            groupEnts.forEach { idMap[it.id] = nextEntityId++ }
+                            groupEnts.forEach { ent ->
+                                val moved = transformEntity(
+                                    ent, dx = dx * k, dy = dy * k, pivot = Pt2D(0f, 0f), angleDeg = 0f
+                                )
+                                val nid = idMap[ent.id]!!
+                                val newOwner = ent.ownerPieceId?.let { idMap[it] ?: idMap[newOuterId] } ?: idMap[newOuterId]
+                                val withNewId = when (moved) {
+                                    is DxfEntity.LineEntity -> moved.copy(id = nid)
+                                    is DxfEntity.PolylineEntity -> moved.copy(id = nid)
+                                    is DxfEntity.CircleEntity -> moved.copy(id = nid)
+                                    is DxfEntity.ArcEntity -> moved.copy(id = nid)
+                                    is DxfEntity.TextEntity -> moved.copy(id = nid, userText = true)
+                                }
+                                added.add(withOwnerPieceId(withNewId, newOwner))
                             }
-                            added.add(withOwnerPieceId(withNewId, newOwner))
-                        }
-                        // 重映射放码元数据，使复制出的全码裁片仍可联动
-                        val newIdMeta = current.gradedIdMeta.mapNotNull { (oldId, ref) ->
-                            idMap[oldId]?.let { it to ref }
-                        }.toMap()
-                        val newGroups = current.gradedGroups.map { g ->
-                            GradedPieceGroup(
-                                g.baseName,
-                                g.sizeEntityIds.mapValues { (_, ids) -> ids.mapNotNull { idMap[it] } }
-                            )
+                            lastOuterNewId = idMap[newOuterId] ?: -1
+                            // 重映射放码元数据，使复制出的全码裁片仍可联动
+                            current.gradedIdMeta.forEach { (oldId, ref) ->
+                                idMap[oldId]?.let { newIdMeta[it] = ref }
+                            }
+                            current.gradedGroups.forEach { g ->
+                                newGroups.add(
+                                    GradedPieceGroup(
+                                        g.baseName + "#copy$k",
+                                        g.sizeEntityIds.mapValues { (_, ids) -> ids.mapNotNull { idMap[it] } }
+                                    )
+                                )
+                            }
                         }
                         val merged = current.entities + added
                         val b = computeBounds(merged)
@@ -9976,10 +10026,10 @@ class MainActivity : ComponentActivity() {
                             gradedGroups = current.gradedGroups + newGroups
                         ))
                         allInitialEntities = merged.associateBy { it.id }
-                        selectedId = idMap[newOuterId] ?: -1
-                        selectedOuterPieceIds = setOfNotNull(idMap[newOuterId])
+                        selectedId = lastOuterNewId
+                        selectedOuterPieceIds = setOfNotNull(lastOuterNewId)
                         lockedPieceGroupIds = emptySet()
-                        statusText = "已复制裁片（共 ${added.size} 个图元，形状不变，向右下偏移）"
+                        statusText = "已复制裁片 $n 份（共 ${added.size} 个图元，形状不变，偏移 ΔX=$dx, ΔY=$dy）"
                     }
 
                     fun applyDimensionOrXyInDrawing(lenVal: Float?, dxVal: Float?, dyVal: Float?) {
@@ -10489,67 +10539,26 @@ class MainActivity : ComponentActivity() {
                      * 镜像实体与原片共用同一个 ownerPieceId，作为「一个」对称裁片整体（选中/移动联动），
                      * 满足“对称打开后是一个裁片不是两个”。原样片实体保留。
                      */
+                    /**
+                     * [对称片改版] 只画绿色虚线对称轴，不再镜像生成裁片。
+                     * 用户诉求：对称轴左右为一整片，不做镜像，避免影响放码裁片。
+                     * 因此这里仅沿用户点选的两点生成一条绿色虚线(LINE)，原样片一律不改动。
+                     */
                     fun finishSymmetricPiece() {
                         val current = model
                         val a = symAxisStart
                         val b = symAxisEnd
                         if (current == null || a == null || b == null || symPieceIds.isEmpty()) {
-                            statusText = "对称片失败：样片或对称轴不完整"
+                            statusText = "对称轴线失败：请选样片并点选对称轴"
                             resetSymPick()
                             return
                         }
                         if (hypot(b.x - a.x, b.y - a.y) < 1e-4f) {
-                            statusText = "对称片失败：对称轴两点重合"
+                            statusText = "对称轴线失败：两点重合"
                             resetSymPick()
                             return
                         }
-                        // 样片外轮廓（最大闭合实线）作为整片 owner
-                        val preliminary = current.entities.filter { it.id in symPieceIds }
-                        val ownerIds = preliminary.filterIsInstance<DxfEntity.PolylineEntity>()
-                            .filter { it.points.size >= 3 && isPieceOuter(it, current.entities) }
-                            .map { it.id }.toSet()
-                        // 兜底：把 ownerPieceId 指向这些外轮廓、但几何判定漏掉的内部线/缝份一并纳入镜像
-                        val fullIds = symPieceIds + current.entities
-                            .filter { it.ownerPieceId != null && it.ownerPieceId in ownerIds }
-                            .map { it.id }
-                        val srcEnts = current.entities.filter { it.id in fullIds }
-                        if (srcEnts.isEmpty()) {
-                            statusText = "对称片失败：未找到样片实体"
-                            resetSymPick()
-                            return
-                        }
-                        // 样片外轮廓（最大闭合实线）作为整片 owner
-                        val outer = srcEnts.filterIsInstance<DxfEntity.PolylineEntity>()
-                            .filter { it.points.size >= 3 && it.closed }
-                            .maxByOrNull { polygonAreaAbs(it.points) }
-                        val ownerId = outer?.id ?: srcEnts.first().id
-                        val mirroredIds = mutableSetOf<Int>()
-                        val mirrorOuterIds = mutableSetOf<Int>()
-                        // 布纹线不参与镜像：对称后仍是一个裁片，只需一条布纹线，
-                        // 镜像出第二条会造成同一裁片两条布纹线（截图问题2）。
-                        val added = mutableListOf<DxfEntity>().apply {
-                            for (ent in srcEnts) {
-                                if (isGrainEntity(ent)) continue
-                                val refl = reflectEntityAboutLine(ent, a, b)
-                                val nid = nextEntityId++
-                                mirroredIds.add(nid)
-                                val withNewId = when (refl) {
-                                    is DxfEntity.LineEntity -> refl.copy(id = nid)
-                                    is DxfEntity.PolylineEntity -> refl.copy(id = nid)
-                                    is DxfEntity.CircleEntity -> refl.copy(id = nid)
-                                    is DxfEntity.ArcEntity -> refl.copy(id = nid)
-                                    is DxfEntity.TextEntity -> refl.copy(id = nid)
-                                }
-                                // 记录镜像外轮廓：这些片不重复画布纹线
-                                if (withNewId is DxfEntity.PolylineEntity && withNewId.points.size >= 3 && withNewId.closed) {
-                                    mirrorOuterIds.add(nid)
-                                }
-                                // 与原片共用 ownerPieceId → 逻辑上是同一个对称裁片
-                                add(withOwnerPieceId(withNewId, ownerId))
-                            }
-                        }
-                        // [对称轴线虚线] 显式沿对称轴生成一条虚线实体，确保一定可见为虚线；
-                        // 不再依赖改现有轴实体（可能被 pieceOuter/isHoleLine 逻辑覆盖回实线）。
+                        // 绿色虚线对称轴：用 colorArgb 固化绿色，绘制决策对 SYM_AXIS 层强制绿色+虚线。
                         val axisLine = DxfEntity.LineEntity(
                             id = nextEntityId++,
                             layer = "SYM_AXIS_DASH",
@@ -10557,27 +10566,14 @@ class MainActivity : ComponentActivity() {
                             end = b,
                             isInternal = true,
                             lineStyle = PolylineLineStyle.DASHED,
-                            strokeWidthPx = activeLineThickness.pxWidth,
-                            ownerPieceId = ownerId
+                            colorArgb = 0xFF22C55E.toInt(),
+                            strokeWidthPx = activeLineThickness.pxWidth
                         )
-                        added.add(axisLine)
-                        // 若用户点选的轴是已存在实体，也把它改为虚线（双保险）。
-                        val axisId = symAxisEntId
-                        val merged = (current.entities + added).map { e ->
-                            if (axisId != null && e.id == axisId) entityWithDashedLine(e) else e
-                        }
+                        val merged = current.entities + axisLine
                         val bb = computeBounds(merged)
                         commitModelChange(current.copy(entities = merged, minX = bb[0], minY = bb[1], maxX = bb[2], maxY = bb[3]))
                         allInitialEntities = merged.associateBy { it.id }
-                        // 镜像外轮廓不重复画布纹线
-                        symMirrorOuterIds = symMirrorOuterIds + mirrorOuterIds
-                        // 选中整个对称片：原片实体 + 镜像实体作为一个整体联动
-                        val wholeGroup = symPieceIds + mirroredIds
-                        lockedPieceGroupIds = wholeGroup
-                        selectedId = ownerId
-                        selectedOuterPieceIds = setOf(ownerId)
-                        transformPivot = computeGroupAnchor(merged, wholeGroup)
-                        statusText = "对称片完成：沿对称轴镜像出另一半，与原片组成 1 个对称裁片"
+                        statusText = "已画绿色虚线对称轴（未生成镜像裁片）"
                         resetSymPick()
                     }
 
@@ -10592,15 +10588,14 @@ class MainActivity : ComponentActivity() {
                                     current.entities.filter { it.id in gradedVisibleIds } else current.entities
                                 val hit = findContainingPieceAtPoint(pt, visibleEnts, hitToleranceWorld)
                                 if (hit == null) {
-                                    statusText = "对称片：请点选样片内部（半片）"
+                                    statusText = "对称轴线：请点选样片内部"
                                     return
                                 }
-                                // 扩展为整片组：外轮廓 + 内部线/缝份（同 baseName 的全部实体），
-                                // 保证镜像和移动联动时内部线一起跟随，不会漏掉。
+                                // 仅用于给出样片名提示；不再镜像生成裁片。
                                 val baseGroup = collectPieceGroupIds(current.entities, hit)
                                 symPieceIds = expandPieceIdsToLinkedGroup(current, baseGroup)
                                 symStage = 2
-                                statusText = "对称片：已选样片「${pieceInfoMap[hit.id]?.name ?: "裁片"}」，请点选一条线作为对称轴"
+                                statusText = "对称轴线：已选「${pieceInfoMap[hit.id]?.name ?: "裁片"}」，请点选对称轴两点"
                             }
                             2 -> {
                                 // 点选一条线作为对称轴：优先点线工具(CUSTOM_LINE)画的线，其次任意线/折线段。
@@ -10978,6 +10973,11 @@ class MainActivity : ComponentActivity() {
                                             selectedOuterPieceIds = emptySet()
                                             lockedPieceGroupIds = emptySet()
                                             fitCounter++
+                                            // [PDF插入裁片名] 插入路径此前漏调 extractPdfPieceInfo，
+                                            // 导致插入的 PDF 裁片名/尺码/数量不带入（截图现象）。
+                                            // 基于插入后的完整 model 提取（净样为 PDF_NET_SOLID，可被识别），
+                                            // 用 + 合并：新插入的裁片信息覆盖同 id，原有文件信息保留。
+                                            pieceInfoMap = pieceInfoMap + extractPdfPieceInfo(inserted)
                                             statusText = "已插入 ${unitModel.entities.size} 条 PDF 矢量线到当前文件"
                                             return@post
                                         }
@@ -12482,6 +12482,55 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
+                    // [复制弹窗] 输入偏移与份数，确认后按数值复制（方向由 X/Y 符号决定）
+                    if (showCopyDialog) {
+                        AppDialog(
+                            onDismissRequest = { showCopyDialog = false },
+                            title = { Text(if (copyDialogMode == "PIECE") "复制裁片" else "复制线条") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text(
+                                        "输入偏移量（单位随当前设置，X 向右为正、Y 向上为正）与复制份数；复制到剪贴板方向由正负号决定。",
+                                        fontSize = 12.sp, color = Color(0xFF475569)
+                                    )
+                                    OutlinedTextField(
+                                        value = copyDxInput,
+                                        onValueChange = { copyDxInput = it },
+                                        singleLine = true,
+                                        label = { Text("ΔX（水平偏移）") }
+                                    )
+                                    OutlinedTextField(
+                                        value = copyDyInput,
+                                        onValueChange = { copyDyInput = it },
+                                        singleLine = true,
+                                        label = { Text("ΔY（垂直偏移）") }
+                                    )
+                                    OutlinedTextField(
+                                        value = copyCountInput,
+                                        onValueChange = { copyCountInput = it },
+                                        singleLine = true,
+                                        label = { Text("复制份数") }
+                                    )
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    onClick = {
+                                        val dx = copyDxInput.trim().toFloatOrNull() ?: 0f
+                                        val dy = copyDyInput.trim().toFloatOrNull() ?: 0f
+                                        val cnt = copyCountInput.trim().toIntOrNull() ?: 1
+                                        showCopyDialog = false
+                                        if (copyDialogMode == "PIECE") copySelectedPieces(dx, dy, cnt)
+                                        else copySelectedLine(dx, dy, cnt)
+                                    }
+                                ) { Text("确定") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showCopyDialog = false }) { Text("取消") }
+                            }
+                        )
+                    }
+
                     if (showInputTextDialog) {
                         AppDialog(
                             onDismissRequest = {
@@ -13966,7 +14015,15 @@ class MainActivity : ComponentActivity() {
                                     active = false,
                                     activeColor = Color(0xFF0891B2),
                                     enabled = selectedId >= 0 || selectedOuterPieceIds.isNotEmpty() || lockedPieceGroupIds.isNotEmpty(),
-                                    onClick = { copySelectedPieces() }
+                                    onClick = {
+                                        copyDialogMode = "PIECE"
+                                        val span = max(model?.let { it.maxX - it.minX } ?: 10f, model?.let { it.maxY - it.minY } ?: 10f)
+                                        val def = max(span * 0.05f, 0.8f)
+                                        copyDxInput = String.format(Locale.ROOT, "%.1f", def)
+                                        copyDyInput = String.format(Locale.ROOT, "%.1f", -def)
+                                        copyCountInput = "1"
+                                        showCopyDialog = true
+                                    }
                                 )
 
                                 FloatingToolButton(
@@ -14076,7 +14133,15 @@ class MainActivity : ComponentActivity() {
                                     active = false,
                                     activeColor = Color(0xFF0891B2),
                                     enabled = selectedId >= 0,
-                                    onClick = { copySelectedLine() }
+                                    onClick = {
+                                        copyDialogMode = "LINE"
+                                        val span = max(model?.let { it.maxX - it.minX } ?: 10f, model?.let { it.maxY - it.minY } ?: 10f)
+                                        val def = max(span * 0.04f, 0.6f)
+                                        copyDxInput = String.format(Locale.ROOT, "%.1f", def)
+                                        copyDyInput = String.format(Locale.ROOT, "%.1f", -def)
+                                        copyCountInput = "1"
+                                        showCopyDialog = true
+                                    }
                                 )
 
                                 FloatingToolButton(
