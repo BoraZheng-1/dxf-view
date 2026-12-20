@@ -8685,8 +8685,8 @@ class MainActivity : ComponentActivity() {
                             .map { it.id }
                         // [缝份联动] 把选中裁片联动扩展到整片（同 owner 的对称镜像 + 同放码名的全部尺码），
                         // 这样缝份交换（实虚对换）后，所有关联尺码的缝份一起改，不必逐码操作。
-                        val seedTargets = if (selectedOuterPieceIds.isNotEmpty()) {
-                            selectedOuterPieceIds.filter { it in outerIds }
+                        val seedTargets: Set<Int> = if (selectedOuterPieceIds.isNotEmpty()) {
+                            selectedOuterPieceIds.filter { it in outerIds }.toSet()
                         } else {
                             outerIds.toSet()
                         }
@@ -10647,36 +10647,7 @@ class MainActivity : ComponentActivity() {
                                         ownerPieceId = pid
                                     )
                                 )
-                                // [不再生成多余缝份] 分割只生成两个新裁片的实线外轮廓，
-                                // 缝份由用户后续按需添加，避免每次分割都多出一圈缝份虚线。
-                                // 配套水平布纹线
-                                val bb = computeBounds(
-                                    listOf(DxfEntity.PolylineEntity(id = 0, layer = "", points = pts, closed = true))
-                                )
-                                val midY = (bb[1] + bb[3]) * 0.5f
-                                val spanX = max(bb[2] - bb[0], 0.5f)
-                                val grainMargin = spanX * 0.18f
-                                added.add(
-                                    DxfEntity.LineEntity(
-                                        id = nextEntityId++,
-                                        layer = "GRAINLINE_ARROW",
-                                        start = Pt2D(bb[0] + grainMargin, midY),
-                                        end = Pt2D(bb[2] - grainMargin, midY),
-                                        isInternal = true,
-                                        colorArgb = DrawColorPreset.ORANGE.color.toArgb(),
-                                        dxfColorIndex = DrawColorPreset.ORANGE.dxfColorIndex,
-                                        sourceZipEntry = defaultZipEntry,
-                                        lineStyle = PolylineLineStyle.ARROW,
-                                        strokeWidthPx = strokeW,
-                                        ownerPieceId = pid
-                                    )
-                                )
-                                newInfos[pid] = baseInfo.copy(
-                                    name = "${baseInfo.name.ifEmpty { "裁片" }}-${idx + 1}",
-                                    qty = 1,
-                                    grainMode = 1
-                                )
-                                // [问题4] 切割边用默认缝份，原轮廓边继承原片缝份（无则保持 0，不改动）。
+                                // [线分割加缝] 切割边用默认缝份，原轮廓边继承原片缝份（无则保持 0，不改动）。
                                 val inheritedSeams = inheritSeamsForSplitPiece(
                                     newPts = pts,
                                     cutEdge = result.cutEdge,
@@ -10685,6 +10656,88 @@ class MainActivity : ComponentActivity() {
                                     defaultSeamMm = seamAllowanceMm
                                 )
                                 pieceEdgeSeamsMm = pieceEdgeSeamsMm + (pid to inheritedSeams)
+                                // [线分割加缝] 依据逐边继承宽度真正生成缝份虚线实体（PIECE_SEAM_DASH）：
+                                // 切割边=默认缝份向外、其余边=原片对应边宽度。此前只写入 pieceEdgeSeamsMm
+                                // 却不生成实体，导致分割后画布上看不到缝份线。
+                                val cleanForSeam = seamCanonicalPoly(pts)
+                                val seamOutMm = seamCutWidthsMm(inheritedSeams)
+                                if (cleanForSeam.size >= 3 && seamOutMm.any { abs(it) > 0.01f }) {
+                                    val offsetsUnit = List(cleanForSeam.size) { i ->
+                                        seamOutMm.getOrElse(i) { 0f } / currentUnit.mmFactor
+                                    }
+                                    val seamPts = offsetClosedPolygonSigned(
+                                        poly = cleanForSeam,
+                                        signedOffsetsUnit = offsetsUnit,
+                                        foldBackThresholdUnit = SEAM_FOLDBACK_MM / currentUnit.mmFactor,
+                                        maxInwardUnit = inwardOffsetLimitUnit(cleanForSeam)
+                                    )
+                                    if (seamPts.size >= 3) {
+                                        added.add(
+                                            DxfEntity.PolylineEntity(
+                                                id = nextEntityId++,
+                                                layer = "PIECE_SEAM_DASH",
+                                                points = seamPts,
+                                                closed = true,
+                                                isInternal = true,
+                                                colorArgb = color,
+                                                dxfColorIndex = dxfIdx,
+                                                controlPoints = seamPts,
+                                                arcControlFlags = List(seamPts.size) { false },
+                                                sourceZipEntry = defaultZipEntry,
+                                                lineStyle = PolylineLineStyle.DASHED,
+                                                strokeWidthPx = strokeW,
+                                                ownerPieceId = pid
+                                            )
+                                        )
+                                    }
+                                }
+                                // [布纹线按原裁片] 继承原片布纹线方向/角度，而非强制水平。
+                                // 原片有布纹线（可能由原纸版图层识别）→取其真实角度固化为新片手动模式(3)，
+                                // 保证新片与原片布纹方向一致；否则退回原片 pieceInfo 的 grainMode/grainAngleDeg。
+                                val origGrain = pieceGrainLines[oid]
+                                val newGrainMode: Int
+                                val newGrainAngle: Float
+                                if (origGrain != null) {
+                                    val gdx = origGrain.second.x - origGrain.first.x
+                                    val gdy = origGrain.second.y - origGrain.first.y
+                                    newGrainAngle = Math.toDegrees(atan2(gdy.toDouble(), gdx.toDouble())).toFloat()
+                                    newGrainMode = 3
+                                } else {
+                                    newGrainMode = baseInfo.grainMode
+                                    newGrainAngle = baseInfo.grainAngleDeg
+                                }
+                                val bb = computeBounds(
+                                    listOf(DxfEntity.PolylineEntity(id = 0, layer = "", points = pts, closed = true))
+                                )
+                                val cx = (bb[0] + bb[2]) * 0.5f
+                                val cy = (bb[1] + bb[3]) * 0.5f
+                                val grainHalf = min(bb[2] - bb[0], bb[3] - bb[1]) * 0.15f
+                                val grad = newGrainAngle * (PI / 180.0).toFloat()
+                                val gdx = cos(grad) * grainHalf
+                                val gdy = sin(grad) * grainHalf
+                                if (grainHalf > 1e-4f) {
+                                    added.add(
+                                        DxfEntity.LineEntity(
+                                            id = nextEntityId++,
+                                            layer = "GRAINLINE_ARROW",
+                                            start = Pt2D(cx - gdx, cy - gdy),
+                                            end = Pt2D(cx + gdx, cy + gdy),
+                                            isInternal = true,
+                                            colorArgb = DrawColorPreset.ORANGE.color.toArgb(),
+                                            dxfColorIndex = DrawColorPreset.ORANGE.dxfColorIndex,
+                                            sourceZipEntry = defaultZipEntry,
+                                            lineStyle = PolylineLineStyle.ARROW,
+                                            strokeWidthPx = strokeW,
+                                            ownerPieceId = pid
+                                        )
+                                    )
+                                }
+                                newInfos[pid] = baseInfo.copy(
+                                    name = "${baseInfo.name.ifEmpty { "裁片" }}-${idx + 1}",
+                                    qty = 1,
+                                    grainMode = newGrainMode,
+                                    grainAngleDeg = newGrainAngle
+                                )
                             }
                             val originalGroupIds = collectPieceGroupIds(current.entities, outer)
                             if (!keepOriginal) {
