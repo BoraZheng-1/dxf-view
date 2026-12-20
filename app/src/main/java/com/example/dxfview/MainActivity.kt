@@ -667,7 +667,17 @@ private fun stitchFullGradeBlockEntities(src: List<DxfEntity>): List<DxfEntity> 
     //   之前硬编码"层14=外框"会把内层(层14)画成虚线、外层(层1)画成实线，正好画反
     //   （用户反馈"实线虚线反了、外框线成实线"）。统一改为按几何面积最大者判定外框，
     //   与层号/层名无关，两份文件都能正确：外层虚线缝份、内层实线净样。
-    val outerLayer = stitchedByLayer.maxByOrNull { polygonAreaAbs(it.value.points) }?.key
+    // [分不出裁片修复] 只有当拼出「≥2 个」闭合轮廓层时，才区分外框虚线缝份 / 内框实线净样。
+    // 别的软件导出的 DXF（如 020302/030299）块内往往只有净样一层能拼出闭合圈：
+    //   020302 层14缝份仅 1 段（几何首尾重合但 group70=0，stitch 因 segs.size<2 跳过）；
+    //   030299 干脆没有缝份层。
+    // 旧逻辑 outerLayer 总取"面积最大者"，只剩一层时这唯一净样就被判成 PIECE_SEAM_DASH 虚线，
+    // 于是没有任何 isOuterSolidEntity 实线外轮廓 → assignPieceOwnershipOnLoad 归属全空、
+    // initGradedAndPieceInfo 也挂不上裁片 → 界面表现为"打不开/分不出裁片"。
+    // 只拼出一层时它就该是净样实线，保证至少一个可识别的裁片外轮廓；不影响有两层的旧文件。
+    val outerLayer = if (stitchedByLayer.size >= 2) {
+        stitchedByLayer.maxByOrNull { polygonAreaAbs(it.value.points) }?.key
+    } else null
     val result = mutableListOf<DxfEntity>()
     for (e in src) {
         if (e is DxfEntity.PolylineEntity && e.id in consumedIds) {
@@ -1918,26 +1928,70 @@ private fun applyPdfDxfRoles(model: DxfModel): DxfModel {
         pt.x >= r.minX && pt.x <= r.maxX && pt.y >= r.minY && pt.y <= r.maxY &&
             isPointInsidePolygon(pt, r.pts)
 
+    // [PDF裁片内外配对] 本 App 导出 PDF（填色开启）时，每个裁片会画出两个黑色闭合轮廓：
+    //  净样(内圈，带填色) + 缝份毛样外框(外圈，仅描边)。解析后两者同为 PDF_NET 圈。
+    //  若不做配对，一片会被拆成两个独立裁片（12 圈→12 片），缝份 owner 落空、
+    //  裁片名挂到错圈 —— 即"插入 PDF 有些裁片未生成/缝份不跟随/裁片名没有"。
+    //  按几何包含关系配对：被更大黑圈包含的小圈=净样(实线锚点)；包含者大圈=缝份外框(虚线,owner=净样)。
+    //  面积比限 0.9~1.8，避免把远小于净样的口袋/镂空误当缝份对；无嵌套的简单 PDF 不受影响。
+    val netN = netRings.size
+    val ringParent = IntArray(netN) { -1 } // i 的直接外框(包含它的最小圈)
+    for (i in 0 until netN) {
+        for (j in 0 until netN) {
+            if (i == j) continue
+            if (netRings[j].area > netRings[i].area && inside(netRings[i].rep, netRings[j])) {
+                if (ringParent[i] < 0 || netRings[j].area < netRings[ringParent[i]].area) ringParent[i] = j
+            }
+        }
+    }
+    val isSeamOuter = BooleanArray(netN) { false }
+    val seamNetOwner = IntArray(netN) { -1 }
+    for (j in 0 until netN) {
+        val children = (0 until netN).filter { ringParent[it] == j }
+        if (children.isEmpty()) continue
+        val netIdx = children.maxByOrNull { netRings[it].area } ?: continue
+        val ratio = netRings[j].area / netRings[netIdx].area
+        if (ratio in 0.9f..1.8f) {
+            isSeamOuter[j] = true
+            seamNetOwner[j] = netIdx
+        }
+    }
+    // 真正的净样裁片锚点（排除被降级为缝份外框的圈），供缝份圈/内部线归属使用
+    val netAnchors = netRings.filterIndexed { idx, _ -> !isSeamOuter[idx] }
+
     // 净样圈 → 独立裁片锚点（实线），owner 指向自身。
-    // 缝份圈 → 归属到它所包含的最大净样；橙色虚线 + PIECE_SEAM_DASH，使 isSeamEntity/交换/联动生效。
+    // 缝份外框圈 → 虚线 + PIECE_SEAM_DASH，owner 指向它包含的净样，随净样一起移动。
     val result = mutableListOf<DxfEntity>()
     // 文字与其它实体先原样保留（裁片名由此保留，extractPdfPieceInfo 才能带入）。
     src.forEach { e ->
         if (e !is DxfEntity.PolylineEntity) result.add(e)
     }
-    for (net in netRings) {
+    for (idx in netRings.indices) {
+        val net = netRings[idx]
         val t = templateOf(net.id) ?: continue
-        result.add(
-            t.copy(
-                layer = "PDF_NET_SOLID", points = net.pts, closed = true,
-                isInternal = false, lineStyle = PolylineLineStyle.SOLID, ownerPieceId = net.id
+        if (isSeamOuter[idx]) {
+            // 外圈(缝份毛样)：橙色虚线缝份，归属到它包含的小圈(净样)，随净样整片移动。
+            result.add(
+                t.copy(
+                    layer = "PIECE_SEAM_DASH_PDF", points = net.pts, closed = true,
+                    isInternal = true, lineStyle = PolylineLineStyle.DASHED,
+                    ownerPieceId = netRings[seamNetOwner[idx]].id
+                )
             )
-        )
+        } else {
+            // 净样内圈：实线裁片锚点，owner 指向自身。
+            result.add(
+                t.copy(
+                    layer = "PDF_NET_SOLID", points = net.pts, closed = true,
+                    isInternal = false, lineStyle = PolylineLineStyle.SOLID, ownerPieceId = net.id
+                )
+            )
+        }
     }
     for (sr in seamRings) {
         val t = templateOf(sr.id) ?: continue
-        // 被该缝份圈包含的最大净样作为它的主人；没有则取面积最接近且在其内的净样。
-        val host = netRings.filter { inside(it.rep, sr) }.maxByOrNull { it.area }
+        // 被该缝份圈包含的最大净样锚点作为它的主人；归属只用净样锚点，不挂到缝份外框圈。
+        val host = netAnchors.filter { inside(it.rep, sr) }.maxByOrNull { it.area }
         val isOuterSeam = host != null && sr.area >= host.area * 0.75f
         if (isOuterSeam) {
             result.add(
@@ -1947,8 +2001,8 @@ private fun applyPdfDxfRoles(model: DxfModel): DxfModel {
                 )
             )
         } else {
-            // 内部闭合结构线：虚线、归属所在净样，不当外框缝份。
-            val owner = netRings.filter { inside(sr.rep, it) }.maxByOrNull { it.area }?.id ?: host?.id
+            // 内部闭合结构线：虚线、归属所在净样锚点，不当外框缝份。
+            val owner = netAnchors.filter { inside(sr.rep, it) }.maxByOrNull { it.area }?.id ?: host?.id
             result.add(
                 t.copy(
                     layer = "PDF_INNER_DASH", points = sr.pts, closed = true,
@@ -1957,10 +2011,10 @@ private fun applyPdfDxfRoles(model: DxfModel): DxfModel {
             )
         }
     }
-    // 剩余开放线（内部线/结构线）：虚线、按起点归属所在净样，绝不删除。
+    // 剩余开放线（内部线/结构线）：虚线、按起点归属所在净样锚点，绝不删除。
     for (line in netOpen + seamOpen + otherRaw) {
         val anchor = line.points.firstOrNull() ?: continue
-        val owner = netRings.filter { inside(anchor, it) }.maxByOrNull { it.area }?.id
+        val owner = netAnchors.filter { inside(anchor, it) }.maxByOrNull { it.area }?.id
         result.add(
             line.copy(
                 layer = "PDF_INNER_DASH", isInternal = true,
@@ -11153,16 +11207,14 @@ class MainActivity : ComponentActivity() {
                                 return
                             }
 
-                            val (parsed, nextIdAfterDxf) = DxfParser.parseBytes(bytes, startId = 100000)
-                            if (parsed.isBinaryDxf) {
-                                zipSession = null
-                                statusText = "暂不支持二进制 DXF，请导出 ASCII DXF"
-                                return
-                            }
-                            // 导入按所选文件单位解析，但打开后统一以 cm 显示（物理尺寸不变）：
-                            // 文件数值(chosenUnit) × chosenUnit.mmFactor / 10 = cm 数值
-                            val unitRatio = chosenUnit.mmFactor / LengthUnit.CM.mmFactor
-                            val unitModel = normalizeImportedTexts(scaleModel(parsed, unitRatio))
+                            // [大文件ANR修复] DXF 解析搬到后台线程：对照 PDF 分支已有的
+                            // Thread + Handler 模式。030299 约 4.8 万实体，parseBytes 内的
+                            // assignPieceOwnershipOnLoad 是 O(实体×外轮廓) 的逐实体归属计算，
+                            // 在主线程跑会触发系统"应用无响应"对话框（截图场景）。
+                            // 原"解析 + 初始化"逻辑整体抽成局部函数，解析结果回主线程后调用；
+                            // 函数体内的 return 语义保持不变（只返回该局部函数）。
+                            statusText = "正在解析 DXF，请稍候…"
+                            fun applyParsedDxf(unitModel: DxfModel, nextIdAfterDxf: Int) {
                             // [插入] 把新文件实体追加到当前 model：重新编号避免 id 冲突，
                             // 并保留当前文件状态（不重置 undo/selection/单位）。
                             if (pendingIsInsert) {
@@ -11175,6 +11227,14 @@ class MainActivity : ComponentActivity() {
                                 // 插入也遵循导入范围选择：选了基码则先把待插入的全码文件裁到基准码一套，
                                 // 避免插入后所有尺码平铺、不合并成一个整体。
                                 val insertModel = if (!importFull) trimModelToBaseSize(unitModel) else unitModel
+                                // [DXF插入裁片信息] 插入与打开一致：都要把裁片名/尺码/面料/数量带入。
+                                // reIdAndAppend 已把待插入文件的 gradedGroups / pieceQtyByName / pieceFabricByName
+                                // 按新 id 并入 inserted；这里记住插入前的 id 下限、旧 pieceInfoMap 与基准码，
+                                // 插入后重新提取，只取新 id(>= nextIdBeforeInsert) 的信息并 + 合并回，
+                                // 保证新插入裁片信息生效、原有（可能已编辑）裁片信息不被覆盖。
+                                val nextIdBeforeInsert = nextEntityId
+                                val infoBeforeInsert = pieceInfoMap
+                                val baseSizeBeforeInsert = gradedBaseSize
                                 val (inserted, newNextId) = reIdAndAppend(cur, insertModel, nextEntityId)
                                 model = inserted
                                 allInitialEntities = inserted.entities.associateBy { it.id }
@@ -11186,8 +11246,12 @@ class MainActivity : ComponentActivity() {
                                 selectedOuterPieceIds = emptySet()
                                 lockedPieceGroupIds = emptySet()
                                 fitCounter++
+                                initGradedAndPieceInfo(inserted)
+                                pieceInfoMap = infoBeforeInsert + pieceInfoMap.filterKeys { it >= nextIdBeforeInsert }
+                                gradedBaseSize = baseSizeBeforeInsert
                                 statusText = "已插入 ${insertModel.entities.size} 个图元到当前文件" +
-                                    (if (!importFull && insertModel.entities.size != unitModel.entities.size) "（仅基准码）" else "")
+                                    (if (!importFull && insertModel.entities.size != unitModel.entities.size) "（仅基准码）" else "") +
+                                    "（含裁片信息）"
                                 return
                             }
                             currentBaseFileName = baseName
@@ -11240,6 +11304,33 @@ class MainActivity : ComponentActivity() {
                             if (convertSeams) convertImportedSeamsRoles()
                             statusText = "已加载 ${model?.entities?.size ?: unitModel.entities.size} 个图元 (${chosenUnit.label})" +
                                 (if (importedBaseOnly) "（仅基准码 ${model?.detectedBaseSize ?: ""}，手机流畅模式）" else "（全码）")
+                            } // end applyParsedDxf
+
+                            // 后台线程执行 parseBytes（重计算），完成后把结果交回主线程更新 UI。
+                            Thread {
+                                val pair: Pair<DxfModel, Int>? = try {
+                                    val p = DxfParser.parseBytes(bytes, startId = 100000)
+                                    if (p.first.isBinaryDxf) {
+                                        null
+                                    } else {
+                                        // 导入按所选文件单位解析，打开后统一以 cm 显示（物理尺寸不变）
+                                        val ratio = chosenUnit.mmFactor / LengthUnit.CM.mmFactor
+                                        normalizeImportedTexts(scaleModel(p.first, ratio)) to p.second
+                                    }
+                                } catch (t: Throwable) { null }
+                                Handler(Looper.getMainLooper()).post {
+                                    if (pair == null) {
+                                        zipSession = null
+                                        statusText = "DXF 解析失败：文件可能过大、损坏或为二进制 DXF"
+                                        return@post
+                                    }
+                                    try {
+                                        applyParsedDxf(pair.first, pair.second)
+                                    } catch (e: Exception) {
+                                        statusText = "打开失败: ${e.message ?: "未知错误"}"
+                                    }
+                                }
+                            }.start()
                         } catch (e: Exception) {
                             statusText = "打开失败: ${e.message ?: "未知错误"}"
                         }
