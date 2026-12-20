@@ -756,11 +756,29 @@ private fun trimModelToBaseSize(m: DxfModel): DxfModel {
  * 对称只用于「镜像补全」功能，绝不在此把左右片并进同一移动组。
  */
 private fun expandPieceIdsToLinkedGroup(m: DxfModel, seedIds: Set<Int>): Set<Int> {
-    if (m.gradedIdMeta.isEmpty() || m.gradedGroups.isEmpty()) return seedIds
+    val result = LinkedHashSet<Int>(seedIds)
+
+    // [对称片联动] 对称生成的镜像与原片共用 ownerPieceId，逻辑上是"一个"裁片。
+    // 把与种子实体同 owner 的所有实体纳入联动组，调左边/右边即可一起修改。
+    // 注意：原始 DXF 的左右独立片（左前/右前）ownerPieceId 不同，不会被误并。
+    val seedOwners = HashSet<Int>()
+    seedIds.forEach { id ->
+        val e = m.entities.firstOrNull { it.id == id }
+        // 若种子本身就是锚点（owner 指向自己或为空），用其 id 作为 owner key
+        val owner = e?.ownerPieceId ?: if (e != null && isOuterSolidEntity(e)) id else null
+        if (owner != null) seedOwners.add(owner)
+    }
+    if (seedOwners.isNotEmpty()) {
+        m.entities.forEach { e ->
+            val owner = e.ownerPieceId ?: if (isOuterSolidEntity(e)) e.id else null
+            if (owner != null && owner in seedOwners) result.add(e.id)
+        }
+    }
+
+    if (m.gradedIdMeta.isEmpty() || m.gradedGroups.isEmpty()) return result
     val seedBases = LinkedHashSet<String>()
     seedIds.forEach { m.gradedIdMeta[it]?.baseName?.let { b -> seedBases.add(b) } }
-    if (seedBases.isEmpty()) return seedIds
-    val result = LinkedHashSet<Int>(seedIds)
+    if (seedBases.isEmpty()) return result
     for (g in m.gradedGroups) {
         // 精确按裁片名匹配：左前与右前是不同裁片，不会被一起纳入
         if (g.baseName in seedBases) g.sizeEntityIds.values.forEach { result.addAll(it) }
@@ -1559,6 +1577,12 @@ private fun isInnerHoleLine(ent: DxfEntity, entities: List<DxfEntity>): Boolean 
         val outerArea = polygonAreaAbs(cleanClosedPolygonVertices(outer.points))
         // 真正镂空须显著小于外轮廓；阈值收紧到 30%，避免面积接近的同级裁片互判为洞。
         if (outerArea > 1e-3f && entArea > outerArea * 0.30f) return@any false
+        // [内线识别精准] 真正的镂空必须完整落在裁片内部、与外轮廓边保持留白。
+        // 贴着外轮廓底边/侧边的实线（净样分割线、结构线）不算洞，避免被误判成红色镂空线。
+        val inset = min(ob[2] - ob[0], ob[3] - ob[1]) * 0.02f
+        if (sb[0] - ob[0] < inset || ob[2] - sb[2] < inset ||
+            sb[1] - ob[1] < inset || ob[3] - sb[3] < inset
+        ) return@any false
         samples.count { p -> isPointInsidePolygon(p, outer.points) } * 2 >= samples.size
     }
 }
@@ -1680,6 +1704,11 @@ private fun computeHoleLineIds(entities: List<DxfEntity>): Set<Int> {
                     sbMaxX > b[2] + 1e-3f || sbMaxY > b[3] + 1e-3f
                 ) continue
                 if (o.area > 1e-3f && entArea > o.area * 0.30f) continue
+                // [内线识别精准] 与 isInnerHoleLine 一致：镂空须完整落在裁片内部、与外轮廓边留白。
+                val inset = min(b[2] - b[0], b[3] - b[1]) * 0.02f
+                if (sbMinX - b[0] < inset || b[2] - sbMaxX < inset ||
+                    sbMinY - b[1] < inset || b[3] - sbMaxY < inset
+                ) continue
                 if (samples.count { p -> isPointInsidePolygon(p, o.pts) } * 2 >= samples.size) {
                     isHole = true
                     break@outerLoop
@@ -1883,10 +1912,20 @@ private fun applyPdfDxfRoles(model: DxfModel): DxfModel {
                 val root = rootAnchor(e.id)
                 restyled.add(e.copy(isInternal = false, lineStyle = PolylineLineStyle.SOLID, ownerPieceId = root))
             }
-            // 闭合碎段（虚线 dash 片段）：虚线 + 归属所在裁片。
+            // [PDF缝份修复] 闭合碎段（虚线 dash 片段）：虚线 + 归属所在裁片，
+            // 并打上 PIECE_SEAM_DASH 前缀，使 isSeamEntity 识别为缝份线——
+            // 这样外框/内部虚线会统一显示橙色、随裁片联动、可被缝份交换选中，
+            // 净样实线与缝份虚线通过 ownerPieceId 连成"一个整体"。
             e is DxfEntity.PolylineEntity && e.points.size >= 3 -> {
                 val owner = anchorForPoint(polygonCentroid(cleanClosedPolygonVertices(e.points)))
-                restyled.add(e.copy(isInternal = true, lineStyle = PolylineLineStyle.DASHED, ownerPieceId = owner))
+                restyled.add(
+                    e.copy(
+                        layer = "PIECE_SEAM_DASH_${e.layer}",
+                        isInternal = true,
+                        lineStyle = PolylineLineStyle.DASHED,
+                        ownerPieceId = owner
+                    )
+                )
             }
             // 开放内部线：归属所在裁片，保留原线型。
             e is DxfEntity.LineEntity -> {
@@ -6785,8 +6824,13 @@ fun CadCanvasView(
 
                 // 尺码分色：实体属于放码组时按所属尺码着色（优先级低于选中/镂空线）
                 val sizeColorOf = currentModel.gradedIdMeta[ent.id]?.let { gradeSizeColors[it.size] }
+                // [缝份线统一橙色] 缝份线（外框虚线/内部缝份）统一显示橙色，便于与净样实线区分；
+                // 选中裁片时也保持橙色（不被选中黄色覆盖），满足"选中后也是橙色"的要求。
+                // 优先级：镂空红 > 缝份橙 > 选中黄 > 尺码色 > 自定义色 > 默认蓝。
+                val isSeamVisual = isSeamEntity(ent) || ent.layer.startsWith("PIECE_SEAM")
                 val strokeColor = when {
                     isHoleLine -> Color(0xFFEF4444) // 镂空线固定红色，不可改色
+                    isSeamVisual -> Color(0xFFFF8A3D) // 缝份线统一橙色（选中时也保持）
                     isSelected -> Color(0xFFFACC15)
                     sizeColorOf != null -> sizeColorOf
                     customColor != null -> customColor
@@ -8608,8 +8652,10 @@ class MainActivity : ComponentActivity() {
                             val poly = cleanClosedPolygonVertices(ent.points)
                             if (poly.size < 3) return@forEachIndexed
                             val area = polygonAreaAbs(poly)
-                            // 缝份圈面积应与轮廓同量级且不超过轮廓太多
-                            if (area < outlineArea * 0.30f || area > outlineArea * 1.05f) return@forEachIndexed
+                            // 缝份圈面积应与轮廓同量级。毛样缝份外圈通常比净样大一圈，
+                            // 旧上限 1.05f 过严会把真正的外框虚线缝份漏掉（与 assignPieceOwnershipOnLoad
+                            // 的 1.80f 上限不一致），导致 DXF 导入后缝份交换"无反应"。放宽到 1.80f。
+                            if (area < outlineArea * 0.30f || area > outlineArea * 1.80f) return@forEachIndexed
                             val center = polygonCentroid(poly)
                             val centerDist = hypot(center.x - outlineCenter.x, center.y - outlineCenter.y)
                             val areaDiff = abs(area - outlineArea)
@@ -8637,11 +8683,14 @@ class MainActivity : ComponentActivity() {
                         val outerIds = current.entities.filterIsInstance<DxfEntity.PolylineEntity>()
                             .filter { it.points.size >= 3 && isOuterSolidEntity(it) }
                             .map { it.id }
-                        val targets = if (selectedOuterPieceIds.isNotEmpty()) {
+                        // [缝份联动] 把选中裁片联动扩展到整片（同 owner 的对称镜像 + 同放码名的全部尺码），
+                        // 这样缝份交换（实虚对换）后，所有关联尺码的缝份一起改，不必逐码操作。
+                        val seedTargets = if (selectedOuterPieceIds.isNotEmpty()) {
                             selectedOuterPieceIds.filter { it in outerIds }
                         } else {
                             outerIds.toSet()
                         }
+                        val targets = expandPieceIdsToLinkedGroup(current, seedTargets).filter { it in outerIds }.toSet()
                         if (targets.isEmpty()) {
                             statusText = "当前没有裁片可交换"
                             return
