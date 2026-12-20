@@ -650,10 +650,20 @@ private fun stitchFullGradeBlockEntities(src: List<DxfEntity>): List<DxfEntity> 
 
     if (stitchedByLayer.isEmpty()) return src
 
-    // 面积最大的闭合圈 = 缝份毛样(外框)，其余较小的闭合圈 = 净样裁片线(内框)。
-    // 需求：内框(净样)→实线，外框(缝份毛样)→虚线，形状(顶点坐标)完全不变。
-    // 注意：服装纸样里缝份圈比净样圈大，因此"面积最大"对应外框缝份，不能当净样。
-    val outerLayer = stitchedByLayer.maxByOrNull { polygonAreaAbs(it.value.points) }?.key
+    // 缝份毛样(外框)→虚线，净样裁片线(内框)→实线，形状(顶点坐标)完全不变。
+    // [角色判定修复] 原按"面积最大=外框缝份"判定，但实测用户文件层1净样面积(22830)
+    //   反而大于层14缝份面积(15083)，导致净样被误判成虚线缝份、缝份被当成实线净样，
+    //   缝份交换因此找不到正确的缝份圈（点导入裁片交换无反应）。
+    //   DXF 图层约定：层14 / 名称含 SEAM、缝份、FOLD 的为缝份；层1 为净样。
+    //   优先按图层约定识别缝份层；仅当无任何约定图层时才退回面积启发式。
+    fun isSeamLayerName(lay: String): Boolean {
+        val u = lay.uppercase(Locale.ROOT)
+        return lay == "14" || lay == "1-14" || u.contains("SEAM") ||
+            lay.contains("缝份") || u.contains("FOLD") || u.startsWith("PIECE_SEAM") ||
+            u.contains("ALLOW")
+    }
+    val outerLayer = (stitchedByLayer.keys.firstOrNull(::isSeamLayerName)
+        ?: stitchedByLayer.maxByOrNull { polygonAreaAbs(it.value.points) }?.key)
     val result = mutableListOf<DxfEntity>()
     for (e in src) {
         if (e is DxfEntity.PolylineEntity && e.id in consumedIds) {
@@ -1903,21 +1913,67 @@ private fun applyPdfDxfRoles(model: DxfModel): DxfModel {
     }
 
     val bodyIds = body.map { it.id }.toSet()
+    val ringById = body.associateBy { it.id }
+
+    // [PDF双圈角色修复] 实测导出 PDF 每裁片是"灰大外框(缝份毛样)+黑小内框(净样)"两圈闭合实线。
+    // 原实现把所有 body 圈都设成 SOLID 实线，导致外框没有虚线、裁片不成一个整体。
+    // 现按嵌套关系区分：
+    //   - 顶层 anchor(最大外圈)=缝份外框 → 橙色虚线 + PIECE_SEAM_DASH，owner 指向净样；
+    //   - 其最大子圈=净样 → 实线裁片身份，owner 指向自身；
+    //   - 其余内部圈/碎段 → 虚线内部线，owner 指向所在净样。
+    // 这样净样实线与缝份/内部虚线通过 ownerPieceId 连成"一个整体"，且缝份可被交换选中。
+    val childrenOf = HashMap<Int, MutableList<Ring>>()
+    for (r in body) {
+        parentOf[r.id]?.let { pid -> childrenOf.getOrPut(pid) { mutableListOf() }.add(r) }
+    }
+    val netIdOf = HashMap<Int, Int>()      // anchorId -> 净样圈id
+    val seamIds = HashSet<Int>()           // 缝份外框圈id
+    val netIds = HashSet<Int>()            // 净样圈id
+    for (a in anchors) {
+        val net = childrenOf[a.id].orEmpty().maxByOrNull { it.area }
+        if (net != null) {
+            netIdOf[a.id] = net.id
+            netIds.add(net.id)
+            seamIds.add(a.id)
+        } else {
+            netIdOf[a.id] = a.id
+            netIds.add(a.id)
+        }
+    }
+    // 净样圈代表多边形/包围盒，供内部线归属判定（只归属到净样，而非外框缝份）。
+    val netRings = netIds.mapNotNull { ringById[it] }
+    fun ownerNetForPoint(pt: Pt2D): Int? {
+        for (r in netRings) {
+            if (pt.x in r.minX..r.maxX && pt.y in r.minY..r.maxY &&
+                isPointInsidePolygon(pt, r.poly)) return r.id
+        }
+        return null
+    }
+
     val restyled = mutableListOf<DxfEntity>()
     for (e in src) {
         if (e.id in dropIds) continue
         when {
-            // 主体轮廓：实线净样；每片 owner 指向自身锚点（多片互相独立）。
-            e is DxfEntity.PolylineEntity && e.id in bodyIds -> {
-                val root = rootAnchor(e.id)
-                restyled.add(e.copy(isInternal = false, lineStyle = PolylineLineStyle.SOLID, ownerPieceId = root))
+            // 缝份外框（最外圈）：虚线 + PIECE_SEAM_DASH + 归属净样 → 显示橙色缝份线
+            e is DxfEntity.PolylineEntity && e.id in seamIds -> {
+                val netId = netIdOf[e.id] ?: e.id
+                restyled.add(
+                    e.copy(
+                        layer = "PIECE_SEAM_DASH_${e.layer}",
+                        isInternal = true,
+                        lineStyle = PolylineLineStyle.DASHED,
+                        ownerPieceId = netId
+                    )
+                )
             }
-            // [PDF缝份修复] 闭合碎段（虚线 dash 片段）：虚线 + 归属所在裁片，
-            // 并打上 PIECE_SEAM_DASH 前缀，使 isSeamEntity 识别为缝份线——
-            // 这样外框/内部虚线会统一显示橙色、随裁片联动、可被缝份交换选中，
-            // 净样实线与缝份虚线通过 ownerPieceId 连成"一个整体"。
+            // 净样（内框）：实线裁片身份，owner 指向自身
+            e is DxfEntity.PolylineEntity && e.id in netIds -> {
+                restyled.add(e.copy(isInternal = false, lineStyle = PolylineLineStyle.SOLID, ownerPieceId = e.id))
+            }
+            // 其它 body 圈（更深嵌套的内部结构线）与闭合碎段：虚线内部线，归属所在净样，
+            // 统一橙色显示，避免被 isInnerHoleLine 误判成红色镂空线。
             e is DxfEntity.PolylineEntity && e.points.size >= 3 -> {
-                val owner = anchorForPoint(polygonCentroid(cleanClosedPolygonVertices(e.points)))
+                val owner = ownerNetForPoint(polygonCentroid(cleanClosedPolygonVertices(e.points)))
                 restyled.add(
                     e.copy(
                         layer = "PIECE_SEAM_DASH_${e.layer}",
@@ -1927,9 +1983,9 @@ private fun applyPdfDxfRoles(model: DxfModel): DxfModel {
                     )
                 )
             }
-            // 开放内部线：归属所在裁片，保留原线型。
+            // 开放内部线：归属所在净样，保留原线型。
             e is DxfEntity.LineEntity -> {
-                val owner = anchorForPoint(e.start)
+                val owner = ownerNetForPoint(e.start)
                 restyled.add(e.copy(ownerPieceId = owner))
             }
             else -> restyled.add(e)
@@ -1937,6 +1993,59 @@ private fun applyPdfDxfRoles(model: DxfModel): DxfModel {
     }
     val b = computeBounds(restyled)
     return model.copy(entities = restyled, minX = b[0], minY = b[1], maxX = b[2], maxY = b[3])
+}
+
+/**
+ * [PDF裁片名恢复] 从导入 PDF 的文字实体里提取每个净样裁片的名称/尺码/面料/数量。
+ * 本 App 另存 PDF 时按"名称 / 尺码 面料 / Quantity: N"三行写在裁片质心附近，
+ * 重新打开时这些文字是标准 TextEntity（Skia ToUnicode）。这里按质心就近归属，
+ * 只遍历少量净样外轮廓 × 文字实体，避免对成千上万折线跑 O(n²) 卡死主线程。
+ */
+private fun extractPdfPieceInfo(model: DxfModel): Map<Int, PieceInfo> {
+    val texts = model.entities.filterIsInstance<DxfEntity.TextEntity>()
+    if (texts.isEmpty()) return emptyMap()
+    val nets = model.entities.filterIsInstance<DxfEntity.PolylineEntity>()
+        .filter { it.points.size >= 3 && isOuterSolidEntity(it) }
+    if (nets.isEmpty()) return emptyMap()
+    val qtyRe = Regex("Quantity\\s*[:：]\\s*(\\d+)", RegexOption.IGNORE_CASE)
+    val nameRe = Regex("Piece\\s*Name\\s*[:：]\\s*(.+)", RegexOption.IGNORE_CASE)
+    val sizeRe = Regex("SIZE\\s*[:：]\\s*(\\S+)", RegexOption.IGNORE_CASE)
+    val fabRe = Regex("(Fabric|Material)\\s*[:：]\\s*(.+)", RegexOption.IGNORE_CASE)
+    val out = mutableMapOf<Int, PieceInfo>()
+    for (net in nets) {
+        val poly = cleanClosedPolygonVertices(net.points)
+        if (poly.size < 3) continue
+        val c = polygonCentroid(poly)
+        val tol = max(polyDiagonal(poly) * 0.55f, 1f)
+        var name = ""; var size = ""; var fab = ""; var qty = 1
+        val near = texts.filter { hypot(it.position.x - c.x, it.position.y - c.y) <= tol }
+            .sortedBy { it.position.y } // 导出时名称在最上、Quantity 在最下；y 方向按导出坐标
+        near.forEach { te ->
+            val t = te.text.trim()
+            if (t.isEmpty()) return@forEach
+            // 只跳过纯序号/#N/NM 这类非信息行；Quantity/SIZE/名称行正是要提取的内容，不能跳过。
+            if (Regex("^#\\s*\\d+$").matches(t) || Regex("^NM\\b", RegexOption.IGNORE_CASE).matches(t) ||
+                Regex("^[+-]?\\d+(\\.\\d+)?$").matches(t)
+            ) return@forEach
+            nameRe.find(t)?.let { name = it.groupValues[1].trim() }
+            sizeRe.find(t)?.let { size = it.groupValues[1].trim() }
+            fabRe.find(t)?.let { fab = it.groupValues[2].trim() }
+            qtyRe.find(t)?.let { qty = it.groupValues[1].toIntOrNull()?.coerceIn(1, 9999) ?: 1 }
+            // 纯名称行（导出第一行，非关键字、非数量/尺码/面料）：作为裁片名兜底。
+            // PDF 导出的中文裁片名("领头/后片/前片/袖中")即此类，必须保留。
+            val isKeywordLine = nameRe.containsMatchIn(t) || sizeRe.containsMatchIn(t) ||
+                fabRe.containsMatchIn(t) || qtyRe.containsMatchIn(t)
+            if (!isKeywordLine && !t.contains(":") && !t.contains("：") &&
+                !t.equals("Quantity", ignoreCase = true) && t.length <= 40
+            ) {
+                if (name.isEmpty()) name = t
+            }
+        }
+        if (name.isNotEmpty() || size.isNotEmpty() || fab.isNotEmpty()) {
+            out[net.id] = PieceInfo(name = name, size = size, fabric = fab, qty = qty, grainMode = 0)
+        }
+    }
+    return out
 }
 
 /**
@@ -10896,11 +11005,10 @@ class MainActivity : ComponentActivity() {
                                         fitCounter++
                                         seamSwapUndo.clear()
                                         seamSwapEdgeUndo.clear()
-                                        // PDF 只解析矢量路径、不含文字元数据/放码组，原 initGradedAndPieceInfo
-                                        // 对它只会产出空的 pieceInfoMap，却要对每条折线跑 O(n²) 的 isPieceOuter
-                                        // （实测样本 4116 条 → 上千万次重计算卡死主线程）。这里直接重置状态即可。
+                                        // [PDF裁片名恢复] 从 PDF 文字实体恢复每个净样裁片的名称/尺码/面料/数量。
+                                        // 只对少量净样圈×文字做就近匹配，避免对成千上万折线跑 O(n²) 卡主线程。
                                         gradedBaseSize = null
-                                        pieceInfoMap = emptyMap()
+                                        pieceInfoMap = extractPdfPieceInfo(unitModel)
                                         importedBaseOnly = false
                                         statusText = if (unitModel.entities.isEmpty()) {
                                             "PDF 未提取到矢量线条（可能是扫描件/纯文字 PDF，或页面被栅格化）"
