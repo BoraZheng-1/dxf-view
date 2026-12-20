@@ -5282,7 +5282,7 @@ private object DxfParser {
                     // DXF/PDF 原文件自带的标注（NM、0.80、#序号、元数据等）不写入 PDF。
                     if (ent.userText) {
                         val (tx, ty) = toPt(ent.position)
-                        textPaint.textSize = (max(ent.height * effMmPerUnit * mmToPt, 6f)).coerceAtMost(72f)
+                        textPaint.textSize = (ent.height * effMmPerUnit * mmToPt).toFloat().coerceIn(6f, 72f)
                         canvas.drawText(ent.text.replace("\n", " "), tx, ty, textPaint)
                         textPaint.textSize = 9f
                     }
