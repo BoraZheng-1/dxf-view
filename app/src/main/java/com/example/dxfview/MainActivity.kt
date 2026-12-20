@@ -2056,60 +2056,89 @@ private object PdfVectorParser {
         } catch (e: Exception) { "" }
     }
 
-    // 扫描所有 /ToUnicode 引用对象，解析 bfchar/bfrange，合并为 code -> 字符串。
-    private fun parseUnicodeMaps(latin: String, bytes: ByteArray): Map<Int, String> {
+    // 字体名 -> cmap 映射集合。Skia 导出的 PDF 会把每个汉字/符号做成独立 Type3 字体，
+    // 各自 ToUnicode 里 code 会重复（实测 code156 在 F6=领、F8=袖；code29 在 F5=a、F10=前）。
+    // 旧实现把所有字体 cmap 合并成一个 map，后写覆盖先写，导致"领头"变"袖头"、
+    // "Quantity"变"Qu前ntity"，裁片名称/数量全错。这里按字体资源名分别保存，解码时按当前字体取用。
+    data class FontCmaps(val merged: Map<Int, String>, val byFont: Map<String, Map<Int, String>>)
+
+    private fun parseCmapStream(objNum: Int, latin: String, bytes: ByteArray): Map<Int, String> {
         val result = mutableMapOf<Int, String>()
-        val refRe = Regex("/ToUnicode\\s+(\\d+)\\s+0\\s+R")
-        for (m in refRe.findAll(latin)) {
-            val objNum = m.groupValues[1].toInt()
-            val objRe = Regex("(?:^|[^\\d])$objNum\\s+0\\s+obj\\b")
-            val om = objRe.find(latin) ?: continue
-            val stIdx = latin.indexOf("stream", om.range.last + 1)
-            if (stIdx < 0) continue
-            var dataStart = stIdx + 6
-            if (dataStart < latin.length && latin[dataStart] == '\r') dataStart++
-            if (dataStart < latin.length && latin[dataStart] == '\n') dataStart++
-            val dictOpen = latin.lastIndexOf("<<", stIdx)
-            val dict = if (dictOpen >= 0 && stIdx - dictOpen < 512) latin.substring(dictOpen, stIdx) else ""
-            var dataEnd = latin.indexOf("endstream", dataStart)
-            if (dataEnd < 0) break
-            val lm = Regex("/Length\\s+(\\d+)(?!\\s+\\d+\\s+R)").find(dict)
-            if (lm != null) {
-                val n = lm.groupValues[1].toIntOrNull()
-                if (n != null && n > 0 && dataStart + n <= bytes.size) dataEnd = dataStart + n
+        val objRe = Regex("(?:^|[^\\d])$objNum\\s+0\\s+obj\\b")
+        val om = objRe.find(latin) ?: return result
+        val stIdx = latin.indexOf("stream", om.range.last + 1)
+        if (stIdx < 0) return result
+        var dataStart = stIdx + 6
+        if (dataStart < latin.length && latin[dataStart] == '\r') dataStart++
+        if (dataStart < latin.length && latin[dataStart] == '\n') dataStart++
+        val dictOpen = latin.lastIndexOf("<<", stIdx)
+        val dict = if (dictOpen >= 0 && stIdx - dictOpen < 512) latin.substring(dictOpen, stIdx) else ""
+        var dataEnd = latin.indexOf("endstream", dataStart)
+        if (dataEnd < 0) return result
+        val lm = Regex("/Length\\s+(\\d+)(?!\\s+\\d+\\s+R)").find(dict)
+        if (lm != null) {
+            val n = lm.groupValues[1].toIntOrNull()
+            if (n != null && n > 0 && dataStart + n <= bytes.size) dataEnd = dataStart + n
+        }
+        val cmapText = try {
+            val raw = bytes.copyOfRange(dataStart, dataEnd)
+            if (dict.contains("FlateDecode", ignoreCase = true))
+                String(java.util.zip.InflaterInputStream(java.io.ByteArrayInputStream(raw)).use { it.readBytes() }, Charsets.ISO_8859_1)
+            else String(raw, Charsets.ISO_8859_1)
+        } catch (e: Exception) { return result }
+        for (blk in Regex("beginbfchar([\\s\\S]*?)endbfchar").findAll(cmapText)) {
+            for (p in Regex("<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>").findAll(blk.groupValues[1])) {
+                val code = p.groupValues[1].toInt(16)
+                val uni = hexToUnicode(p.groupValues[2])
+                if (uni.isNotEmpty()) result[code] = uni
             }
-            val cmapText = try {
-                val raw = bytes.copyOfRange(dataStart, dataEnd)
-                if (dict.contains("FlateDecode", ignoreCase = true))
-                    String(java.util.zip.InflaterInputStream(java.io.ByteArrayInputStream(raw)).use { it.readBytes() }, Charsets.ISO_8859_1)
-                else String(raw, Charsets.ISO_8859_1)
-            } catch (e: Exception) { continue }
-            for (blk in Regex("beginbfchar([\\s\\S]*?)endbfchar").findAll(cmapText)) {
-                for (p in Regex("<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>").findAll(blk.groupValues[1])) {
-                    val code = p.groupValues[1].toInt(16)
-                    val uni = hexToUnicode(p.groupValues[2])
-                    if (uni.isNotEmpty()) result[code] = uni
-                }
-            }
-            for (blk in Regex("beginbfrange([\\s\\S]*?)endbfrange").findAll(cmapText)) {
-                for (p in Regex("<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>").findAll(blk.groupValues[1])) {
-                    val lo = p.groupValues[1].toInt(16); val hi = p.groupValues[2].toInt(16)
-                    val base = p.groupValues[3].toInt(16)
-                    if (hi - lo > 256) continue
-                    for (c in lo..hi) {
-                        try { result[c] = String(Character.toChars(base + (c - lo))) } catch (e: Exception) {}
-                    }
+        }
+        for (blk in Regex("beginbfrange([\\s\\S]*?)endbfrange").findAll(cmapText)) {
+            for (p in Regex("<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>").findAll(blk.groupValues[1])) {
+                val lo = p.groupValues[1].toInt(16); val hi = p.groupValues[2].toInt(16)
+                val base = p.groupValues[3].toInt(16)
+                if (hi - lo > 256) continue
+                for (c in lo..hi) {
+                    try { result[c] = String(Character.toChars(base + (c - lo))) } catch (e: Exception) {}
                 }
             }
         }
         return result
     }
 
+    private fun parseUnicodeMaps(latin: String, bytes: ByteArray): FontCmaps {
+        val merged = mutableMapOf<Int, String>()
+        val byFont = mutableMapOf<String, Map<Int, String>>()
+        // 字体资源名 -> 字体对象号（页面 /Font 字典中的 /F5 5 0 R 等）
+        val fontNameToObj = linkedMapOf<String, Int>()
+        for (fm in Regex("/(F\\d+)\\s+(\\d+)\\s+0\\s+R").findAll(latin)) {
+            if (!fontNameToObj.containsKey(fm.groupValues[1]))
+                fontNameToObj[fm.groupValues[1]] = fm.groupValues[2].toInt()
+        }
+        // 字体对象号 -> 其 /ToUnicode 对象号
+        val objToTu = mutableMapOf<Int, Int>()
+        for (om in Regex("(\\d+)\\s+0\\s+obj\\b([\\s\\S]*?)endobj").findAll(latin)) {
+            val tu = Regex("/ToUnicode\\s+(\\d+)\\s+0\\s+R").find(om.groupValues[2]) ?: continue
+            objToTu[om.groupValues[1].toInt()] = tu.groupValues[1].toInt()
+        }
+        // 优先按字体分别解析，解决 code 在不同字体重复导致的串字
+        for ((name, objNum) in fontNameToObj) {
+            val tu = objToTu[objNum] ?: continue
+            val cm = parseCmapStream(tu, latin, bytes)
+            if (cm.isNotEmpty()) byFont[name] = cm
+        }
+        // 兜底：合并所有 ToUnicode，供无字体字典 / 未知字体的 PDF 使用
+        for (tu in objToTu.values) {
+            for ((code, uni) in parseCmapStream(tu, latin, bytes)) merged[code] = uni
+        }
+        return FontCmaps(merged, byFont)
+    }
+
     fun parse(bytes: ByteArray, startId: Int = 100000): DxfModel {
         val out = mutableListOf<DxfEntity>()
         var nextId = startId
         val latin = String(bytes, Charsets.ISO_8859_1)
-        val cmap = parseUnicodeMaps(latin, bytes)
+        val fontCmaps = parseUnicodeMaps(latin, bytes)
         // 字节级定位 stream 数据：优先用字典里的 /Length N 精确截取（Skia/PdfDocument 均为内联数字），
         // 这样即使压缩二进制里偶然出现 "endstream" 字样也不会被提前截断（这是旧实现提取为空的根因之一）。
         // /Length 缺失或为间接引用时，退回搜索 endstream。
@@ -2171,7 +2200,7 @@ private object PdfVectorParser {
                 val isGlyphProc = content.length < 20000 && !content.contains("BT") &&
                     Regex("\\bd[01]\\b").containsMatchIn(content)
                 if (isGlyphProc) continue
-                parseContent(content, out, cmap) { nid -> nextId = maxOf(nextId, nid) }
+                parseContent(content, out, fontCmaps) { nid -> nextId = maxOf(nextId, nid) }
             } catch (e: Exception) {
                 // 单个流解析失败不影响其它流
                 continue
@@ -2206,7 +2235,7 @@ private object PdfVectorParser {
         return DxfModel(unique, b[0], b[1], b[2], b[3])
     }
 
-    private fun parseContent(content: String, out: MutableList<DxfEntity>, cmap: Map<Int, String>, noteId: (Int) -> Unit) {
+    private fun parseContent(content: String, out: MutableList<DxfEntity>, fontCmaps: FontCmaps, noteId: (Int) -> Unit) {
         val toks = content.replace('\r', ' ').replace('\n', ' ')
             .split(Regex("\\s+")).filter { it.isNotEmpty() }
         val operands = java.util.ArrayDeque<Float>()
@@ -2237,7 +2266,10 @@ private object PdfVectorParser {
         var textHeight = 9f
         var textRotDeg = 0f
         var pendingStr: String? = null
-        val twoByteCmap = cmap.keys.any { it > 0xFF }
+        // [字体串字修复] 跟踪当前 Tf 指定的字体资源名（如 /F5），按字体取各自 cmap。
+        var currentFontTag: String? = null
+        val twoByteCmap = fontCmaps.merged.keys.any { it > 0xFF } ||
+            fontCmaps.byFont.values.any { m -> m.keys.any { it > 0xFF } }
 
         fun decodeStr(raw: String): String {
             val s = raw.trim()
@@ -2247,10 +2279,13 @@ private object PdfVectorParser {
                 }
                 val sb = StringBuilder()
                 val step = if (twoByteCmap) 4 else 2
+                // 优先用当前字体的独立 cmap；缺失时退回合并 cmap。
+                val fontCmap = currentFontTag?.let { fontCmaps.byFont[it] }
+                val active = if (fontCmap != null && fontCmap.isNotEmpty()) fontCmap else fontCmaps.merged
                 var i = 0
                 while (i + step <= hex.length) {
                     val code = hex.substring(i, i + step).toInt(16)
-                    cmap[code]?.let { sb.append(it) }
+                    active[code]?.let { sb.append(it) }
                     i += step
                 }
                 return sb.toString()
@@ -2325,12 +2360,47 @@ private object PdfVectorParser {
         fun isClosedByRepeat(sub: List<Pt2D>) =
             sub.size > 2 && sub.first().x == sub.last().x && sub.first().y == sub.last().y
 
+        // [虚线还原] Skia 导出 PDF 时会把 DashPathEffect 虚线展平成大量"细长填充小矩形"
+        // （本样本 4261 个，线宽约 0.65pt、dash 长约 8pt）。若逐个当作独立碎线导入，
+        // 就会显示成"断线"且 owner 归属失败、内部线不跟随裁片。这里识别这类 dash 矩形，
+        // 把同一 fill 操作里的所有 dash 段按出现顺序重连成一条连续虚线折线。
+        fun dashRectPoints(sub: List<Pt2D>): List<Pt2D>? {
+            val c = if (sub.size >= 2 && sub.first().x == sub.last().x && sub.first().y == sub.last().y)
+                sub.dropLast(1) else sub
+            if (c.size < 3 || c.size > 6) return null
+            val xs = c.map { it.x }; val ys = c.map { it.y }
+            val w = (xs.maxOrNull() ?: 0f) - (xs.minOrNull() ?: 0f)
+            val h = (ys.maxOrNull() ?: 0f) - (ys.minOrNull() ?: 0f)
+            val short = min(w, h); val long = max(w, h)
+            // 细长 + 绝对尺寸很小（未缩放的 pt 坐标）才视为 dash 段，避免误并真实小矩形结构
+            if (short <= 3.5f && long >= 4f && long >= short * 2.2f) return c
+            return null
+        }
+        fun submitDashChain(centers: List<Pt2D>, close: Boolean) {
+            if (centers.size < 2) return
+            val pts = if (close && (centers.first().x != centers.last().x || centers.first().y != centers.last().y))
+                centers + listOf(centers.first()) else centers
+            val eid = 100000 + out.size
+            out.add(
+                DxfEntity.PolylineEntity(
+                    id = eid, layer = "PDF_SEAM", points = pts, closed = close,
+                    isInternal = true, lineStyle = PolylineLineStyle.DASHED
+                )
+            )
+            noteId(eid + 1)
+        }
+
         for (t in toks) {
             // PDF 文本字符串操作数：<hex> 或 (literal)；字典 <<...>> 不当字符串。
             if ((t.startsWith("<") && !t.startsWith("<<") && t.endsWith(">") && t.length >= 2) ||
                 (t.startsWith("(") && t.endsWith(")"))
             ) {
                 pendingStr = t
+                continue
+            }
+            // [字体串字修复] 捕获 /F5 /F6 等字体资源名（Tf 前出现），供 decodeStr 按字体取 cmap
+            if (t.length > 2 && t[0] == '/' && t[1] == 'F' && t.substring(2).all { it.isDigit() }) {
+                currentFontTag = t.substring(1)
                 continue
             }
             val n = t.toFloatOrNull()
@@ -2448,7 +2518,20 @@ private object PdfVectorParser {
                 }
                 "f", "F", "f*", "B", "B*", "b", "b*" -> {
                     closeCur()
-                    for (sub in path) submit(sub, isClosedByRepeat(sub), isStroke = false)
+                    // [虚线还原] 深灰填充(PDF_SEAM)里若整组都是等宽细长 dash 矩形，说明这是
+                    // Skia 展平的一条原始虚线：按出现顺序取各矩形中心点重连成一条 DASHED 折线。
+                    // 这样既不再显示成断线，又作为单一实体可正确归属 ownerPieceId。
+                    val fillV = if (fillIsColor) (fillR + fillG + fillB) / 3f else fillGray
+                    val dashPts = if (fillV <= 0.50f && path.size >= 3) path.mapNotNull { dashRectPoints(it) } else emptyList()
+                    if (dashPts.size == path.size && dashPts.size >= 3) {
+                        val centers = dashPts.map { q ->
+                            Pt2D(q.map { it.x }.average().toFloat(), q.map { it.y }.average().toFloat())
+                        }
+                        val d0 = hypot(centers.first().x - centers.last().x, centers.first().y - centers.last().y)
+                        submitDashChain(centers, close = d0 <= 12f)
+                    } else {
+                        for (sub in path) submit(sub, isClosedByRepeat(sub), isStroke = false)
+                    }
                     path.clear(); cur.clear()
                 }
                 "n" -> { path.clear(); cur.clear() }
@@ -9951,8 +10034,9 @@ class MainActivity : ComponentActivity() {
                     }
 
                     /**
-                     * 复制裁片：把选中的裁片整组（外轮廓 + 缝份 + 内部线，全码联动）复制 count 份，
-                     * 按 dx/dy 逐份递增偏移，分配全新 id 并重建组内 owner 归属与放码元数据。原裁片保留。
+                     * 复制裁片：把选中的裁片整组（外轮廓 + 缝份 + 内部线）复制 count 份，
+                     * 按 dx/dy 逐份递增偏移，分配全新 id 并重建组内 owner 归属，内线随新片一起走。
+                     * [复制不联动] 不写入放码联动元数据，复制出的新片与原片相互独立、不再联动调整。原裁片保留。
                      */
                     fun copySelectedPieces(dx: Float, dy: Float, count: Int) {
                         val current = model ?: return
@@ -9982,8 +10066,6 @@ class MainActivity : ComponentActivity() {
                             ?: groupEnts.first().id
                         val n = count.coerceIn(1, 999)
                         val added = mutableListOf<DxfEntity>()
-                        val newIdMeta = HashMap<Int, GradedPieceRef>()
-                        val newGroups = mutableListOf<GradedPieceGroup>()
                         var lastOuterNewId = -1
                         for (k in 1..n) {
                             val idMap = HashMap<Int, Int>()
@@ -9993,6 +10075,8 @@ class MainActivity : ComponentActivity() {
                                     ent, dx = dx * k, dy = dy * k, pivot = Pt2D(0f, 0f), angleDeg = 0f
                                 )
                                 val nid = idMap[ent.id]!!
+                                // 内线/缝份的 owner 重映射到新片锚点，保证内线跟着裁片走；
+                                // 但不再复制 gradedIdMeta/gradedGroups，复制出的新片与原片互不联动。
                                 val newOwner = ent.ownerPieceId?.let { idMap[it] ?: idMap[newOuterId] } ?: idMap[newOuterId]
                                 val withNewId = when (moved) {
                                     is DxfEntity.LineEntity -> moved.copy(id = nid)
@@ -10004,26 +10088,13 @@ class MainActivity : ComponentActivity() {
                                 added.add(withOwnerPieceId(withNewId, newOwner))
                             }
                             lastOuterNewId = idMap[newOuterId] ?: -1
-                            // 重映射放码元数据，使复制出的全码裁片仍可联动
-                            current.gradedIdMeta.forEach { (oldId, ref) ->
-                                idMap[oldId]?.let { newIdMeta[it] = ref }
-                            }
-                            current.gradedGroups.forEach { g ->
-                                newGroups.add(
-                                    GradedPieceGroup(
-                                        g.baseName + "#copy$k",
-                                        g.sizeEntityIds.mapValues { (_, ids) -> ids.mapNotNull { idMap[it] } }
-                                    )
-                                )
-                            }
                         }
                         val merged = current.entities + added
                         val b = computeBounds(merged)
+                        // [复制不联动] gradedIdMeta/gradedGroups 保持原样（不并入新片元数据）
                         commitModelChange(current.copy(
                             entities = merged,
-                            minX = b[0], minY = b[1], maxX = b[2], maxY = b[3],
-                            gradedIdMeta = current.gradedIdMeta + newIdMeta,
-                            gradedGroups = current.gradedGroups + newGroups
+                            minX = b[0], minY = b[1], maxX = b[2], maxY = b[3]
                         ))
                         allInitialEntities = merged.associateBy { it.id }
                         selectedId = lastOuterNewId
